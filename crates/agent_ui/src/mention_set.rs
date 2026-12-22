@@ -3,7 +3,6 @@ use acp_thread::{MentionUri, selection_name};
 use agent::{ThreadStore, outline};
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
-use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use editor::{
@@ -11,7 +10,6 @@ use editor::{
     display_map::{Crease, CreaseId, CreaseMetadata, FoldId},
     scroll::Autoscroll,
 };
-use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use fs::Fs;
 use futures::{AsyncReadExt as _, FutureExt as _, future::Shared};
 use gpui::{
@@ -25,7 +23,6 @@ use multi_buffer::MultiBufferRow;
 use postage::stream::Stream as _;
 use project::{Project, ProjectItem, ProjectPath, Worktree};
 use rope::Point;
-use settings::Settings as _;
 use std::{
     cell::RefCell,
     ffi::OsStr,
@@ -116,14 +113,9 @@ impl MentionSet {
 
     /// Whether the agent has the tools to read a thread it is given a link to.
     pub(super) fn can_link_to_threads(&self, cx: &App) -> bool {
-        if self.thread_store.is_some() {
-            return cx.has_flag::<CreateThreadToolFeatureFlag>();
-        }
-        AgentSettings::get_global(cx).external_agent_thread_tools
-            && self
-                .project
-                .upgrade()
-                .is_some_and(|project| project.read(cx).is_local())
+        self.project.upgrade().is_some_and(|project| {
+            thread_family::has_thread_tools(self.thread_store.is_some(), &project, cx)
+        })
     }
 
     pub fn contents(

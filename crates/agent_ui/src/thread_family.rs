@@ -1,12 +1,16 @@
 use acp_thread::{AcpThread, MentionUri};
 use agent::{ManagedThread, ManagedThreadReport, ManagedThreadStatus};
 use agent_client_protocol::v2::schema as acp_v2;
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow, bail};
 use collections::HashMap;
+use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use gpui::{
-    AnyWindowHandle, App, ClipboardItem, Entity, Global, SharedString, Subscription, Task,
-    WeakEntity,
+    AnyWindowHandle, App, AsyncApp, ClipboardItem, Entity, Focusable as _, Global, SharedString,
+    Subscription, Task, WeakEntity,
 };
+use project::Project;
+use settings::Settings as _;
 use std::time::Duration;
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::PathList;
@@ -14,7 +18,7 @@ use workspace::PathList;
 use crate::{
     Agent, DEFAULT_THREAD_TITLE,
     agent_panel::{AgentPanel, AgentPanelSiblingHost},
-    conversation_view::ConversationView,
+    conversation_view::{ConversationView, ThreadView},
     thread_metadata_store::{ThreadCreator, ThreadId, ThreadMetadataStore},
 };
 
@@ -99,11 +103,13 @@ impl ThreadFamilies {
     pub(crate) fn set_creator(
         thread_id: ThreadId,
         creator: ThreadId,
-        title: SharedString,
+        title: Option<SharedString>,
         cx: &mut App,
     ) {
-        if let Some(member) = cx.default_global::<Self>().members.get_mut(&thread_id) {
-            member.title = title.clone();
+        if let Some(title) = title.clone()
+            && let Some(member) = cx.default_global::<Self>().members.get_mut(&thread_id)
+        {
+            member.title = title;
         }
         ThreadMetadataStore::global(cx).update(cx, |store, cx| {
             store.set_creator(
@@ -172,6 +178,13 @@ impl ThreadFamilies {
     pub(crate) fn creator_of(thread_id: ThreadId, cx: &App) -> Option<(ThreadId, ManagedThread)> {
         let creator = creator(thread_id, cx)?;
         Some((creator, describe(creator, thread_id, cx).ok()?))
+    }
+
+    /// Whether the user started this thread from another one, instead of an agent.
+    pub(crate) fn is_side_chat(thread_id: ThreadId, cx: &App) -> bool {
+        ThreadMetadataStore::try_global(cx)
+            .and_then(|store| store.read(cx).creator(thread_id))
+            .is_some_and(|creator| creator.title.is_none())
     }
 
     pub(crate) fn check_can_create(caller: &acp_v2::SessionId, cx: &App) -> Result<()> {
@@ -518,36 +531,157 @@ pub(crate) fn send_message_to_thread(
     );
     let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))];
     cx.spawn(async move |cx| {
-        let executor = cx.background_executor().clone();
-        let deadline = executor.now() + MAX_CONNECTION_WAIT;
-        let thread_view = loop {
-            let connected = view.read_with(cx, |view, cx| match view.managed_error(cx) {
-                Some(error) if view.root_thread_view().is_none() => Err(anyhow!(error)),
-                _ => Ok(view.root_thread_view()),
-            })?;
-            if let Some(thread_view) = connected {
-                break thread_view;
-            }
-            if executor.now() >= deadline {
-                bail!(
-                    "The thread isn't connected to its agent. Call `read_thread` to check its \
-                     status."
-                );
-            }
-            executor.timer(POLL_INTERVAL).await;
-        };
-        let window = cx.update(|cx| {
-            let member = cx.global::<ThreadFamilies>().members.get(&thread_id);
-            member
-                .map(|member| member.window)
-                .context("The thread is no longer tracked")
-        })?;
+        let (thread_view, window) = wait_for_connection(thread_id, view, cx).await?;
         window.update(cx, |_, window, cx| {
             thread_view.update(cx, |thread_view, cx| {
                 thread_view.receive_message(content, window, cx)
             })
         })?
     })
+}
+
+async fn wait_for_connection(
+    thread_id: ThreadId,
+    view: Entity<ConversationView>,
+    cx: &mut AsyncApp,
+) -> Result<(Entity<ThreadView>, AnyWindowHandle)> {
+    let executor = cx.background_executor().clone();
+    let deadline = executor.now() + MAX_CONNECTION_WAIT;
+    let thread_view = loop {
+        let connected = view.read_with(cx, |view, cx| match view.managed_error(cx) {
+            Some(error) if view.root_thread_view().is_none() => Err(anyhow!(error)),
+            _ => Ok(view.root_thread_view()),
+        })?;
+        if let Some(thread_view) = connected {
+            break thread_view;
+        }
+        if executor.now() >= deadline {
+            bail!(
+                "The thread isn't connected to its agent. Call `read_thread` to check its \
+                 status."
+            );
+        }
+        executor.timer(POLL_INTERVAL).await;
+    };
+    let window = cx.update(|cx| {
+        let member = cx.global::<ThreadFamilies>().members.get(&thread_id);
+        member
+            .map(|member| member.window)
+            .context("The thread is no longer tracked")
+    })?;
+    Ok((thread_view, window))
+}
+
+/// The start of a side chat, for the user to finish with a question.
+pub(crate) fn side_chat_prompt(
+    original: Option<&Entity<ConversationView>>,
+    quote: Option<&str>,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Vec<acp_v2::ContentBlock> {
+    let mut blocks = Vec::new();
+    if let Some(original) = original
+        && let Some(uri) = thread_uri(original.read(cx).thread_id, cx)
+    {
+        let original = original.read(cx);
+        let is_native = *original.agent_key() == Agent::NativeAgent;
+        let link = has_thread_tools(is_native, project, cx)
+            .then(|| describe_uri(&uri, cx))
+            .flatten();
+        // Without tools the agent can't follow a link, so it gets a copy instead.
+        let content = link.or_else(|| {
+            let thread = original.root_thread(cx)?.read(cx);
+            Some(recent_part(thread.to_markdown(cx)))
+        });
+        if let Some(content) = content {
+            blocks.extend([
+                text_block("Side chat about "),
+                mention_block(&uri, content),
+                text_block(
+                    ". Let's only discuss it here: don't change any files unless I ask you to.\n\n",
+                ),
+            ]);
+        }
+    }
+    if let Some(quote) = quote {
+        blocks.push(text_block(format!("{}\n\n", quoted(quote))));
+    }
+    blocks
+}
+
+/// Opens the thread that a side chat was started from, with the side chat's last answer added
+/// to the message box. Nothing is sent, so that the user can edit it first.
+pub(crate) fn bring_back(side_chat: ThreadId, cx: &mut App) -> Task<Result<()>> {
+    let prepare = |cx: &mut App| {
+        let answer = open_view(side_chat, cx)
+            .and_then(|view| view.read(cx).last_agent_response(cx))
+            .context("The side chat has no answer to bring back yet")?;
+        let original = creator(side_chat, cx).context("The original thread was deleted")?;
+        let view = open_or_reopen(original, cx)?;
+        let is_native = *view.read(cx).agent_key() == Agent::NativeAgent;
+        let (panel, _) = ThreadFamilies::panel_for(original, cx)
+            .context("The original thread is no longer open in the agent panel")?;
+        let project = panel.read(cx).project().clone();
+        let link = has_thread_tools(is_native, &project, cx)
+            .then(|| {
+                let uri = thread_uri(side_chat, cx)?;
+                Some(mention_block(&uri, describe_uri(&uri, cx)?))
+            })
+            .flatten();
+        let mut blocks = vec![text_block("From the side chat")];
+        if let Some(link) = link {
+            blocks.extend([text_block(" "), link]);
+        }
+        blocks.push(text_block(format!(":\n\n{}\n\n", quoted(&answer))));
+        anyhow::Ok((original, view, blocks))
+    };
+    let (original, view, blocks) = match prepare(cx) {
+        Ok(prepared) => prepared,
+        Err(error) => return Task::ready(Err(error)),
+    };
+    ThreadFamilies::open(original, cx);
+    cx.spawn(async move |cx| {
+        let (thread_view, window) = wait_for_connection(original, view, cx).await?;
+        window.update(cx, |_, window, cx| {
+            let editor = thread_view.read(cx).message_editor.clone();
+            editor.update(cx, |editor, cx| {
+                let end = editor.text(cx).len();
+                editor.set_cursor_offset(end, window, cx);
+                editor.append_message(blocks, Some("\n\n"), window, cx);
+                editor.focus_handle(cx).focus(window, cx);
+            })
+        })
+    })
+}
+
+fn text_block(text: impl Into<String>) -> acp_v2::ContentBlock {
+    acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))
+}
+
+fn mention_block(uri: &MentionUri, content: String) -> acp_v2::ContentBlock {
+    acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource::new(
+        acp_v2::EmbeddedResourceResource::TextResourceContents(acp_v2::TextResourceContents::new(
+            content,
+            uri.to_uri().to_string(),
+        )),
+    ))
+}
+
+fn quoted(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|line| format!("> {line}").trim_end().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether an agent has the tools to read a thread it is given a link to.
+pub(crate) fn has_thread_tools(is_native: bool, project: &Entity<Project>, cx: &App) -> bool {
+    if is_native {
+        cx.has_flag::<CreateThreadToolFeatureFlag>()
+    } else {
+        AgentSettings::get_global(cx).external_agent_thread_tools && project.read(cx).is_local()
+    }
 }
 
 fn linked_thread(uri: &MentionUri, cx: &App) -> Option<ThreadId> {
@@ -611,20 +745,27 @@ pub(crate) fn describe_link(session_id: &acp_v2::SessionId, cx: &App) -> Option<
     ))
 }
 
+fn describe_uri(uri: &MentionUri, cx: &App) -> Option<String> {
+    let MentionUri::Thread { id, .. } = uri else {
+        return None;
+    };
+    describe_link(id, cx)
+}
+
+fn thread_uri(thread_id: ThreadId, cx: &App) -> Option<MentionUri> {
+    let store = ThreadMetadataStore::try_global(cx)?.read(cx);
+    let metadata = store.entry(thread_id)?;
+    Some(MentionUri::Thread {
+        id: metadata.session_id.clone()?,
+        // Unbalanced brackets would end the link early.
+        name: store.display_title(metadata).replace(['[', ']'], ""),
+    })
+}
+
 /// Copies a link that can be pasted into another thread, to let its agent read this one.
 pub fn copy_thread_reference(thread_id: ThreadId, cx: &mut App) {
-    let link = ThreadMetadataStore::try_global(cx).and_then(|store| {
-        let store = store.read(cx);
-        let metadata = store.entry(thread_id)?;
-        let uri = MentionUri::Thread {
-            id: metadata.session_id.clone()?,
-            // Unbalanced brackets would end the link early.
-            name: store.display_title(metadata).replace(['[', ']'], ""),
-        };
-        Some(uri.as_link().to_string())
-    });
-    if let Some(link) = link {
-        cx.write_to_clipboard(ClipboardItem::new_string(link));
+    if let Some(uri) = thread_uri(thread_id, cx) {
+        cx.write_to_clipboard(ClipboardItem::new_string(uri.as_link().to_string()));
     }
 }
 

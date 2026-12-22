@@ -12,7 +12,7 @@ use project::DisableAiSettings;
 use std::ops::Range;
 use text::PointUtf16;
 use workspace::OpenInTerminal;
-use zed_actions::agent::AddSelectionToThread;
+use zed_actions::agent::{AddSelectionToThread, StartSideChat};
 use zed_actions::preview::{
     markdown::OpenPreview as OpenMarkdownPreview, svg::OpenPreview as OpenSvgPreview,
 };
@@ -293,6 +293,7 @@ pub fn deploy_context_menu(
                 )
                 .when(!disable_ai && has_selections, |this| {
                     this.action("Add to Agent Thread", Box::new(AddSelectionToThread))
+                        .action("Ask in Side Chat", Box::new(StartSideChat))
                 })
                 .separator()
                 .action("Cut", Box::new(Cut))

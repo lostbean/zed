@@ -5827,44 +5827,78 @@ impl ThreadView {
         )
     }
 
-    /// Links to the thread whose agent created this one.
+    /// Links to the thread that this one was created from.
     fn render_creator(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.parent_session_id.is_some() {
             return None;
         }
-        let (creator_id, creator) = ThreadFamilies::creator_of(self.root_thread_id, cx)?;
+        let thread_id = self.root_thread_id;
+        let (creator_id, creator) = ThreadFamilies::creator_of(thread_id, cx)?;
+        let is_side_chat = ThreadFamilies::is_side_chat(thread_id, cx);
+        let can_open = ThreadFamilies::can_open(creator_id, cx);
+        let thread = self.thread.read(cx);
+        let has_answer = thread.status() == ThreadStatus::Idle
+            && matches!(
+                thread.entries().last(),
+                Some(AgentThreadEntry::AssistantMessage(_))
+            );
+        let workspace = self.workspace.clone();
         Some(
             h_flex()
                 .w_full()
                 .flex_none()
                 .p_1()
+                .gap_1()
                 .border_b_1()
                 .border_color(cx.theme().colors().border)
                 .bg(cx.theme().colors().editor_background.opacity(0.2))
                 .child(
-                    ButtonLike::new("creator_thread")
-                        .full_width()
-                        .disabled(!ThreadFamilies::can_open(creator_id, cx))
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .gap_1p5()
-                                .child(
-                                    Icon::new(IconName::ArrowUp)
-                                        .size(IconSize::Small)
-                                        .color(Color::Muted),
-                                )
-                                .child(
-                                    Label::new(format!("Created by {}", creator.title))
+                    div().flex_1().min_w_0().child(
+                        ButtonLike::new("creator_thread")
+                            .full_width()
+                            .disabled(!can_open)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(IconName::ArrowUp)
+                                            .size(IconSize::Small)
+                                            .color(Color::Muted),
+                                    )
+                                    .child(
+                                        Label::new(if is_side_chat {
+                                            format!("Side chat about {}", creator.title)
+                                        } else {
+                                            format!("Created by {}", creator.title)
+                                        })
                                         .size(LabelSize::Small)
                                         .color(Color::Muted)
                                         .truncate(),
-                                ),
-                        )
-                        .tooltip(Tooltip::text("Open Thread"))
-                        .on_click(move |_, _, cx| ThreadFamilies::open(creator_id, cx)),
+                                    ),
+                            )
+                            .tooltip(Tooltip::text("Open Thread"))
+                            .on_click(move |_, _, cx| ThreadFamilies::open(creator_id, cx)),
+                    ),
                 )
+                .when(is_side_chat, |this| {
+                    this.child(
+                        Button::new("bring_back", "Bring Back to Thread")
+                            .label_size(LabelSize::Small)
+                            .disabled(!can_open || !has_answer)
+                            .tooltip(Tooltip::text(
+                                "Add the last answer to the original thread's message box",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                thread_family::bring_back(thread_id, cx).detach_and_notify_err(
+                                    workspace.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -9558,6 +9592,8 @@ impl ThreadView {
                     let selected_markdown = markdown
                         .and_then(|markdown| markdown.context_menu_selected_markdown().cloned());
 
+                    let quote = selected_markdown.clone().or_else(|| selected_text.clone());
+
                     let copy_this_agent_response =
                         ContextMenuEntry::new("Copy This Agent Response").handler({
                             let entity = entity.clone();
@@ -9632,6 +9668,18 @@ impl ThreadView {
                                     ));
                                 },
                             )
+                        })
+                        .when_some(quote, |menu, quote| {
+                            menu.entry("Ask in Side Chat", None, move |window, cx| {
+                                let panel = workspace.upgrade().and_then(|workspace| {
+                                    workspace.read(cx).panel::<AgentPanel>(cx)
+                                });
+                                if let Some(panel) = panel {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.start_side_chat(Some(&quote), None, window, cx)
+                                    });
+                                }
+                            })
                         })
                         .item(copy_this_agent_response)
                         .separator()

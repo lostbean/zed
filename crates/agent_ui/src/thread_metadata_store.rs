@@ -563,14 +563,15 @@ pub struct ThreadMetadataStore {
     _db_operations_task: Task<()>,
 }
 
-/// Records that an agent created a thread from another one.
+/// Records that a thread was created from another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadCreator {
     /// May refer to a thread that has since been deleted.
     pub thread_id: ThreadId,
-    /// The title given to the created thread. External agents aren't told about it, so the
-    /// title they report is only the start of the prompt.
-    pub title: SharedString,
+    /// The title that the creator's agent gave to the thread. External agents aren't told about
+    /// it, so the title they report is only the start of the prompt. A side chat has none,
+    /// because the user starts it.
+    pub title: Option<SharedString>,
 }
 
 struct ThreadTitleEdit {
@@ -1446,7 +1447,7 @@ impl ThreadMetadataStore {
         if agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
             return None;
         }
-        Some(self.creators.get(&thread_id)?.title.clone())
+        self.creators.get(&thread_id)?.title.clone()
     }
 
     /// Like [`ThreadMetadata::display_title`], but recognizes titles given by a creator.
@@ -1747,7 +1748,7 @@ impl ThreadLinksDb {
                     thread_id,
                     ThreadCreator {
                         thread_id: creator_id,
-                        title: title.into(),
+                        title: (!title.is_empty()).then(|| title.into()),
                     },
                 )
             })
@@ -1769,7 +1770,7 @@ impl ThreadLinksDb {
             )?;
             let mut i = stmt.bind(&thread_id, 1)?;
             i = stmt.bind(&creator.thread_id, i)?;
-            stmt.bind(&creator.title.to_string(), i)?;
+            stmt.bind(&creator.title.unwrap_or_default().to_string(), i)?;
             stmt.exec()
         })
         .await
@@ -4177,17 +4178,24 @@ mod tests {
         let store = cx.update(|cx| ThreadMetadataStore::global(cx));
         let paths = PathList::new(&[Path::new("/project")]);
         let creator = make_metadata("creator", "Creator", Utc::now(), paths.clone());
-        let mut external = make_metadata("external", "Start of the prompt", Utc::now(), paths);
+        let mut external =
+            make_metadata("external", "Start of the prompt", Utc::now(), paths.clone());
         external.agent_id = AgentId::new("external");
         let deleted = ThreadId::new();
+        let side_chat = make_metadata("side", "Side", Utc::now(), paths);
+        let side_chat_creator = ThreadCreator {
+            thread_id: external.thread_id,
+            title: None,
+        };
         let created_from = |thread_id: ThreadId| ThreadCreator {
             thread_id,
-            title: "Given title".into(),
+            title: Some("Given title".into()),
         };
         store.update(cx, |store, cx| {
             store.save_all(vec![creator.clone(), external.clone()], cx);
             store.set_creator(external.thread_id, created_from(creator.thread_id), cx);
             store.set_creator(deleted, created_from(creator.thread_id), cx);
+            store.set_creator(side_chat.thread_id, side_chat_creator.clone(), cx);
             store.add_reference(creator.thread_id, external.thread_id, cx);
             store.add_reference(creator.thread_id, creator.thread_id, cx);
             store.add_reference(creator.thread_id, deleted, cx);
@@ -4213,6 +4221,7 @@ mod tests {
                 [external.thread_id]
             );
             assert_eq!(store.references(deleted).count(), 0);
+            assert_eq!(store.creator(side_chat.thread_id), Some(&side_chat_creator));
             assert_eq!(store.display_title(&external), "Given title");
             assert_eq!(store.display_title(&creator), "Creator");
             external.title_override = Some("Renamed".into());

@@ -1532,7 +1532,7 @@ fn set_creator(thread_id: ThreadId, creator: ThreadId, cx: &mut VisualTestContex
                 thread_id,
                 ThreadCreator {
                     thread_id: creator,
-                    title: "Given title".into(),
+                    title: Some("Given title".into()),
                 },
                 cx,
             )

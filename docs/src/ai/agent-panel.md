@@ -180,6 +180,20 @@ If the thread is closed, its project has to be open in a Zed window for the agen
 
 External agents need [thread tools](./external-agents.md#thread-tools) turned on. If the Zed Agent can't use thread tools, for example with the Minimal profile, it gets a summary of the thread instead. That only works for its own threads.
 
+### Side Chats {#side-chats}
+
+Start a side chat to ask about a thread without adding to its conversation. It's a new thread with the same agent, linked to the original:
+
+- To discuss the whole thread, open the Agent Panel's menu and choose **Start Side Chat**.
+- To ask about part of a response, select the text, right-click it, and choose **Ask in Side Chat**.
+- To ask about code, select it in the editor, right-click it, and choose **Ask in Side Chat**, or run {#action agent::StartSideChat}.
+
+The side chat's message box starts with a reference to the original thread, your selection, and a request not to change files. Edit it if you like, add your question, and send it. The request isn't enforced: to prevent changes, use the agent's own read-only mode, such as the Zed Agent's Ask [profile](./agent-profiles.md).
+
+To go back, click **Side chat about …** at the top. To take the last answer with you, click **Bring Back to Thread**, which adds it to the original thread's message box for you to edit and send. If the agent has [thread tools](./tools.md), you can also ask it to send its conclusion to the original thread.
+
+The original thread keeps running while you're in a side chat. External agents without [thread tools](./external-agents.md#thread-tools) get a copy of the recent conversation instead of a reference, if they accept embedded context.
+
 ### Selection as Context
 
 Additionally, you can also select text in a buffer or terminal and add it as context by using the {#kb agent::AddSelectionToThread} keybinding, running the {#action agent::AddSelectionToThread} action, or choosing the "Selection" item in the `+` menu in the message editor.

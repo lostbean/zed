@@ -27,7 +27,7 @@ use zed_actions::{
     agent::{
         AddSelectionToThread, ConflictContent, LogoutAgent, OpenSettings, ReauthenticateAgent,
         ResetAgentZoom, ResetOnboarding, ResolveConflictedFilesWithAgent,
-        ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent,
+        ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent, StartSideChat,
     },
     assistant::{
         FocusAgent, ManageSkills, OpenGlobalAgentsMdRules, OpenProjectAgentsMdRules, Toggle,
@@ -817,6 +817,19 @@ pub fn init(cx: &mut App) {
                         });
                     },
                 )
+                .register_action(|workspace, _: &StartSideChat, window, cx| {
+                    let Some(agent_panel) = workspace.panel::<AgentPanel>(cx) else {
+                        return;
+                    };
+                    let selection = AgentContextSource::from_focused(workspace, window, cx)
+                        .and_then(|source| source.read_selection(workspace, false, cx));
+                    if !agent_panel.focus_handle(cx).contains_focused(window, cx) {
+                        workspace.toggle_panel_focus::<AgentPanel>(window, cx);
+                    }
+                    agent_panel.update(cx, |panel, cx| {
+                        panel.start_side_chat(None, selection, window, cx)
+                    });
+                })
                 .register_action(|workspace, _: &menu::Cancel, _window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         let dismissed =
@@ -3589,6 +3602,66 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
+    /// Opens a new thread that refers to the active one, so that the user can discuss it without
+    /// adding to its conversation. The user still has to write the question and send it.
+    pub(crate) fn start_side_chat(
+        &mut self,
+        quote: Option<&str>,
+        selection: Option<AgentContextSelection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_open_project(cx) {
+            return;
+        }
+        let original = self
+            .active_conversation_view()
+            .filter(|view| view.read(cx).has_user_submitted_prompt(cx))
+            .cloned();
+        let blocks = thread_family::side_chat_prompt(original.as_ref(), quote, &self.project, cx);
+        let (agent, work_dirs) = match &original {
+            Some(original) => {
+                let original = original.read(cx);
+                let work_dirs = original
+                    .root_thread(cx)
+                    .and_then(|thread| thread.read(cx).work_dirs().cloned());
+                (original.agent_key().clone(), work_dirs)
+            }
+            None => (self.selected_agent(cx), None),
+        };
+        let conversation_view = self
+            .create_agent_thread_with_server(
+                agent,
+                None,
+                None,
+                work_dirs,
+                None,
+                (!blocks.is_empty()).then_some(AgentInitialContent::ContentBlock {
+                    blocks,
+                    auto_submit: false,
+                }),
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            )
+            .conversation_view;
+        if let Some(original) = original {
+            let side_chat = conversation_view.read(cx).thread_id;
+            let original = original.read(cx).thread_id;
+            ThreadFamilies::set_creator(side_chat, original, None, cx);
+        }
+        if let Some(selection) = selection {
+            conversation_view.update(cx, |view, cx| view.insert_selection(selection, window, cx));
+        }
+        self.set_base_view(
+            BaseView::AgentThread { conversation_view },
+            true,
+            window,
+            cx,
+        );
+    }
+
     fn initial_content_for_thread_summary(
         session_id: acp_v2::SessionId,
         cx: &App,
@@ -5115,7 +5188,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                 if let Some(creator) =
                     caller.and_then(|caller| ThreadFamilies::thread_for_session(&caller, cx))
                 {
-                    ThreadFamilies::set_creator(thread_id, creator, title.clone(), cx);
+                    ThreadFamilies::set_creator(thread_id, creator, Some(title.clone()), cx);
                 }
             });
 
@@ -5979,6 +6052,15 @@ impl AgentPanel {
                                 let thread_id = conversation_view.read(cx).thread_id;
                                 menu = menu.entry("Copy Thread Reference", None, move |_, cx| {
                                     thread_family::copy_thread_reference(thread_id, cx)
+                                });
+
+                                let side_chat_panel = agent_panel.clone();
+                                menu = menu.entry("Start Side Chat", None, move |window, cx| {
+                                    side_chat_panel
+                                        .update(cx, |agent_panel, cx| {
+                                            agent_panel.start_side_chat(None, None, window, cx)
+                                        })
+                                        .log_err();
                                 });
 
                                 if can_fork_thread {
@@ -15502,6 +15584,166 @@ mod tests {
         cx.run_until_parked();
         let conversation = read(true, &mut cx).conversation.expect("conversation");
         assert!(conversation.contains("Are you back?"), "{conversation}");
+    }
+
+    #[gpui::test]
+    async fn test_side_chat_discusses_a_thread_and_brings_the_answer_back(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        // The ID matches the server's, so that the side chat reuses the connection.
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_agent_id("Test".into());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        let answer = |answer: &str, cx: &mut VisualTestContext| {
+            let session_id = active_session_id(&panel, cx);
+            TestAppContext::update(cx, |cx| {
+                connection.send_update(
+                    session_id.clone(),
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(answer.into())),
+                    cx,
+                )
+            });
+            connection.end_turn(session_id, acp::StopReason::EndTurn);
+            cx.run_until_parked();
+        };
+        let message_editor = |cx: &mut VisualTestContext| {
+            let thread_view = panel.read_with(cx, |panel, cx| {
+                panel.active_thread_view(cx).expect("active thread")
+            });
+            thread_view.read_with(cx, |view, _| view.message_editor.clone())
+        };
+        send_message(&panel, &mut cx);
+        answer("Use a queue", &mut cx);
+        let original_id = active_thread_id(&panel, &cx);
+        let entry_count = |cx: &mut VisualTestContext| {
+            let view = panel.read_with(cx, |panel, cx| {
+                panel.active_thread_view(cx).expect("active thread")
+            });
+            view.read_with(cx, |view, cx| view.thread.read(cx).entries().len())
+        };
+        let original_entries = entry_count(&mut cx);
+        message_editor(&mut cx).update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("Unsent draft", window, cx)
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.start_side_chat(Some("Use a queue\nor a stack"), None, window, cx)
+        });
+        cx.run_until_parked();
+        let side_chat_id = active_thread_id(&panel, &cx);
+        assert_ne!(side_chat_id, original_id);
+        cx.update(|_, cx| {
+            assert!(ThreadFamilies::is_side_chat(side_chat_id, cx));
+            assert!(!ThreadFamilies::is_side_chat(original_id, cx));
+            let creator = ThreadFamilies::creator_of(side_chat_id, cx).map(|(id, _)| id);
+            assert_eq!(creator, Some(original_id));
+        });
+
+        // The question goes after the quote, and nothing is sent before the user writes it.
+        assert_eq!(entry_count(&mut cx), 0);
+        let editor = message_editor(&mut cx);
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.insert_text("Why?", window, cx)
+        });
+        let text = editor.read_with(&cx, |editor, cx| editor.text(cx));
+        assert!(text.starts_with("Side chat about [@"), "{text}");
+        assert!(
+            text.ends_with("> Use a queue\n> or a stack\n\nWhy?"),
+            "{text}"
+        );
+
+        // This agent has no tools to read the original with, so it gets a copy.
+        let draft = editor.update(&mut cx, |editor, cx| {
+            editor.draft_content_blocks_snapshot(cx)
+        });
+        assert!(
+            draft.iter().any(|block| matches!(
+                block,
+                acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                    resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
+                    ..
+                }) if resource.text.contains("Hello") && resource.text.contains("Use a queue")
+            )),
+            "{draft:?}"
+        );
+
+        assert!(
+            cx.update(|_, cx| thread_family::bring_back(side_chat_id, cx))
+                .await
+                .is_err(),
+            "there is no answer yet"
+        );
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+        thread_view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        answer("Because order matters", &mut cx);
+
+        cx.update(|_, cx| thread_family::bring_back(side_chat_id, cx))
+            .await
+            .expect("bring the answer back");
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), original_id);
+        assert_eq!(entry_count(&mut cx), original_entries, "nothing is sent");
+        let text = message_editor(&mut cx).read_with(&cx, |editor, cx| editor.text(cx));
+        assert!(
+            text.starts_with("Unsent draft\n\nFrom the side chat"),
+            "{text}"
+        );
+        assert!(text.contains("> Because order matters"), "{text}");
+    }
+
+    #[gpui::test]
+    async fn test_side_chat_starts_with_the_selected_code(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_agent_id("Test".into());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        connection.end_turn(active_session_id(&panel, &cx), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        let original_id = active_thread_id(&panel, &cx);
+
+        let (workspace, project) = panel.read_with(&cx, |panel, _| {
+            (
+                panel.workspace.upgrade().expect("workspace"),
+                panel.project.clone(),
+            )
+        });
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let buffer = project.update(cx, |project, cx| {
+                project.create_local_buffer("selected code\nother\n", None, false, cx)
+            });
+            let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            editor
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([text::Point::new(0, 0)..text::Point::new(0, 13)]);
+            });
+        });
+        cx.focus(&editor);
+        cx.dispatch_action(StartSideChat);
+        cx.run_until_parked();
+
+        let side_chat_id = active_thread_id(&panel, &cx);
+        assert_ne!(side_chat_id, original_id);
+        let (text, focused) = panel.update_in(&mut cx, |panel, window, cx| {
+            let view = panel.active_thread_view(cx).expect("active thread");
+            let editor = view.read(cx).message_editor.clone();
+            (
+                editor.read(cx).text(cx),
+                editor.focus_handle(cx).contains_focused(window, cx),
+            )
+        });
+        assert!(text.starts_with("Side chat about "), "{text}");
+        let instruction_end = text.find("unless I ask you to.").expect("instruction");
+        let selection = text.find("selection").expect("selected code is attached");
+        assert!(selection > instruction_end, "{text}");
+        assert!(focused, "the user can type the question right away");
     }
 
     #[gpui::test]
