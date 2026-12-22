@@ -117,7 +117,7 @@ Create agent threads that appear in the sidebar, and work with them afterwards. 
 - `send_message_to_thread` sends a follow-up, or queues it if the thread is busy.
 - `cancel_thread` stops a thread that this thread created.
 
-An agent can only reach threads in its own creation tree, never your other conversations. Zed tracks these relationships until it restarts. To stop agents from starting each other endlessly, threads can be nested three levels deep, and a tree can have 16 open threads.
+An agent can only reach threads in its own creation tree, never your other conversations. These links are saved, so they still apply after you restart Zed. To stop agents from starting each other endlessly, threads can be nested three levels deep, and a tree can have 16 open threads.
 
 A thread that created others lists them at the top, with their agent and status. Click one to open it.
 

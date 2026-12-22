@@ -8,7 +8,7 @@ use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, IndexMap};
 use db::{
     kvp::KeyValueStore,
     sqlez::{
@@ -544,10 +544,13 @@ pub struct ArchivedGitWorktree {
 /// Listens to ConversationView events and updates metadata when the root thread changes.
 pub struct ThreadMetadataStore {
     db: ThreadMetadataDb,
+    links_db: ThreadLinksDb,
     threads: HashMap<ThreadId, ThreadMetadata>,
     threads_by_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_main_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_session: HashMap<acp::SessionId, ThreadId>,
+    /// Keyed by the created thread, in creation order.
+    creators: IndexMap<ThreadId, ThreadCreator>,
     reload_task: Option<Shared<Task<()>>>,
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
@@ -556,6 +559,16 @@ pub struct ThreadMetadataStore {
     title_writes: HashMap<ThreadId, Rc<futures::lock::Mutex<()>>>,
     in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
     _db_operations_task: Task<()>,
+}
+
+/// Records that an agent created a thread from another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadCreator {
+    /// May refer to a thread that has since been deleted.
+    pub thread_id: ThreadId,
+    /// The title given to the created thread. External agents aren't told about it, so the
+    /// title they report is only the start of the prompt.
+    pub title: SharedString,
 }
 
 struct ThreadTitleEdit {
@@ -616,7 +629,9 @@ impl ThreadMetadataStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn init_global(cx: &mut App) {
         let db_name = TestMetadataDbName::global(cx);
-        let db = gpui::block_on(db::open_test_db::<ThreadMetadataDb>(&db_name));
+        let db = gpui::block_on(db::open_test_db::<(ThreadMetadataDb, ThreadLinksDb)>(
+            &db_name,
+        ));
         let thread_store = cx.new(|cx| Self::new(ThreadMetadataDb(db), cx));
         cx.set_global(GlobalThreadMetadataStore(thread_store));
     }
@@ -714,14 +729,22 @@ impl ThreadMetadataStore {
 
     fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
         let db = self.db.clone();
+        let links_db = self.links_db.clone();
         self.reload_task.take();
 
-        let list_task = cx
-            .background_spawn(async move { db.list().context("Failed to fetch sidebar metadata") });
+        let list_task = cx.background_spawn(async move {
+            let creators = links_db
+                .list_creators()
+                .context("Failed to fetch thread creators")
+                .log_err()
+                .unwrap_or_default();
+            let rows = db.list().context("Failed to fetch sidebar metadata")?;
+            anyhow::Ok((rows, creators))
+        });
 
         let reload_task = cx
             .spawn(async move |this, cx| {
-                let Some(rows) = list_task.await.log_err() else {
+                let Some((rows, creators)) = list_task.await.log_err() else {
                     return;
                 };
 
@@ -734,6 +757,9 @@ impl ThreadMetadataStore {
                     for row in rows {
                         this.cache_thread_metadata(row);
                     }
+                    let created_while_loading = std::mem::take(&mut this.creators);
+                    this.creators = creators.into_iter().collect();
+                    this.creators.extend(created_while_loading);
                     this.is_loaded = true;
 
                     cx.notify();
@@ -1335,6 +1361,59 @@ impl ThreadMetadataStore {
         }
     }
 
+    pub fn set_creator(
+        &mut self,
+        thread_id: ThreadId,
+        creator: ThreadCreator,
+        cx: &mut Context<Self>,
+    ) {
+        self.creators.insert(thread_id, creator.clone());
+        let links_db = self.links_db.clone();
+        cx.background_spawn(async move { links_db.save_creator(thread_id, creator).await })
+            .detach_and_log_err(cx);
+        cx.notify();
+    }
+
+    pub fn creator(&self, thread_id: ThreadId) -> Option<&ThreadCreator> {
+        self.creators.get(&thread_id)
+    }
+
+    /// The thread that `thread_id` was created from, that thread's own creator, and so on.
+    pub fn creators(&self, thread_id: ThreadId) -> impl Iterator<Item = ThreadId> + '_ {
+        std::iter::successors(Some(thread_id), |id| Some(self.creators.get(id)?.thread_id)).skip(1)
+    }
+
+    /// The threads created from `creator`, oldest first.
+    pub fn created_by(&self, creator: ThreadId) -> impl Iterator<Item = ThreadId> + '_ {
+        self.creators
+            .iter()
+            .filter(move |(_, entry)| entry.thread_id == creator)
+            .map(|(thread_id, _)| *thread_id)
+    }
+
+    /// The title that a thread's creator gave it, if that describes it better than the title
+    /// its agent reports.
+    pub fn title_from_creator(
+        &self,
+        thread_id: ThreadId,
+        agent_id: &AgentId,
+    ) -> Option<SharedString> {
+        // Zed's own agent starts with the title it was given, and may improve on it later.
+        if agent_id.as_ref() == ZED_AGENT_ID.as_ref() {
+            return None;
+        }
+        Some(self.creators.get(&thread_id)?.title.clone())
+    }
+
+    /// Like [`ThreadMetadata::display_title`], but recognizes titles given by a creator.
+    pub fn display_title(&self, metadata: &ThreadMetadata) -> SharedString {
+        metadata
+            .title_override
+            .clone()
+            .or_else(|| self.title_from_creator(metadata.thread_id, &metadata.agent_id))
+            .unwrap_or_else(|| metadata.display_title())
+    }
+
     pub fn delete(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
         if let Some(thread) = self.threads.get(&thread_id) {
             if let Some(sid) = &thread.session_id {
@@ -1353,6 +1432,11 @@ impl ThreadMetadataStore {
             }
         }
         self.threads.remove(&thread_id);
+        if self.creators.shift_remove(&thread_id).is_some() {
+            let links_db = self.links_db.clone();
+            cx.background_spawn(async move { links_db.delete(thread_id).await })
+                .detach_and_log_err(cx);
+        }
         self.title_edits.remove(&thread_id);
         self.pending_thread_ops_tx
             .try_send(DbOperation::Delete(thread_id))
@@ -1435,11 +1519,13 @@ impl ThreadMetadataStore {
         });
 
         let mut this = Self {
+            links_db: ThreadLinksDb(db.0.clone()),
             db,
             threads: HashMap::default(),
             threads_by_paths: HashMap::default(),
             threads_by_main_paths: HashMap::default(),
             threads_by_session: HashMap::default(),
+            creators: IndexMap::default(),
             reload_task: None,
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
@@ -1573,6 +1659,73 @@ pub struct ThreadTitleChanged {
 }
 
 impl gpui::EventEmitter<ThreadTitleChanged> for ThreadMetadataStore {}
+
+struct ThreadLinksDb(ThreadSafeConnection);
+
+impl Domain for ThreadLinksDb {
+    const NAME: &str = stringify!(ThreadLinksDb);
+
+    const MIGRATIONS: &[&str] = &[sql!(
+        CREATE TABLE thread_creators(
+            thread_id BLOB PRIMARY KEY,
+            creator_id BLOB NOT NULL,
+            title TEXT NOT NULL
+        ) STRICT;
+    )];
+}
+
+db::static_connection!(ThreadLinksDb, []);
+
+impl ThreadLinksDb {
+    fn list_creators(&self) -> anyhow::Result<Vec<(ThreadId, ThreadCreator)>> {
+        let rows = self.select::<(ThreadId, ThreadId, String)>(
+            "SELECT thread_id, creator_id, title FROM thread_creators ORDER BY rowid",
+        )?()?;
+        Ok(rows
+            .into_iter()
+            .map(|(thread_id, creator_id, title)| {
+                (
+                    thread_id,
+                    ThreadCreator {
+                        thread_id: creator_id,
+                        title: title.into(),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    async fn save_creator(
+        &self,
+        thread_id: ThreadId,
+        creator: ThreadCreator,
+    ) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            let mut stmt = Statement::prepare(
+                conn,
+                "INSERT INTO thread_creators(thread_id, creator_id, title) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(thread_id) DO UPDATE SET \
+                     creator_id = excluded.creator_id, \
+                     title = excluded.title",
+            )?;
+            let mut i = stmt.bind(&thread_id, 1)?;
+            i = stmt.bind(&creator.thread_id, i)?;
+            stmt.bind(&creator.title.to_string(), i)?;
+            stmt.exec()
+        })
+        .await
+    }
+
+    async fn delete(&self, thread_id: ThreadId) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            let mut stmt =
+                Statement::prepare(conn, "DELETE FROM thread_creators WHERE thread_id = ?")?;
+            stmt.bind(&thread_id, 1)?;
+            stmt.exec()
+        })
+        .await
+    }
+}
 
 struct ThreadMetadataDb(ThreadSafeConnection);
 
@@ -3927,6 +4080,45 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/new/worktree-a")));
         assert!(paths.contains(&PathBuf::from("/other/path")));
         assert!(!paths.contains(&PathBuf::from("/should/not/appear")));
+    }
+
+    #[gpui::test]
+    async fn test_thread_creators_survive_a_reload(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let paths = PathList::new(&[Path::new("/project")]);
+        let creator = make_metadata("creator", "Creator", Utc::now(), paths.clone());
+        let mut external = make_metadata("external", "Start of the prompt", Utc::now(), paths);
+        external.agent_id = AgentId::new("external");
+        let deleted = ThreadId::new();
+        let created_from = |thread_id: ThreadId| ThreadCreator {
+            thread_id,
+            title: "Given title".into(),
+        };
+        store.update(cx, |store, cx| {
+            store.save_all(vec![creator.clone(), external.clone()], cx);
+            store.set_creator(external.thread_id, created_from(creator.thread_id), cx);
+            store.set_creator(deleted, created_from(creator.thread_id), cx);
+        });
+        cx.run_until_parked();
+        store.update(cx, |store, cx| store.delete(deleted, cx));
+        cx.run_until_parked();
+
+        let reload = store.update(cx, |store, cx| {
+            store.creators.clear();
+            store.reload(cx)
+        });
+        reload.await;
+        store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.created_by(creator.thread_id).collect::<Vec<_>>(),
+                [external.thread_id]
+            );
+            assert_eq!(store.display_title(&external), "Given title");
+            assert_eq!(store.display_title(&creator), "Creator");
+            external.title_override = Some("Renamed".into());
+            assert_eq!(store.display_title(&external), "Renamed");
+        });
     }
 
     #[test]

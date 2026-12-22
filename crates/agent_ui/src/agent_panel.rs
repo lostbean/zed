@@ -15543,6 +15543,16 @@ mod tests {
         cx.update(|_, cx| ThreadFamilies::open(child_id, cx));
         cx.run_until_parked();
         assert_eq!(active_thread_id(&panel, &cx), child_id);
+
+        // After a restart, only the saved links are left.
+        cx.update(|_, cx| {
+            cx.remove_global::<ThreadFamilies>();
+        });
+        let children = cx.update(|_, cx| ThreadFamilies::created_by(root_id, cx));
+        assert_eq!(children.len(), 14);
+        assert_eq!(children[0].0, child_id);
+        assert_eq!(children[0].1.title, "Child");
+        assert_eq!(children[0].1.status, agent::ManagedThreadStatus::Closed);
     }
 
     #[cfg(feature = "audio")]
