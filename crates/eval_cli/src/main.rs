@@ -661,6 +661,7 @@ async fn run_agent(
                 String::new()
             } else {
                 const WRITE_TOOLS: &[&str] = &[
+                    "cancel_thread",
                     "copy_path",
                     "create_directory",
                     "create_thread",
@@ -676,9 +677,12 @@ async fn run_agent(
                     "go_to_definition",
                     "list_agents_and_models",
                     "list_directory",
+                    "list_threads",
                     "move_path",
                     "rename_symbol",
                     "read_file",
+                    "read_thread",
+                    "send_message_to_thread",
                     "grep",
                     "skill",
                     "spawn_agent",

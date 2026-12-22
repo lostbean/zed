@@ -530,14 +530,42 @@ impl LanguageModels {
 /// is responsible for keeping the installed host current; a host whose
 /// backing UI has been torn down will fail its first request with a clear
 /// error rather than being detected up front.
+///
+/// `caller` is the session of the thread (or of one of its subagents) that the request
+/// comes from. Hosts use it to limit agents to the threads in their own creation tree.
 pub trait SiblingThreadHost {
     fn create_sibling_thread(
         &self,
+        caller: Option<acp_v2::SessionId>,
         request: SiblingThreadRequest,
         cx: &mut AsyncApp,
     ) -> Task<Result<SiblingThreadInfo>>;
 
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents>;
+
+    fn list_threads(&self, caller: &acp_v2::SessionId, cx: &mut App) -> Result<Vec<ManagedThread>>;
+
+    fn read_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        cx: &mut App,
+    ) -> Result<ManagedThreadReport>;
+
+    fn send_message_to_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        message: String,
+        cx: &mut App,
+    ) -> Result<()>;
+
+    fn cancel_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        cx: &mut App,
+    ) -> Result<()>;
 }
 
 pub struct NativeAgent {
@@ -3753,6 +3781,18 @@ impl NativeThreadEnvironment {
         self.prompt_subagent(session_id, subagent_thread, acp_thread)
     }
 
+    fn thread_host_and_caller(
+        &self,
+        cx: &App,
+    ) -> Result<(Rc<dyn SiblingThreadHost>, acp_v2::SessionId)> {
+        let host = self
+            .agent
+            .read_with(cx, |agent, _| agent.sibling_thread_host())?
+            .context("The agent panel hasn't been initialized in this workspace")?;
+        let caller = self.thread.read_with(cx, |thread, _| thread.id().clone())?;
+        Ok((host, caller))
+    }
+
     fn prompt_subagent(
         &self,
         session_id: acp_v2::SessionId,
@@ -3915,7 +3955,31 @@ impl ThreadEnvironment for NativeThreadEnvironment {
             }
             Err(err) => return Task::ready(Err(err)),
         };
-        host.create_sibling_thread(request, cx)
+        let caller = self
+            .thread
+            .read_with(cx, |thread, _| thread.id().clone())
+            .ok();
+        host.create_sibling_thread(caller, request, cx)
+    }
+
+    fn list_threads(&self, cx: &mut App) -> Result<Vec<ManagedThread>> {
+        let (host, caller) = self.thread_host_and_caller(cx)?;
+        host.list_threads(&caller, cx)
+    }
+
+    fn read_thread(&self, thread_id: &str, cx: &mut App) -> Result<ManagedThreadReport> {
+        let (host, caller) = self.thread_host_and_caller(cx)?;
+        host.read_thread(&caller, thread_id, cx)
+    }
+
+    fn send_message_to_thread(&self, thread_id: &str, message: String, cx: &mut App) -> Result<()> {
+        let (host, caller) = self.thread_host_and_caller(cx)?;
+        host.send_message_to_thread(&caller, thread_id, message, cx)
+    }
+
+    fn cancel_thread(&self, thread_id: &str, cx: &mut App) -> Result<()> {
+        let (host, caller) = self.thread_host_and_caller(cx)?;
+        host.cancel_thread(&caller, thread_id, cx)
     }
 
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {

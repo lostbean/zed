@@ -3069,6 +3069,27 @@ impl ThreadView {
         .detach_and_log_err(cx);
     }
 
+    /// Accepts a message from another thread's agent, leaving the user's draft alone.
+    pub(crate) fn receive_message(
+        &mut self,
+        content: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.thread.read(cx).validate_prompt_content(&content)?;
+        if self.is_loading_contents || self.thread.read(cx).status() != ThreadStatus::Idle {
+            self.add_to_queue(content, Vec::new(), window, cx);
+        } else {
+            self.send_content(
+                Task::ready(Ok(Some((content, Vec::new())))),
+                false,
+                window,
+                cx,
+            );
+        }
+        Ok(())
+    }
+
     pub fn add_to_queue(
         &mut self,
         content: Vec<acp_v2::ContentBlock>,

@@ -13,12 +13,13 @@ use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStr
 ///
 /// Only use this after the user explicitly asks for or approves another thread.
 /// The new thread appears in the agent sidebar just like a thread the user created
-/// themselves, and runs independently — you will NOT receive its output and you
-/// cannot interact with it afterwards. Use `spawn_agent` instead if you need the
-/// results back.
+/// themselves, and runs independently, without reporting back on its own. Use
+/// `spawn_agent` instead for a subtask whose result you need in this turn, unless
+/// the user wants a different agent to do it.
 ///
-/// A successful call returns only the title, agent ID, and model used; there is
-/// currently no way to look up or control a sibling thread by session ID.
+/// A successful call returns a `thread_id`. Pass it to `read_thread` to wait for and
+/// collect the result, to `send_message_to_thread` to follow up, or to `cancel_thread`
+/// to stop it. The new thread can message this one only if it runs the native Zed agent.
 ///
 /// ### When to use
 /// - The user explicitly asks you to create or start another thread.
@@ -101,6 +102,9 @@ pub struct CreateThreadToolInput {
 #[serde(untagged)]
 pub enum CreateThreadToolOutput {
     Success {
+        /// Absent in threads saved before threads could be managed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
         title: String,
         agent_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -187,6 +191,7 @@ impl AgentTool for CreateThreadTool {
             let task = self.environment.create_sibling_thread(request, cx);
             match task.await {
                 Ok(info) => Ok(CreateThreadToolOutput::Success {
+                    thread_id: Some(info.thread_id),
                     title: info.title.to_string(),
                     agent_id: info.agent_id,
                     model: info.model,

@@ -1426,6 +1426,12 @@ mod tests {
             // tool calls inside the spawned thread, not the spawning itself.
             "create_thread",
             "spawn_agent",
+            // Limited to threads in the same creation tree, whose own tool calls are
+            // still subject to their permission settings.
+            "list_threads",
+            "read_thread",
+            "send_message_to_thread",
+            "cancel_thread",
         ];
 
         let tool_info_ids: Vec<&str> = TOOLS.iter().map(|t| t.id).collect();

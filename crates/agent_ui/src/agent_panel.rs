@@ -44,6 +44,7 @@ use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
     normalize_terminal_custom_title, terminal_title_without_prefix,
 };
+use crate::thread_family::{self, ThreadFamilies};
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore, ThreadMetadataStoreEvent};
 use crate::{
     Agent, AgentInitialContent, AgentThreadSource, ExternalSourcePrompt, NewExternalAgentThread,
@@ -4367,7 +4368,10 @@ impl AgentPanel {
         let mut potential_removals = self
             .retained_threads
             .iter()
-            .filter(|(_id, view)| {
+            .filter(|(id, view)| {
+                if ThreadFamilies::has_open_creator(**id, cx) {
+                    return false;
+                }
                 let view = view.read(cx);
                 if view.has_pending_selections() || view.has_saved_input() {
                     return false;
@@ -4730,6 +4734,8 @@ impl AgentPanel {
             )
         });
 
+        ThreadFamilies::register(&conversation_view, window.window_handle(), cx);
+
         cx.observe_in(
             &conversation_view,
             window,
@@ -4877,6 +4883,7 @@ impl AgentPanelSiblingHost {
 impl agent::SiblingThreadHost for AgentPanelSiblingHost {
     fn create_sibling_thread(
         &self,
+        caller: Option<acp_v2::SessionId>,
         request: agent::SiblingThreadRequest,
         cx: &mut gpui::AsyncApp,
     ) -> Task<Result<agent::SiblingThreadInfo>> {
@@ -4999,31 +5006,76 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             let target_window = window;
 
             // We deliberately don't wait for the new thread's session to
-            // become available here: there are currently no agent tools that
-            // operate on sibling threads by session ID, so requiring one would
-            // just introduce a race for no benefit.
-            let resolved_agent_id = target_window.update(cx, |_root, window, cx| {
-                target_panel.update(cx, |panel, cx| {
-                    panel.create_thread_with_options(
-                        options,
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    );
-                    let resolved_agent = agent_choice
-                        .clone()
-                        .unwrap_or_else(|| panel.selected_agent.clone());
-                    resolved_agent.id()
-                })
-            })??;
+            // become available here: other tools identify the thread by its
+            // `ThreadId`, which exists before the agent has connected.
+            let (thread_id, resolved_agent_id) =
+                target_window.update(cx, |_root, window, cx| {
+                    target_panel.update(cx, |panel, cx| {
+                        let thread_id = panel.create_thread_with_options(
+                            options,
+                            AgentThreadSource::AgentPanel,
+                            window,
+                            cx,
+                        );
+                        let resolved_agent = agent_choice
+                            .clone()
+                            .unwrap_or_else(|| panel.selected_agent.clone());
+                        (thread_id, resolved_agent.id())
+                    })
+                })??;
+
+            cx.update(|cx| {
+                if let Some(creator) =
+                    caller.and_then(|caller| ThreadFamilies::thread_for_session(&caller, cx))
+                {
+                    ThreadFamilies::set_creator(thread_id, creator, title.clone(), cx);
+                }
+            });
 
             Ok(agent::SiblingThreadInfo {
+                thread_id: thread_id.to_key_string(),
                 title,
                 agent_id: resolved_agent_id.0.to_string(),
                 model: request.model,
                 warning: worktree_warning,
             })
         })
+    }
+
+    fn list_threads(
+        &self,
+        caller: &acp_v2::SessionId,
+        cx: &mut App,
+    ) -> Result<Vec<agent::ManagedThread>> {
+        thread_family::list_threads(caller, cx)
+    }
+
+    fn read_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        cx: &mut App,
+    ) -> Result<agent::ManagedThreadReport> {
+        thread_family::read_thread(caller, thread_id, cx)
+    }
+
+    fn send_message_to_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        message: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        thread_family::send_message_to_thread(caller, thread_id, message, cx)
+    }
+
+    fn cancel_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        cx: &mut App,
+    ) -> Result<()> {
+        thread_family::cancel_thread(caller, thread_id, cx)
     }
 
     fn list_available_agents(&self, cx: &mut App) -> Result<agent::AvailableAgents> {
@@ -15024,6 +15076,188 @@ mod tests {
                 "selected_agent should be restored to the original after an agent override"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_threads_manage_the_threads_they_created(cx: &mut TestAppContext) {
+        use agent::{ManagedThreadStatus, SiblingThreadHost as _};
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+
+        let open_thread = |cx: &mut VisualTestContext| {
+            let thread_id = panel.update_in(cx, |panel, window, cx| {
+                // Later threads for the same agent reuse this connection.
+                let thread = panel.create_agent_thread_with_server(
+                    Agent::Stub,
+                    Some(Rc::new(crate::test_support::StubAgentServer::new(
+                        connection.clone(),
+                    ))),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+                let thread_id = thread.conversation_view.read(cx).thread_id;
+                panel.insert_retained_thread(thread_id, thread.conversation_view, cx);
+                thread_id
+            });
+            cx.run_until_parked();
+            thread_id
+        };
+        let session = |thread_id: ThreadId, cx: &VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                let view = panel.retained_threads[&thread_id].read(cx);
+                let thread = view.root_thread(cx).expect("connected thread");
+                thread.read(cx).session_id().clone()
+            })
+        };
+
+        let creator_id = open_thread(&mut cx);
+        let unrelated_id = open_thread(&mut cx);
+        let creator = session(creator_id, &cx);
+        let host = panel.update_in(&mut cx, |_, window, cx| {
+            Rc::new(AgentPanelSiblingHost::new(
+                cx.weak_entity(),
+                window.window_handle(),
+            ))
+        });
+
+        panel.update(&mut cx, |panel, _| panel.selected_agent = Agent::Stub);
+        let created = host
+            .create_sibling_thread(
+                Some(creator.clone()),
+                agent::SiblingThreadRequest {
+                    title: "Child".into(),
+                    prompt: "Do the work".into(),
+                    agent_id: None,
+                    model: None,
+                    use_new_worktree: false,
+                    worktree_name: None,
+                    base_ref: None,
+                },
+                &mut cx.to_async(),
+            )
+            .await
+            .expect("create thread");
+        cx.run_until_parked();
+        let child_key = created.thread_id;
+        let child_id = panel.read_with(&cx, |panel, _| {
+            *panel
+                .retained_threads
+                .keys()
+                .find(|id| id.to_key_string() == child_key)
+                .expect("the child is retained")
+        });
+        let child = session(child_id, &cx);
+
+        let threads = TestAppContext::update(&mut cx, |cx| host.list_threads(&creator, cx))
+            .expect("list threads");
+        assert_eq!(
+            threads
+                .iter()
+                .map(|thread| (thread.thread_id.clone(), thread.is_current))
+                .collect::<Vec<_>>(),
+            [
+                (creator_id.to_key_string(), true),
+                (child_key.clone(), false)
+            ],
+            "unrelated threads must stay hidden"
+        );
+        assert_eq!(
+            threads[1].creator_thread_id,
+            Some(creator_id.to_key_string())
+        );
+
+        let read_child = |cx: &mut VisualTestContext| {
+            TestAppContext::update(cx, |cx| host.read_thread(&creator, &child_key, cx))
+                .expect("read thread")
+        };
+        let report = read_child(&mut cx);
+        assert_eq!(
+            report.thread.status,
+            ManagedThreadStatus::Running,
+            "{report:?}"
+        );
+
+        TestAppContext::update(&mut cx, |cx| {
+            host.send_message_to_thread(&creator, &child_key, "One more thing".into(), cx)
+        })
+        .expect("queue a message");
+        cx.run_until_parked();
+        TestAppContext::update(&mut cx, |cx| {
+            connection.send_update(
+                child.clone(),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("First".into())),
+                cx,
+            )
+        });
+        assert_eq!(
+            read_child(&mut cx).last_response.as_deref(),
+            Some("First"),
+            "a queued message must not interrupt the running turn"
+        );
+
+        connection.end_turn(child.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        let child_markdown = panel.read_with(&cx, |panel, cx| {
+            let view = panel.retained_threads[&child_id].read(cx);
+            let thread = view.root_thread(cx).expect("connected thread");
+            thread.read(cx).to_markdown(cx)
+        });
+        assert!(
+            child_markdown.contains("One more thing")
+                && child_markdown.contains(&creator_id.to_key_string()),
+            "the queued message should be sent with its sender: {child_markdown}"
+        );
+        TestAppContext::update(&mut cx, |cx| {
+            connection.send_update(
+                child.clone(),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("Second".into())),
+                cx,
+            )
+        });
+        connection.end_turn(child.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        let report = read_child(&mut cx);
+        assert_eq!(report.thread.status, ManagedThreadStatus::Idle);
+        assert_eq!(report.last_response.as_deref(), Some("Second"));
+
+        // The child can report back, but can't stop its creator.
+        TestAppContext::update(&mut cx, |cx| {
+            host.send_message_to_thread(&child, &creator_id.to_key_string(), "Done".into(), cx)
+        })
+        .expect("message the creator");
+        cx.run_until_parked();
+        assert!(
+            TestAppContext::update(&mut cx, |cx| host.cancel_thread(
+                &child,
+                &creator_id.to_key_string(),
+                cx
+            ))
+            .is_err()
+        );
+        connection.end_turn(creator.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        let unrelated = session(unrelated_id, &cx);
+        for (caller, target) in [
+            (&unrelated, child_key.clone()),
+            (&creator, unrelated_id.to_key_string()),
+        ] {
+            TestAppContext::update(&mut cx, |cx| {
+                assert!(host.read_thread(caller, &target, cx).is_err());
+                assert!(host.cancel_thread(caller, &target, cx).is_err());
+                assert!(
+                    host.send_message_to_thread(caller, &target, "hi".into(), cx)
+                        .is_err()
+                );
+            });
+        }
     }
 
     async fn open_draft(

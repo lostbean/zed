@@ -31,6 +31,7 @@ use gpui::{
     ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
     Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
 };
+use itertools::Itertools as _;
 use language::{Buffer, Language};
 use language_model::{
     LanguageModelCompletionError, ProviderErrorCategory, ZED_CLOUD_PROVIDER_NAME,
@@ -934,6 +935,85 @@ impl ConversationView {
             .and_then(|id| self.thread_view(id))
     }
 
+    pub(crate) fn managed_status(&self, cx: &App) -> agent::ManagedThreadStatus {
+        use agent::ManagedThreadStatus;
+
+        if matches!(self.server_state, ServerState::LoadError { .. }) {
+            return ManagedThreadStatus::Failed;
+        }
+        let Some(thread_view) = self.root_thread_view() else {
+            return ManagedThreadStatus::Starting;
+        };
+        if self.root_thread_is_waiting_for_input(cx) {
+            return ManagedThreadStatus::WaitingForInput;
+        }
+        let thread_view = thread_view.read(cx);
+        let thread = thread_view.thread.read(cx);
+        if thread_view.is_loading_contents || thread.status() != ThreadStatus::Idle {
+            ManagedThreadStatus::Running
+        } else if thread_view.thread_error.is_some() {
+            ManagedThreadStatus::Failed
+        } else if thread.has_unsettled_submissions() {
+            // Agents that report their own activity stay idle until they pick up a prompt.
+            ManagedThreadStatus::Running
+        } else if thread.entries().is_empty() {
+            ManagedThreadStatus::Starting
+        } else {
+            ManagedThreadStatus::Idle
+        }
+    }
+
+    pub(crate) fn managed_error(&self) -> Option<String> {
+        if let ServerState::LoadError { error } = &self.server_state {
+            return Some(error.to_string());
+        }
+        None
+    }
+
+    /// The text the agent has written since the last prompt.
+    pub(crate) fn last_agent_response(&self, cx: &App) -> Option<String> {
+        let thread = self.root_thread(cx)?;
+        let mut messages = thread
+            .read(cx)
+            .entries()
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry, AgentThreadEntry::UserMessage(_)))
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::AssistantMessage(message) => Some(message),
+                _ => None,
+            })
+            .map(|message| {
+                message
+                    .chunks
+                    .iter()
+                    .filter_map(|chunk| match chunk {
+                        AssistantMessageChunk::Message { block, .. } => Some(block.to_markdown(cx)),
+                        _ => None,
+                    })
+                    .filter(|text| !text.trim().is_empty())
+                    .join("\n\n")
+            })
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>();
+        messages.reverse();
+        let response = messages.join("\n\n");
+        if response.is_empty() {
+            return None;
+        }
+        // The end of a response carries its conclusion, so that's the part to keep.
+        let start = response.ceil_char_boundary(
+            response
+                .len()
+                .saturating_sub(MAX_MANAGED_THREAD_RESPONSE_BYTES),
+        );
+        Some(if start > 0 {
+            format!("[Earlier output omitted]\n{}", &response[start..])
+        } else {
+            response
+        })
+    }
+
     pub fn thread_view(&self, session_id: &acp_v2::SessionId) -> Option<Entity<ThreadView>> {
         let connected = self.as_connected()?;
         connected.threads.get(session_id).cloned()
@@ -984,6 +1064,9 @@ impl ConversationView {
         }
     }
 }
+
+/// Keeps one thread's output from filling the context of the agent that reads it.
+const MAX_MANAGED_THREAD_RESPONSE_BYTES: usize = 32 * 1024;
 
 enum ServerState {
     Loading {

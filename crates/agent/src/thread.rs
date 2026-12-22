@@ -1,11 +1,12 @@
 use crate::{
-    ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
+    ApplyCodeActionTool, AskUserTool, CancelThreadTool, CodeActionStore, ContextServerRegistry,
+    CopyPathTool, CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
-    WriteFileTool, decide_permission_from_settings,
+    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, ListThreadsTool,
+    MovePathTool, ProjectSnapshot, ReadFileTool, ReadThreadTool, RenameTool, SandboxedTerminalTool,
+    SendMessageToThreadTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates,
+    TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
+    decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -833,6 +834,36 @@ pub trait ThreadEnvironment {
         )))
     }
 
+    /// Lists the threads in the same creation tree as this one.
+    fn list_threads(&self, _cx: &mut App) -> Result<Vec<ManagedThread>> {
+        Err(anyhow::anyhow!(
+            "Managing threads is not supported in this environment"
+        ))
+    }
+
+    fn read_thread(&self, _thread_id: &str, _cx: &mut App) -> Result<ManagedThreadReport> {
+        Err(anyhow::anyhow!(
+            "Managing threads is not supported in this environment"
+        ))
+    }
+
+    fn send_message_to_thread(
+        &self,
+        _thread_id: &str,
+        _message: String,
+        _cx: &mut App,
+    ) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "Managing threads is not supported in this environment"
+        ))
+    }
+
+    fn cancel_thread(&self, _thread_id: &str, _cx: &mut App) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "Managing threads is not supported in this environment"
+        ))
+    }
+
     /// Lists the agents and models available for use with `create_sibling_thread`.
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
         let _ = cx;
@@ -868,6 +899,8 @@ pub struct SiblingThreadRequest {
 /// Information returned when a sibling thread is successfully created.
 #[derive(Debug, Clone)]
 pub struct SiblingThreadInfo {
+    /// Identifies the thread in later calls such as `read_thread`.
+    pub thread_id: String,
     /// The title assigned to the thread.
     pub title: SharedString,
     /// The agent ID used for the thread.
@@ -879,6 +912,49 @@ pub struct SiblingThreadInfo {
     /// unusual worktree layout that affected how the new worktree was set
     /// up). Empty when nothing noteworthy happened.
     pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedThreadStatus {
+    /// The agent is still being launched, or hasn't received its first prompt.
+    Starting,
+    Running,
+    /// Blocked on a permission request or question that only the user can answer.
+    WaitingForInput,
+    Idle,
+    Failed,
+    /// No longer loaded, so it can't be read or messaged.
+    Closed,
+}
+
+impl ManagedThreadStatus {
+    pub fn is_busy(self) -> bool {
+        matches!(self, Self::Starting | Self::Running)
+    }
+}
+
+/// A thread that agents in the same creation tree can observe and message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedThread {
+    pub thread_id: String,
+    pub title: SharedString,
+    pub agent_id: String,
+    pub status: ManagedThreadStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_thread_id: Option<String>,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManagedThreadReport {
+    #[serde(flatten)]
+    pub thread: ManagedThread,
+    /// The agent's messages since the last prompt, without thoughts or tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_response: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A list of agents and, for each, the models available for use.
@@ -2394,6 +2470,10 @@ impl Thread {
         // to the model is gated by `CreateThreadToolFeatureFlag` in
         // `Thread::enabled_tools`.
         self.add_tool(CreateThreadTool::new(environment.clone()));
+        self.add_tool(ListThreadsTool::new(environment.clone()));
+        self.add_tool(ReadThreadTool::new(environment.clone()));
+        self.add_tool(SendMessageToThreadTool::new(environment.clone()));
+        self.add_tool(CancelThreadTool::new(environment.clone()));
         self.add_tool(ListAgentsAndModelsTool::new(environment));
     }
 

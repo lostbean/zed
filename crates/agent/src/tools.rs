@@ -18,6 +18,7 @@ mod go_to_definition_tool;
 mod grep_tool;
 mod list_agents_and_models_tool;
 mod list_directory_tool;
+mod manage_threads_tools;
 mod move_path_tool;
 mod read_file_tool;
 mod rename_tool;
@@ -87,6 +88,7 @@ pub use go_to_definition_tool::*;
 pub use grep_tool::*;
 pub use list_agents_and_models_tool::*;
 pub use list_directory_tool::*;
+pub use manage_threads_tools::*;
 pub use move_path_tool::*;
 pub use read_file_tool::*;
 pub use rename_tool::*;
@@ -199,6 +201,7 @@ macro_rules! tools {
 tools! {
     ApplyCodeActionTool,
     AskUserTool,
+    CancelThreadTool,
     CopyPathTool,
     CreateDirectoryTool,
     CreateThreadTool,
@@ -213,9 +216,12 @@ tools! {
     GrepTool,
     ListAgentsAndModelsTool,
     ListDirectoryTool,
+    ListThreadsTool,
     MovePathTool,
     ReadFileTool,
+    ReadThreadTool,
     RenameTool,
+    SendMessageToThreadTool,
     SkillTool,
     SpawnAgentTool,
     TerminalTool,
@@ -237,7 +243,11 @@ pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
         | GetCodeActionsTool::NAME
         | ApplyCodeActionTool::NAME
         | GoToDefinitionTool::NAME => cx.has_flag::<LspToolFeatureFlag>(),
-        CreateThreadTool::NAME => cx.has_flag::<CreateThreadToolFeatureFlag>(),
+        CreateThreadTool::NAME
+        | ListThreadsTool::NAME
+        | ReadThreadTool::NAME
+        | SendMessageToThreadTool::NAME
+        | CancelThreadTool::NAME => cx.has_flag::<CreateThreadToolFeatureFlag>(),
         _ => true,
     }
 }

@@ -107,6 +107,20 @@ Loads instructions from an available [Skill](./skills.md) so the agent can follo
 
 **Example:** When a repository has a skill for release-note writing, the agent can load that skill before drafting release notes so it follows the local format.
 
+### `create_thread`, `list_threads`, `read_thread`, `send_message_to_thread`, and `cancel_thread`
+
+Create agent threads that appear in the sidebar, and work with them afterwards. Unlike a subagent, a created thread can run any agent you have configured, including [External Agents](./external-agents.md).
+
+- `create_thread` starts a thread, optionally with a different agent, model, or Git worktree.
+- `list_threads` shows the threads that created each other, with their agent and status.
+- `read_thread` returns a thread's latest response, and can wait for it to finish.
+- `send_message_to_thread` sends a follow-up, or queues it if the thread is busy.
+- `cancel_thread` stops a thread that this thread created.
+
+An agent can only reach threads in its own creation tree, never your other conversations. Zed tracks these relationships until it restarts.
+
+**Example:** Ask the agent to have Claude Code implement a change and Codex review it. The agent creates a thread for each, waits for the results, and sends the review comments back to the first thread.
+
 ### `spawn_agent`
 
 Spawns a subagent with its own context window to perform a delegated task. Useful for running parallel investigations, completing self-contained tasks, or performing research where only the outcome matters. Each subagent has access to the same tools as the parent agent.
