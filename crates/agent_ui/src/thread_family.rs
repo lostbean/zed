@@ -142,6 +142,12 @@ impl ThreadFamilies {
             .collect()
     }
 
+    /// The thread that `thread_id` was created from, unless it has been deleted.
+    pub(crate) fn creator_of(thread_id: ThreadId, cx: &App) -> Option<(ThreadId, ManagedThread)> {
+        let creator = creator(thread_id, cx)?;
+        Some((creator, describe(creator, thread_id, cx).ok()?))
+    }
+
     pub(crate) fn check_can_create(caller: &acp_v2::SessionId, cx: &App) -> Result<()> {
         // Threads outside every panel aren't tracked, so they have no family to limit.
         let Some(caller) = Self::thread_for_session(caller, cx) else {

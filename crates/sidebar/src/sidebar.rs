@@ -135,6 +135,9 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    /// Threads whose sub-threads are hidden.
+    #[serde(default)]
+    collapsed_threads: Vec<ThreadId>,
 }
 
 #[derive(Debug, Default)]
@@ -356,6 +359,46 @@ struct ThreadEntry {
     highlight_positions: Vec<usize>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     diff_stats: DiffStats,
+    /// How many visible threads this one is nested under.
+    depth: usize,
+    sub_threads: SubThreads,
+}
+
+#[derive(Clone, Default)]
+enum SubThreads {
+    #[default]
+    None,
+    /// The sub-threads follow as separate entries.
+    Expanded,
+    /// Every thread nested below, at any depth.
+    Collapsed(Vec<Arc<ThreadEntry>>),
+}
+
+/// A thread and the visible threads nested below it, in display order.
+struct ThreadTree {
+    thread: Arc<ThreadEntry>,
+    below: Vec<Arc<ThreadEntry>>,
+    /// The latest activity of the thread and everything nested below it.
+    display_time: DateTime<Utc>,
+}
+
+impl ThreadTree {
+    fn without_sub_threads(thread: Arc<ThreadEntry>) -> Self {
+        let display_time = if thread.draft == Some(DraftKind::Empty) {
+            DateTime::<Utc>::MAX_UTC
+        } else {
+            Sidebar::thread_display_time(&thread.metadata)
+        };
+        Self {
+            thread,
+            below: Vec::new(),
+            display_time,
+        }
+    }
+
+    fn into_threads(self) -> impl Iterator<Item = Arc<ThreadEntry>> {
+        std::iter::once(self.thread).chain(self.below)
+    }
 }
 
 #[derive(Clone)]
@@ -382,6 +425,32 @@ impl ThreadEntry {
         self.is_background = info.is_background;
         self.is_title_generating = info.is_title_generating;
         self.diff_stats = info.diff_stats;
+    }
+
+    fn hidden_sub_threads(&self) -> &[Arc<ThreadEntry>] {
+        match &self.sub_threads {
+            SubThreads::Collapsed(hidden) => hidden,
+            SubThreads::None | SubThreads::Expanded => &[],
+        }
+    }
+
+    /// The status to show, which includes hidden sub-threads so that ones that are working
+    /// or need the user aren't missed.
+    fn displayed_status(&self) -> AgentThreadStatus {
+        let shows = |status| {
+            self.status == status
+                || self
+                    .hidden_sub_threads()
+                    .iter()
+                    .any(|thread| thread.status == status)
+        };
+        [
+            AgentThreadStatus::WaitingForConfirmation,
+            AgentThreadStatus::Running,
+        ]
+        .into_iter()
+        .find(|status| shows(*status))
+        .unwrap_or(self.status)
     }
 }
 
@@ -923,6 +992,8 @@ pub struct Sidebar {
     /// `agent.threads_sidebar.default_width`. Only a user-chosen width is persisted, so
     /// that changing the setting is not overridden by a width the user never
     /// picked. Serialization runs on many triggers besides resizing.
+    /// Threads whose sub-threads are hidden.
+    collapsed_threads: HashSet<ThreadId>,
     width_set_by_user: bool,
     focus_handle: FocusHandle,
     filter_editor: Entity<Editor>,
@@ -1117,6 +1188,7 @@ impl Sidebar {
             multi_workspace: multi_workspace.downgrade(),
             width: AgentSettings::get_global(cx).threads_sidebar.default_width,
             width_set_by_user: false,
+            collapsed_threads: HashSet::new(),
             focus_handle,
             filter_editor,
             rename_editor,
@@ -1835,6 +1907,8 @@ impl Sidebar {
                             highlight_positions: Vec::new(),
                             worktrees,
                             diff_stats: DiffStats::default(),
+                            depth: 0,
+                            sub_threads: SubThreads::None,
                         })
                     };
 
@@ -1978,6 +2052,15 @@ impl Sidebar {
                             Arc::make_mut(thread).apply_active_info(info);
                             new_live_statuses.insert(session_id, (status, thread_id));
                         }
+                    }
+
+                    if thread.draft.is_none()
+                        && let Some(title) = thread_store.read(cx).title_from_creator(
+                            thread.metadata.thread_id,
+                            &thread.metadata.agent_id,
+                        )
+                    {
+                        Arc::make_mut(thread).metadata.title = Some(title);
                     }
 
                     let session_id = &thread.metadata.session_id;
@@ -2149,7 +2232,11 @@ impl Sidebar {
                 Self::push_entries_by_display_time(
                     &mut entries,
                     matched_terminals,
-                    matched_threads,
+                    // Matches are listed flat, because their creators may not match.
+                    matched_threads
+                        .into_iter()
+                        .map(ThreadTree::without_sub_threads)
+                        .collect(),
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2199,7 +2286,7 @@ impl Sidebar {
                 Self::push_entries_by_display_time(
                     &mut entries,
                     terminals,
-                    threads,
+                    self.nest_sub_threads(threads, cx),
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -4622,6 +4709,17 @@ impl Sidebar {
                     cx.notify();
                 }
             }
+            Some(ListEntry::Thread(thread)) => match &thread.sub_threads {
+                SubThreads::None => {}
+                SubThreads::Expanded => {
+                    self.selection = Some(ix + 1);
+                    self.list_state.scroll_to_reveal_item(ix + 1);
+                    cx.notify();
+                }
+                SubThreads::Collapsed(_) => {
+                    self.set_sub_threads_collapsed(thread.metadata.thread_id, false, cx)
+                }
+            },
             _ => {}
         }
     }
@@ -4633,6 +4731,24 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let Some(ix) = self.selection else { return };
+
+        if let Some(ListEntry::Thread(thread)) = self.contents.entries.get(ix) {
+            if matches!(thread.sub_threads, SubThreads::Expanded) {
+                self.set_sub_threads_collapsed(thread.metadata.thread_id, true, cx);
+                return;
+            }
+            let parent_ix = thread.depth.checked_sub(1).and_then(|parent_depth| {
+                self.contents.entries[..ix].iter().rposition(|entry| {
+                    matches!(entry, ListEntry::Thread(thread) if thread.depth == parent_depth)
+                })
+            });
+            if let Some(parent_ix) = parent_ix {
+                self.selection = Some(parent_ix);
+                self.list_state.scroll_to_reveal_item(parent_ix);
+                cx.notify();
+                return;
+            }
+        }
 
         match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { key, .. }) => {
@@ -4665,6 +4781,14 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let Some(ix) = self.selection else { return };
+
+        if let Some(ListEntry::Thread(thread)) = self.contents.entries.get(ix)
+            && !matches!(thread.sub_threads, SubThreads::None)
+        {
+            let collapse = matches!(thread.sub_threads, SubThreads::Expanded);
+            self.set_sub_threads_collapsed(thread.metadata.thread_id, collapse, cx);
+            return;
+        }
 
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
@@ -6095,36 +6219,118 @@ impl Sidebar {
         metadata.interacted_at.unwrap_or(metadata.updated_at)
     }
 
+    /// Puts threads below the ones that created them. A thread whose creator isn't listed,
+    /// such as an archived one, goes below that thread's own creator instead.
+    fn nest_sub_threads(&self, threads: Vec<Arc<ThreadEntry>>, cx: &App) -> Vec<ThreadTree> {
+        fn build(
+            thread: Arc<ThreadEntry>,
+            depth: usize,
+            sub_threads: &mut HashMap<ThreadId, Vec<Arc<ThreadEntry>>>,
+            collapsed: &HashSet<ThreadId>,
+        ) -> ThreadTree {
+            let mut tree = ThreadTree::without_sub_threads(thread);
+            let thread_id = tree.thread.metadata.thread_id;
+            let Some(children) = sub_threads.remove(&thread_id) else {
+                Arc::make_mut(&mut tree.thread).depth = depth;
+                return tree;
+            };
+            let mut children = children
+                .into_iter()
+                .map(|child| build(child, depth + 1, sub_threads, collapsed))
+                .collect::<Vec<_>>();
+            children.sort_by_key(|child| std::cmp::Reverse(child.display_time));
+            // Otherwise, activity in a sub-thread could be far down the list.
+            tree.display_time = children
+                .iter()
+                .map(|child| child.display_time)
+                .fold(tree.display_time, DateTime::max);
+            let below = children.into_iter().flat_map(ThreadTree::into_threads);
+
+            let thread = Arc::make_mut(&mut tree.thread);
+            thread.depth = depth;
+            if collapsed.contains(&thread_id) {
+                let hidden = below
+                    .flat_map(|thread| {
+                        let nested = thread.hidden_sub_threads().to_vec();
+                        std::iter::once(thread).chain(nested)
+                    })
+                    .collect();
+                thread.sub_threads = SubThreads::Collapsed(hidden);
+            } else {
+                thread.sub_threads = SubThreads::Expanded;
+                tree.below = below.collect();
+            }
+            tree
+        }
+
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        let listed = threads
+            .iter()
+            .map(|thread| thread.metadata.thread_id)
+            .collect::<HashSet<_>>();
+        let mut roots = Vec::new();
+        let mut sub_threads = HashMap::<ThreadId, Vec<Arc<ThreadEntry>>>::new();
+        for thread in threads {
+            let parent = store
+                .creators(thread.metadata.thread_id)
+                .find(|creator| listed.contains(creator));
+            match parent {
+                Some(parent) => sub_threads.entry(parent).or_default().push(thread),
+                None => roots.push(thread),
+            }
+        }
+        roots
+            .into_iter()
+            .map(|thread| build(thread, 0, &mut sub_threads, &self.collapsed_threads))
+            .collect()
+    }
+
+    fn set_sub_threads_collapsed(
+        &mut self,
+        thread_id: ThreadId,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if collapsed {
+            self.collapsed_threads.insert(thread_id);
+        } else {
+            self.collapsed_threads.remove(&thread_id);
+        }
+        self.serialize(cx);
+        self.update_entries(cx);
+    }
+
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
-        threads: Vec<Arc<ThreadEntry>>,
+        threads: Vec<ThreadTree>,
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
-        fn display_time(entry: &ListEntry) -> DateTime<Utc> {
-            match entry {
-                ListEntry::Thread(thread) if thread.draft == Some(DraftKind::Empty) => {
-                    DateTime::<Utc>::MAX_UTC
-                }
-                ListEntry::Thread(thread) => Sidebar::thread_display_time(&thread.metadata),
-                ListEntry::Terminal(terminal) => terminal.metadata.created_at,
-                ListEntry::ProjectHeader { .. } => unreachable!(),
-            }
-        }
-
-        let row_entries = terminals
+        let rows = terminals
             .into_iter()
-            .map(ListEntry::Terminal)
-            .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .map(|terminal| {
+                (
+                    terminal.metadata.created_at,
+                    vec![ListEntry::Terminal(terminal)],
+                )
+            })
+            .chain(threads.into_iter().map(|tree| {
+                (
+                    tree.display_time,
+                    tree.into_threads().map(ListEntry::Thread).collect(),
+                )
+            }))
+            .sorted_by_key(|(display_time, _)| std::cmp::Reverse(*display_time));
 
-        for entry in row_entries {
+        for entry in rows.flat_map(|(_, entries)| entries) {
             if let ListEntry::Thread(thread) = &entry {
-                if let Some(session_id) = &thread.metadata.session_id {
-                    current_session_ids.insert(session_id.clone());
+                for thread in std::iter::once(thread).chain(thread.hidden_sub_threads()) {
+                    if let Some(session_id) = &thread.metadata.session_id {
+                        current_session_ids.insert(session_id.clone());
+                    }
+                    current_thread_ids.insert(thread.metadata.thread_id);
                 }
-                current_thread_ids.insert(thread.metadata.thread_id);
             }
             entries.push(entry);
         }
@@ -6154,6 +6360,49 @@ impl Sidebar {
         sort_time(left).cmp(&sort_time(right)).reverse()
     }
 
+    fn switcher_entry_for_thread(
+        &self,
+        thread: &ThreadEntry,
+        project_name: Option<SharedString>,
+        project_group_key: Option<&ProjectGroupKey>,
+        cx: &App,
+    ) -> Option<ThreadSwitcherEntry> {
+        if thread.draft == Some(DraftKind::Empty) {
+            return None;
+        }
+        if let ThreadEntryWorkspace::Closed { .. } = &thread.workspace {
+            let multi_workspace = self.multi_workspace.upgrade()?;
+            multi_workspace
+                .read(cx)
+                .workspaces_for_project_group(project_group_key?, cx)
+                .next()?;
+        }
+        Some(ThreadSwitcherEntry::Thread(ThreadSwitcherThreadEntry {
+            title: thread.metadata.display_title(),
+            icon: thread.icon,
+            icon_from_external_svg: thread.icon_from_external_svg.clone(),
+            status: thread.status,
+            metadata: thread.metadata.clone(),
+            workspace: thread.workspace.clone(),
+            project_name,
+            worktrees: thread
+                .worktrees
+                .iter()
+                .cloned()
+                .map(|mut worktree| {
+                    worktree.highlight_positions = Vec::new();
+                    worktree
+                })
+                .collect(),
+            diff_stats: thread.diff_stats,
+            is_draft: thread.draft.is_some(),
+            is_title_generating: thread.is_title_generating,
+            notified: self.contents.is_thread_notified(&thread.metadata.thread_id),
+            timestamp: format_history_entry_timestamp(Self::thread_display_time(&thread.metadata))
+                .into(),
+        }))
+    }
+
     fn mru_entries_for_switcher(&self, cx: &App) -> Vec<ThreadSwitcherEntry> {
         let mut current_header_label: Option<SharedString> = None;
         let mut current_header_key: Option<ProjectGroupKey> = None;
@@ -6161,57 +6410,27 @@ impl Sidebar {
             .contents
             .entries
             .iter()
-            .filter_map(|entry| match entry {
+            .flat_map(|entry| match entry {
                 ListEntry::ProjectHeader { label, key, .. } => {
                     current_header_label = Some(label.clone());
                     current_header_key = Some(key.clone());
-                    None
+                    Vec::new()
                 }
-                ListEntry::Thread(thread) => {
-                    if thread.draft == Some(DraftKind::Empty) {
-                        return None;
-                    }
-                    if let ThreadEntryWorkspace::Closed { .. } = &thread.workspace {
-                        let key = current_header_key.as_ref()?;
-                        let multi_workspace = self.multi_workspace.upgrade()?;
-                        multi_workspace
-                            .read(cx)
-                            .workspaces_for_project_group(key, cx)
-                            .next()?;
-                    }
-                    let workspace = thread.workspace.clone();
-                    let notified = self.contents.is_thread_notified(&thread.metadata.thread_id);
-                    let timestamp: SharedString =
-                        format_history_entry_timestamp(Self::thread_display_time(&thread.metadata))
-                            .into();
-                    Some(ThreadSwitcherEntry::Thread(ThreadSwitcherThreadEntry {
-                        title: thread.metadata.display_title(),
-                        icon: thread.icon,
-                        icon_from_external_svg: thread.icon_from_external_svg.clone(),
-                        status: thread.status,
-                        metadata: thread.metadata.clone(),
-                        workspace,
-                        project_name: current_header_label.clone(),
-                        worktrees: thread
-                            .worktrees
-                            .iter()
-                            .cloned()
-                            .map(|mut wt| {
-                                wt.highlight_positions = Vec::new();
-                                wt
-                            })
-                            .collect(),
-                        diff_stats: thread.diff_stats,
-                        is_draft: thread.draft.is_some(),
-                        is_title_generating: thread.is_title_generating,
-                        notified,
-                        timestamp,
-                    }))
-                }
+                ListEntry::Thread(thread) => std::iter::once(thread)
+                    .chain(thread.hidden_sub_threads())
+                    .filter_map(|thread| {
+                        self.switcher_entry_for_thread(
+                            thread,
+                            current_header_label.clone(),
+                            current_header_key.as_ref(),
+                            cx,
+                        )
+                    })
+                    .collect(),
                 ListEntry::Terminal(terminal) => {
                     let timestamp: SharedString =
                         format_history_entry_timestamp(terminal.metadata.created_at).into();
-                    Some(ThreadSwitcherEntry::Terminal(ThreadSwitcherTerminalEntry {
+                    vec![ThreadSwitcherEntry::Terminal(ThreadSwitcherTerminalEntry {
                         metadata: terminal.metadata.clone(),
                         workspace: terminal.workspace.clone(),
                         project_name: current_header_label.clone(),
@@ -6228,7 +6447,7 @@ impl Sidebar {
                             .contents
                             .is_terminal_notified(terminal.metadata.terminal_id),
                         timestamp,
-                    }))
+                    })]
                 }
             })
             .collect();
@@ -6536,7 +6755,46 @@ impl Sidebar {
         is_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let has_notification = self.contents.is_thread_notified(&thread.metadata.thread_id);
+        let hidden_sub_threads = thread.hidden_sub_threads();
+        let has_notification = std::iter::once(thread)
+            .chain(hidden_sub_threads.iter().map(Arc::as_ref))
+            .any(|thread| self.contents.is_thread_notified(&thread.metadata.thread_id));
+        // A hidden sub-thread that is open has no row of its own to highlight.
+        let is_active = is_active
+            || self.active_entry.as_ref().is_some_and(|active| {
+                hidden_sub_threads
+                    .iter()
+                    .any(|thread| active.is_active_thread(&thread.metadata.thread_id))
+            });
+        let sub_threads_toggle = match &thread.sub_threads {
+            SubThreads::None => None,
+            SubThreads::Expanded => Some(true),
+            SubThreads::Collapsed(_) => Some(false),
+        }
+        .map(|is_expanded| {
+            let thread_id = thread.metadata.thread_id;
+            IconButton::new(
+                ("toggle-sub-threads", ix),
+                if is_expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+            )
+            .shape(ui::IconButtonShape::Square)
+            .size(ui::ButtonSize::None)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .tooltip(Tooltip::text(if is_expanded {
+                "Hide Sub-Threads"
+            } else {
+                "Show Sub-Threads"
+            }))
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                cx.stop_propagation();
+                this.set_sub_threads_collapsed(thread_id, is_expanded, cx);
+            }))
+        });
 
         let title: SharedString = thread.metadata.display_title();
         let metadata = thread.metadata.clone();
@@ -6595,7 +6853,11 @@ impl Sidebar {
             .when(is_draft, |this| {
                 this.icon_color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.2)))
             })
-            .status(thread.status)
+            .status(thread.displayed_status())
+            .depth(thread.depth)
+            .when_some(sub_threads_toggle, |this, toggle| {
+                this.sub_threads_toggle(toggle)
+            })
             .when_some(icon_svg, |this, svg| {
                 this.custom_icon_from_external_svg(svg)
             })
@@ -8264,7 +8526,8 @@ impl WorkspaceSidebar for Sidebar {
         self.show_thread_import_modal("action", window, cx);
     }
 
-    fn serialized_state(&self, _cx: &App) -> Option<String> {
+    fn serialized_state(&self, cx: &App) -> Option<String> {
+        let store = ThreadMetadataStore::global(cx).read(cx);
         let serialized = SerializedSidebar {
             width: self.width_set_by_user.then(|| f32::from(self.width)),
             width_set_by_user: self.width_set_by_user,
@@ -8272,6 +8535,13 @@ impl WorkspaceSidebar for Sidebar {
                 SidebarView::ThreadList => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            collapsed_threads: self
+                .collapsed_threads
+                .iter()
+                .copied()
+                .filter(|thread_id| store.created_by(*thread_id).next().is_some())
+                .sorted_by_key(|thread_id| thread_id.to_key_string())
+                .collect(),
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -8290,6 +8560,10 @@ impl WorkspaceSidebar for Sidebar {
             {
                 self.width = px(width).clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH);
                 self.width_set_by_user = true;
+            }
+            if !serialized.collapsed_threads.is_empty() {
+                self.collapsed_threads = serialized.collapsed_threads.into_iter().collect();
+                self.schedule_update_entries(false, cx);
             }
             if serialized.active_view == SerializedSidebarView::History {
                 cx.defer_in(window, |this, window, cx| {

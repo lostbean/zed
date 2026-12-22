@@ -1,4 +1,6 @@
-use crate::{CommonAnimationExt, DiffStat, GradientFade, HighlightedLabel, Tooltip, prelude::*};
+use crate::{
+    CommonAnimationExt, DiffStat, Disclosure, GradientFade, HighlightedLabel, Tooltip, prelude::*,
+};
 
 use gpui::{
     Animation, AnimationExt, ClickEvent, Hsla, MouseButton, SharedString,
@@ -69,6 +71,8 @@ pub struct ThreadItem {
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     action_slot: Option<AnyElement>,
     base_bg: Option<Hsla>,
+    depth: usize,
+    sub_threads_toggle: Option<AnyElement>,
 }
 
 impl ThreadItem {
@@ -103,6 +107,8 @@ impl ThreadItem {
             on_hover: Box::new(|_, _, _| {}),
             action_slot: None,
             base_bg: None,
+            depth: 0,
+            sub_threads_toggle: None,
         }
     }
 
@@ -243,6 +249,19 @@ impl ThreadItem {
 
     pub fn base_bg(mut self, color: Hsla) -> Self {
         self.base_bg = Some(color);
+        self
+    }
+
+    /// How many threads this one is nested under.
+    pub fn depth(mut self, depth: usize) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// A control below the icon that shows or hides the threads nested under this one.
+    /// Requires a timestamp or other metadata, which it is shown next to.
+    pub fn sub_threads_toggle(mut self, element: impl IntoElement) -> Self {
+        self.sub_threads_toggle = Some(element.into_any_element());
         self
     }
 }
@@ -445,6 +464,9 @@ impl RenderOnce for ThreadItem {
             .w_full()
             .py_1()
             .px_1p5()
+            .when(self.depth > 0, |this| {
+                this.pl(rems_from_px(6. + 14. * self.depth as f32))
+            })
             .when(self.selected, |s| s.bg(color.ghost_element_selected))
             .border_1()
             .border_r_2()
@@ -503,7 +525,16 @@ impl RenderOnce for ThreadItem {
                 this.child(
                     h_flex()
                         .gap_1p5()
-                        .child(icon_container()) // Icon Spacing
+                        .child(
+                            // Without a toggle, this only aligns the metadata with the title.
+                            icon_container().children(self.sub_threads_toggle.map(|toggle| {
+                                div()
+                                    .child(toggle)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                            })),
+                        )
                         .when(self.archived, |this| {
                             this.child(
                                 Icon::new(IconName::Archive).size(IconSize::XSmall).color(
@@ -723,6 +754,23 @@ impl Component for ThreadItem {
                             .icon(IconName::AiClaude)
                             .timestamp("23h")
                             .status(AgentThreadStatus::Running),
+                    )
+                    .into_any_element(),
+            ),
+            single_example(
+                "With a Sub-Thread",
+                container()
+                    .child(
+                        ThreadItem::new("ti-3a", "Compare the two parsers")
+                            .icon(IconName::AiClaude)
+                            .timestamp("5m")
+                            .sub_threads_toggle(Disclosure::new("ti-3a-toggle", true)),
+                    )
+                    .child(
+                        ThreadItem::new("ti-3b", "Benchmark the old parser")
+                            .icon(IconName::AiOpenAi)
+                            .timestamp("2m")
+                            .depth(1),
                     )
                     .into_any_element(),
             ),

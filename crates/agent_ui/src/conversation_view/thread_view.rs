@@ -5820,6 +5820,48 @@ impl ThreadView {
         )
     }
 
+    /// Links to the thread whose agent created this one.
+    fn render_creator(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.parent_session_id.is_some() {
+            return None;
+        }
+        let (creator_id, creator) = ThreadFamilies::creator_of(self.root_thread_id, cx)?;
+        Some(
+            h_flex()
+                .w_full()
+                .flex_none()
+                .p_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().editor_background.opacity(0.2))
+                .child(
+                    ButtonLike::new("creator_thread")
+                        .full_width()
+                        .disabled(!ThreadFamilies::can_open(creator_id, cx))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(IconName::ArrowUp)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Label::new(format!("Created by {}", creator.title))
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .tooltip(Tooltip::text("Open Thread"))
+                        .on_click(move |_, _, cx| ThreadFamilies::open(creator_id, cx)),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Lists the threads that this thread's agent created.
     fn render_sub_threads(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.parent_session_id.is_some() {
@@ -14925,6 +14967,7 @@ impl Render for ThreadView {
             }))
             .size_full()
             .children(self.render_subagent_titlebar(cx))
+            .children(self.render_creator(cx))
             .children(self.render_sub_threads(cx))
             .when_some(
                 self.thread_search_visible

@@ -12,7 +12,7 @@ use agent_ui::{
         active_session_id, active_thread_id, open_thread_with_connection,
         open_thread_with_custom_connection, send_message,
     },
-    thread_metadata_store::{ThreadMetadata, WorktreePaths},
+    thread_metadata_store::{ThreadCreator, ThreadMetadata, WorktreePaths},
 };
 use chrono::DateTime;
 use fs::{FakeFs, Fs};
@@ -1479,6 +1479,11 @@ fn visible_entries_as_strings(
                         let worktree = format_linked_worktree_chips(&thread.worktrees);
 
                         {
+                            let indent = "  ".repeat(thread.depth + 1);
+                            let hidden = match thread.hidden_sub_threads().len() {
+                                0 => String::new(),
+                                count => format!(" [+{count}]"),
+                            };
                             let live = if thread.is_live { " *" } else { "" };
                             let status_str = match thread.status {
                                 AgentThreadStatus::Running => " (running)",
@@ -1494,7 +1499,9 @@ fn visible_entries_as_strings(
                             } else {
                                 ""
                             };
-                            format!("  {title}{worktree}{live}{status_str}{notified}{selected}")
+                            format!(
+                                "{indent}{title}{worktree}{live}{status_str}{notified}{hidden}{selected}"
+                            )
                         }
                     }
                     ListEntry::Terminal(terminal) => {
@@ -1506,6 +1513,135 @@ fn visible_entries_as_strings(
             })
             .collect()
     })
+}
+
+fn thread_id_for_session(session_id: &str, cx: &mut VisualTestContext) -> ThreadId {
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry_by_session(&acp::SessionId::new(Arc::from(session_id)))
+            .expect("saved thread")
+            .thread_id
+    })
+}
+
+fn set_creator(thread_id: ThreadId, creator: ThreadId, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_creator(
+                thread_id,
+                ThreadCreator {
+                    thread_id: creator,
+                    title: "Given title".into(),
+                },
+                cx,
+            )
+        })
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_sub_threads_are_nested_below_their_creator(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_n_test_threads(5, &project, cx).await;
+    let [first, second, third, fourth] =
+        ["thread-0", "thread-1", "thread-2", "thread-3"].map(|id| thread_id_for_session(id, cx));
+    set_creator(fourth, first, cx);
+    set_creator(second, fourth, cx);
+    set_creator(third, first, cx);
+
+    let expanded = [
+        "v [my-project]",
+        "  Thread 5",
+        "  Thread 1",
+        "    Thread 4",
+        "      Thread 2",
+        "    Thread 3",
+    ];
+    assert_eq!(visible_entries_as_strings(&sidebar, cx), expanded);
+
+    // Collapsing with the keyboard hides every level, and keeps what the user has to know.
+    focus_sidebar(&sidebar, cx);
+    sidebar.update(cx, |sidebar, _| {
+        sidebar.contents.notified_threads.insert(second);
+        sidebar.selection = Some(4);
+    });
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| sidebar.selection),
+        Some(3),
+        "a sub-thread without its own sub-threads moves to its creator"
+    );
+    sidebar.update(cx, |sidebar, _| sidebar.selection = Some(2));
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+    let collapsed = [
+        "v [my-project]",
+        "  Thread 5",
+        "  Thread 1 [+3]  <== selected",
+    ];
+    assert_eq!(visible_entries_as_strings(&sidebar, cx), collapsed);
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert!(sidebar.contents.is_thread_notified(&second));
+        assert_eq!(sidebar.mru_entries_for_switcher(cx).len(), 5);
+        let Some(ListEntry::Thread(thread)) = sidebar.contents.entries.get(2) else {
+            panic!("expected a thread");
+        };
+        let mut thread = ThreadEntry::clone(thread);
+        thread.status = AgentThreadStatus::Running;
+        let SubThreads::Collapsed(hidden) = &mut thread.sub_threads else {
+            panic!("expected hidden sub-threads");
+        };
+        Arc::make_mut(&mut hidden[1]).status = AgentThreadStatus::WaitingForConfirmation;
+        assert_eq!(
+            thread.displayed_status(),
+            AgentThreadStatus::WaitingForConfirmation
+        );
+    });
+
+    let serialized = sidebar
+        .read_with(cx, |sidebar, cx| sidebar.serialized_state(cx))
+        .expect("serialized state");
+    cx.dispatch_action(SelectChild);
+    cx.run_until_parked();
+    assert_eq!(visible_entries_as_strings(&sidebar, cx).len(), 6);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.selection = None;
+        sidebar.restore_serialized_state(&serialized, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        visible_entries_as_strings(&sidebar, cx),
+        ["v [my-project]", "  Thread 5", "  Thread 1 [+3]"]
+    );
+
+    // Searching finds hidden threads.
+    type_in_search(&sidebar, "Thread 2", cx);
+    assert!(
+        visible_entries_as_strings(&sidebar, cx)
+            .iter()
+            .any(|entry| entry.starts_with("  Thread 2"))
+    );
+    type_in_search(&sidebar, "", cx);
+
+    // Sub-threads of a thread that isn't listed move up a level.
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(fourth, None, cx))
+    });
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.selection = None;
+        sidebar.set_sub_threads_collapsed(first, false, cx);
+    });
+    cx.run_until_parked();
+    let visible = visible_entries_as_strings(&sidebar, cx);
+    assert_eq!(visible.len(), 5);
+    assert!(visible[3].starts_with("    Thread 3"));
+    assert!(visible[4].starts_with("    Thread 2"));
 }
 
 #[gpui::test]
@@ -2128,6 +2264,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        collapsed_threads: Vec::new(),
     })
     .expect("serialization should succeed");
 
@@ -2418,6 +2555,8 @@ async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAp
             highlight_positions: Vec::new(),
             worktrees: Vec::new(),
             diff_stats: DiffStats::default(),
+            depth: 0,
+            sub_threads: SubThreads::None,
         }))
     };
 
@@ -2510,6 +2649,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                sub_threads: SubThreads::None,
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2537,6 +2678,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                sub_threads: SubThreads::None,
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -2564,6 +2707,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                sub_threads: SubThreads::None,
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -2592,6 +2737,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                sub_threads: SubThreads::None,
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -2620,6 +2767,8 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                depth: 0,
+                sub_threads: SubThreads::None,
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {

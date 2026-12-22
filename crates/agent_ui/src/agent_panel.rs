@@ -15539,6 +15539,8 @@ mod tests {
         let children = cx.update(|_, cx| ThreadFamilies::created_by(root_id, cx));
         assert_eq!(children.len(), 14, "only direct children are listed");
         assert_eq!(children[0].0, child_id, "oldest first");
+        let creator = cx.update(|_, cx| ThreadFamilies::creator_of(child_id, cx));
+        assert_eq!(creator.map(|(id, _)| id), Some(root_id));
 
         cx.update(|_, cx| ThreadFamilies::open(child_id, cx));
         cx.run_until_parked();

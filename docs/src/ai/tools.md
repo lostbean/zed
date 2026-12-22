@@ -119,7 +119,7 @@ Create agent threads that appear in the sidebar, and work with them afterwards. 
 
 An agent can only reach threads in its own creation tree, never your other conversations. These links are saved, so they still apply after you restart Zed. To stop agents from starting each other endlessly, threads can be nested three levels deep, and a tree can have 16 open threads.
 
-A thread that created others lists them at the top, with their agent and status. Click one to open it.
+A thread that created others lists them at the top, with their agent and status. Click one to open it. The created thread has a link back at the top. In the [Threads Sidebar](./parallel-agents.md#sub-threads), created threads are nested under their creator.
 
 External agents can use these tools too, if you [turn that on](./external-agents.md#thread-tools).
 
