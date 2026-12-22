@@ -3,6 +3,7 @@ use crate::{
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
+    thread_family::ThreadFamilies,
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
@@ -15,8 +16,8 @@ use acp_thread::{
     ToolCallLocation, decode_path_escapes,
 };
 use agent::{
-    SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue, SkillLoadingIssueKind,
-    SkillLoadingIssuesUpdated, ThreadSandbox, VerifiedSandboxStatus,
+    ManagedThread, ManagedThreadStatus, SandboxStatusKey, SandboxStatusRefresh, SkillLoadingIssue,
+    SkillLoadingIssueKind, SkillLoadingIssuesUpdated, ThreadSandbox, VerifiedSandboxStatus,
 };
 use agent_settings::UserAgentsMd;
 use agent_skills::MAX_SKILL_DESCRIPTION_LEN;
@@ -771,6 +772,7 @@ pub struct ThreadView {
     pub edits_expanded: bool,
     pub plan_expanded: bool,
     pub queue_expanded: bool,
+    sub_threads_expanded: bool,
     pub editor_expanded: bool,
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
@@ -1384,6 +1386,7 @@ impl ThreadView {
             edits_expanded: false,
             plan_expanded: false,
             queue_expanded: true,
+            sub_threads_expanded: true,
             editor_expanded: false,
             should_be_following: false,
             editing_message: None,
@@ -5815,6 +5818,144 @@ impl ThreadView {
                         ),
                 ),
         )
+    }
+
+    /// Lists the threads that this thread's agent created.
+    fn render_sub_threads(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.parent_session_id.is_some() {
+            return None;
+        }
+        let threads = ThreadFamilies::created_by(self.root_thread_id, cx);
+        if threads.is_empty() {
+            return None;
+        }
+
+        let title = match threads.len() {
+            1 => "1 Sub-Thread".to_string(),
+            count => format!("{count} Sub-Threads"),
+        };
+        let count = |matches: fn(ManagedThreadStatus) -> bool| {
+            threads
+                .iter()
+                .filter(|(_, thread)| matches(thread.status))
+                .count()
+        };
+        let running = count(ManagedThreadStatus::is_busy);
+        let waiting = count(|status| status == ManagedThreadStatus::WaitingForInput);
+        let expanded = self.sub_threads_expanded;
+        let agent_server_store = self
+            .project
+            .upgrade()
+            .map(|project| project.read(cx).agent_server_store().clone());
+
+        Some(
+            v_flex()
+                .w_full()
+                .flex_none()
+                .border_b_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().editor_background.opacity(0.2))
+                .child(
+                    h_flex()
+                        .id("sub_threads_summary")
+                        .p_1()
+                        .gap_1()
+                        .child(Disclosure::new("sub_threads_disclosure", expanded))
+                        .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
+                        .when(running > 0, |this| {
+                            this.child(
+                                Label::new(format!("• {running} running"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .when(waiting > 0, |this| {
+                            this.child(
+                                Label::new(format!("• {waiting} waiting for you"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning),
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sub_threads_expanded = !this.sub_threads_expanded;
+                            cx.notify();
+                        })),
+                )
+                .when(expanded, |this| {
+                    this.child(
+                        v_flex()
+                            .id("sub_threads")
+                            .max_h_40()
+                            .overflow_y_scroll()
+                            .px_1()
+                            .pb_1()
+                            .children(threads.into_iter().enumerate().map(
+                                |(index, (thread_id, thread))| {
+                                    let agent_name = agent_server_store
+                                        .as_ref()
+                                        .and_then(|store| {
+                                            store.read(cx).agent_display_name(&AgentId::new(
+                                                thread.agent_id.clone(),
+                                            ))
+                                        })
+                                        .unwrap_or_else(|| thread.agent_id.clone().into());
+                                    Self::render_sub_thread(
+                                        index, thread_id, thread, agent_name, cx,
+                                    )
+                                },
+                            )),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_sub_thread(
+        index: usize,
+        thread_id: ThreadId,
+        thread: ManagedThread,
+        agent_name: SharedString,
+        cx: &App,
+    ) -> impl IntoElement {
+        let (icon, color, status) = match thread.status {
+            ManagedThreadStatus::Starting => (IconName::LoadCircle, Color::Muted, "Starting"),
+            ManagedThreadStatus::Running => (IconName::LoadCircle, Color::Accent, "Running"),
+            ManagedThreadStatus::WaitingForInput => {
+                (IconName::Warning, Color::Warning, "Waiting for you")
+            }
+            ManagedThreadStatus::Idle => (IconName::Check, Color::Success, "Done"),
+            ManagedThreadStatus::Failed => (IconName::XCircle, Color::Error, "Failed"),
+            ManagedThreadStatus::Closed => (IconName::Circle, Color::Muted, "Closed"),
+        };
+        let icon = Icon::new(icon).size(IconSize::Small).color(color);
+
+        ButtonLike::new(("sub-thread", index))
+            .full_width()
+            .disabled(!ThreadFamilies::can_open(thread_id, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(if thread.status.is_busy() {
+                        icon.with_rotate_animation(3).into_any_element()
+                    } else {
+                        icon.into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(thread.title).size(LabelSize::Small).truncate()),
+                    )
+                    .child(
+                        Label::new(format!("{agent_name} • {status}"))
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .tooltip(Tooltip::text("Open Thread"))
+            .on_click(move |_, _, cx| ThreadFamilies::open(thread_id, cx))
     }
 
     pub(crate) fn render_message_editor(
@@ -14784,6 +14925,7 @@ impl Render for ThreadView {
             }))
             .size_full()
             .children(self.render_subagent_titlebar(cx))
+            .children(self.render_sub_threads(cx))
             .when_some(
                 self.thread_search_visible
                     .then(|| self.thread_search_bar.clone())

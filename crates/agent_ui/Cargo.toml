@@ -128,6 +128,7 @@ language = { workspace = true, "features" = ["test-support"] }
 language_model = { workspace = true, "features" = ["test-support"] }
 picker = { workspace = true, features = ["test-support"] }
 pretty_assertions.workspace = true
+net.workspace = true
 project = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }
 remote_connection = { workspace = true, features = ["test-support"] }
@@ -135,6 +136,7 @@ remote_connection = { workspace = true, features = ["test-support"] }
 search = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 shlex.workspace = true
+smol.workspace = true
 tempfile.workspace = true
 vim.workspace = true
 terminal = { workspace = true, features = ["test-support"] }

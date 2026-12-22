@@ -27,6 +27,7 @@ pub mod test_support;
 mod thread_family;
 mod thread_import;
 pub mod thread_metadata_store;
+mod thread_tools_server;
 pub mod thread_worktree_archive;
 
 pub mod threads_archive_view;
@@ -682,6 +683,7 @@ pub fn init(
         init_language_model_settings(cx);
     }
     agent_panel::init(cx);
+    thread_tools_server::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
@@ -1193,6 +1195,7 @@ mod tests {
             show_merge_conflict_indicator: true,
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,
+            external_agent_thread_tools: false,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 auto_open: true,
                 default_width: px(300.),

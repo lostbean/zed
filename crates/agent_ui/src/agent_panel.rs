@@ -4653,6 +4653,44 @@ impl AgentPanel {
         );
     }
 
+    pub(crate) fn show_thread(
+        panel: &Entity<Self>,
+        agent: Agent,
+        thread_id: ThreadId,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(workspace) = panel.read(cx).workspace.upgrade() else {
+            return;
+        };
+        window.activate_window();
+        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.activate(workspace.clone(), None, window, cx)
+            });
+        }
+        let work_dirs = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            let metadata = store.read(cx).entry(thread_id)?;
+            Some(metadata.folder_paths().clone())
+        });
+        panel.update(cx, |panel, cx| {
+            panel.load_agent_thread(
+                agent,
+                thread_id,
+                work_dirs,
+                Some(title),
+                true,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            )
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.focus_panel::<Self>(window, cx);
+        });
+    }
+
     pub(crate) fn create_agent_thread_with_server(
         &mut self,
         agent: Agent,
@@ -4734,7 +4772,12 @@ impl AgentPanel {
             )
         });
 
-        ThreadFamilies::register(&conversation_view, window.window_handle(), cx);
+        ThreadFamilies::register(
+            &conversation_view,
+            cx.weak_entity(),
+            window.window_handle(),
+            cx,
+        );
 
         cx.observe_in(
             &conversation_view,
@@ -4890,6 +4933,9 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
         let panel = self.panel.clone();
         let window = self.window;
         cx.spawn(async move |cx| {
+            if let Some(caller) = &caller {
+                cx.update(|cx| ThreadFamilies::check_can_create(caller, cx))?;
+            }
             let agent_choice = match request.agent_id.as_deref() {
                 None => None,
                 Some(id) if id == agent::ZED_AGENT_ID.as_ref() => Some(Agent::NativeAgent),
@@ -5004,6 +5050,11 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             // still the right context for the `create_thread_with_options`
             // call regardless of which panel ends up the target.
             let target_window = window;
+
+            // Checked again because other threads may have been created during the awaits above.
+            if let Some(caller) = &caller {
+                cx.update(|cx| ThreadFamilies::check_can_create(caller, cx))?;
+            }
 
             // We deliberately don't wait for the new thread's session to
             // become available here: other tools identify the thread by its
@@ -15258,6 +15309,240 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    async fn test_external_agents_manage_threads_over_mcp(cx: &mut TestAppContext) {
+        use futures::{AsyncBufReadExt as _, AsyncWriteExt as _, io::BufReader};
+        use serde_json::Value;
+
+        // The server is reached over a real socket.
+        cx.executor().allow_parking();
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        let creator = active_session_id(&panel, &cx);
+        let creator_view = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().expect("active").clone()
+        });
+        let (creator_id, creator_thread) = creator_view.read_with(&cx, |view, cx| {
+            (view.thread_id, view.root_thread(cx).expect("thread"))
+        });
+        let set_enabled = |enabled: bool, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                AgentSettings::override_global(
+                    AgentSettings {
+                        external_agent_thread_tools: enabled,
+                        ..AgentSettings::get_global(cx).clone()
+                    },
+                    cx,
+                )
+            })
+        };
+        let provide_server = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                crate::thread_tools_server::init(cx);
+                let provider = cx
+                    .global::<agent_servers::SessionMcpServerProvider>()
+                    .0
+                    .clone();
+                provider(cx)
+            })
+        };
+        assert!(provide_server(&mut cx).is_none(), "off by default");
+        set_enabled(true, &mut cx);
+        let server = provide_server(&mut cx).expect("server");
+        assert_eq!(server.args[0], "--mcp-relay");
+        let stream = net::async_net::UnixStream::connect(&server.args[1])
+            .await
+            .expect("connect");
+        cx.update(|_, cx| (server.attach)(&creator_thread, cx));
+
+        let (read, mut write) = futures::AsyncReadExt::split(stream);
+        let mut read = BufReader::new(read);
+        let mut request = async |method: &str, params: Value| {
+            let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+            write
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .expect("send");
+        };
+        let mut response = async || {
+            let mut line = String::new();
+            read.read_line(&mut line).await.expect("receive");
+            serde_json::from_str::<Value>(&line).expect("parse")["result"].take()
+        };
+        let call = |name: &str, arguments: Value| json!({ "name": name, "arguments": arguments });
+        let text = |response: &Value| {
+            response["content"][0]["text"]
+                .as_str()
+                .expect("text")
+                .to_string()
+        };
+        let answer = async |option: &str, cx: &mut VisualTestContext| {
+            let tool_call_id = loop {
+                cx.run_until_parked();
+                let pending = creator_view.read_with(cx, |view, cx| {
+                    view.pending_tool_call(cx).map(|(_, id, _)| id)
+                });
+                if let Some(id) = pending {
+                    break id;
+                }
+                smol::future::yield_now().await;
+            };
+            let kind = match option {
+                "allow" => acp_v2::PermissionOptionKind::AllowOnce,
+                "allow_always" => acp_v2::PermissionOptionKind::AllowAlways,
+                _ => acp_v2::PermissionOptionKind::RejectOnce,
+            };
+            creator_thread.update(cx, |thread, cx| {
+                thread.authorize_tool_call(
+                    tool_call_id,
+                    acp_thread::SelectedPermissionOutcome::new(option.to_string().into(), kind),
+                    cx,
+                )
+            });
+        };
+
+        request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" },
+            }),
+        )
+        .await;
+        assert_eq!(response().await["protocolVersion"], "2025-06-18");
+        request("ping", json!({})).await;
+        assert_eq!(response().await, json!({}));
+        request("tools/list", json!({})).await;
+        assert_eq!(
+            response().await["tools"]
+                .as_array()
+                .map(|tools| tools.len()),
+            Some(6)
+        );
+
+        panel.update(&mut cx, |panel, _| panel.selected_agent = Agent::Stub);
+        let create = call(
+            "create_thread",
+            json!({ "title": "Child", "prompt": "Work" }),
+        );
+        request("tools/call", create.clone()).await;
+        answer("deny", &mut cx).await;
+        let denied = response().await;
+        assert_eq!(denied["isError"], true, "{denied}");
+        let created_by_creator = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| ThreadFamilies::created_by(creator_id, cx))
+        };
+        assert!(created_by_creator(&mut cx).is_empty());
+
+        request("tools/call", create.clone()).await;
+        answer("allow_always", &mut cx).await;
+        let created = response().await;
+        assert_eq!(created["isError"], false, "{created}");
+        let created: Value = serde_json::from_str(&text(&created)).expect("parse");
+        let children = created_by_creator(&mut cx);
+        assert_eq!(children.len(), 1);
+        assert_eq!(created["thread_id"], children[0].1.thread_id);
+        assert_eq!(children[0].1.title, "Child");
+
+        request("tools/call", create.clone()).await;
+        let second = response().await;
+        assert_eq!(second["isError"], false, "allowed for the thread: {second}");
+        assert_eq!(created_by_creator(&mut cx).len(), 2);
+
+        let creator_key = creator_id.to_key_string();
+        request(
+            "tools/call",
+            call(
+                "send_message_to_thread",
+                json!({ "thread_id": "unknown", "message": "hi" }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            response().await["isError"],
+            true,
+            "unrelated threads are rejected without asking the user"
+        );
+        request("tools/call", call("list_threads", json!({}))).await;
+        assert!(text(&response().await).contains(&creator_key));
+
+        set_enabled(false, &mut cx);
+        request("tools/call", call("list_threads", json!({}))).await;
+        assert_eq!(
+            response().await["isError"],
+            true,
+            "turning the setting off applies to open threads"
+        );
+        assert_eq!(creator, active_session_id(&panel, &cx));
+    }
+
+    #[gpui::test]
+    async fn test_thread_creation_limits_and_opening_sub_threads(cx: &mut TestAppContext) {
+        use agent::SiblingThreadHost as _;
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        panel.update(&mut cx, |panel, _| panel.selected_agent = Agent::Stub);
+        let root = active_session_id(&panel, &cx);
+        let root_id = active_thread_id(&panel, &cx);
+        let host = panel.update_in(&mut cx, |_, window, cx| {
+            Rc::new(AgentPanelSiblingHost::new(
+                cx.weak_entity(),
+                window.window_handle(),
+            ))
+        });
+        let create = async |caller: &acp_v2::SessionId, cx: &mut VisualTestContext| {
+            let created = host
+                .create_sibling_thread(
+                    Some(caller.clone()),
+                    agent::SiblingThreadRequest {
+                        title: "Child".into(),
+                        prompt: "Do the work".into(),
+                        agent_id: None,
+                        model: None,
+                        use_new_worktree: false,
+                        worktree_name: None,
+                        base_ref: None,
+                    },
+                    &mut cx.to_async(),
+                )
+                .await?;
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, cx| {
+                let (id, view) = panel
+                    .retained_threads
+                    .iter()
+                    .find(|(id, _)| id.to_key_string() == created.thread_id)
+                    .expect("the child is retained");
+                let thread = view.read(cx).root_thread(cx).expect("connected");
+                anyhow::Ok((*id, thread.read(cx).session_id().clone()))
+            })
+        };
+
+        let (child_id, child) = create(&root, &mut cx).await.expect("first level");
+        let (_, grandchild) = create(&child, &mut cx).await.expect("second level");
+        let (_, last) = create(&grandchild, &mut cx).await.expect("third level");
+        let error = create(&last, &mut cx).await.expect_err("too deep");
+        assert!(error.to_string().contains("nested"), "{error}");
+
+        for _ in 3..16 {
+            create(&root, &mut cx).await.expect("below the limit");
+        }
+        let error = create(&child, &mut cx).await.expect_err("too many");
+        assert!(error.to_string().contains("limit"), "{error}");
+
+        let children = cx.update(|_, cx| ThreadFamilies::created_by(root_id, cx));
+        assert_eq!(children.len(), 14, "only direct children are listed");
+        assert_eq!(children[0].0, child_id, "oldest first");
+
+        cx.update(|_, cx| ThreadFamilies::open(child_id, cx));
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), child_id);
     }
 
     #[cfg(feature = "audio")]

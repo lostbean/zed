@@ -7084,6 +7084,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `dock`                                 | `"left"`                                        | Dock on the `"left"`, `"right"`, or `"bottom"`.                                                                   |
 | `default_height`                       | `320`                                           | Default height in pixels when bottom-docked.                                                                      |
 | `max_idle_retained_threads`            | `5`                                             | Maximum eligible idle, reloadable threads retained in memory; `0` unloads every eligible idle thread.             |
+| `external_agent_thread_tools`          | `false`                                         | Let external agents create and work with other agent threads. Applies to threads opened after it is changed.      |
 | `limit_content_width`                  | `true`                                          | Constrain and center panel content using `max_content_width`.                                                     |
 | `max_content_width`                    | `850`                                           | Content-width limit in pixels when `limit_content_width` is enabled.                                              |
 | `default_model.provider`               | `"zed.dev"`                                     | Provider of the default model for new threads.                                                                    |

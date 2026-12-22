@@ -17,6 +17,35 @@ pub use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(target_os = "windows")]
 pub use stream::*;
 
+/// Relays this process's stdin and stdout to a Unix socket until either side closes, for
+/// programs that can only talk to a server through a child process.
+pub fn relay_stdio(socket: &std::path::Path) -> std::io::Result<()> {
+    let mut input = UnixStream::connect(socket)?;
+    let mut output = input.try_clone()?;
+    std::thread::spawn(move || {
+        let result = relay(&mut std::io::stdin().lock(), &mut input);
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    });
+    relay(&mut output, &mut std::io::stdout().lock())
+}
+
+/// Unlike `std::io::copy`, flushes after every read so that messages aren't held back.
+fn relay(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<()> {
+    let mut buffer = [0; 8 * 1024];
+    loop {
+        let length = match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(length) => length,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if let Some(bytes) = buffer.get(..length) {
+            to.write_all(bytes)?;
+            to.flush()?;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};

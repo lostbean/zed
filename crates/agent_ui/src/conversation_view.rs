@@ -2078,7 +2078,7 @@ impl ConversationView {
     /// User renames are stored in ThreadMetadataStore.
     /// Some agents can't set titles directly, so this should be checked
     /// when rendering the thread's title.
-    fn title_override(&self, cx: &App) -> Option<SharedString> {
+    pub(crate) fn title_override(&self, cx: &App) -> Option<SharedString> {
         ThreadMetadataStore::try_global(cx).and_then(|store| {
             store
                 .read(cx)

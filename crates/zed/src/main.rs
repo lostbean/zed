@@ -232,6 +232,15 @@ fn main() {
         return;
     }
 
+    // `zed --mcp-relay` Connects an agent to an MCP server running inside Zed
+    if let Some(socket) = &args.mcp_relay {
+        if let Err(error) = net::relay_stdio(socket) {
+            eprintln!("Lost the connection to Zed: {error}");
+            process::exit(1);
+        }
+        return;
+    }
+
     // `zed --crash-handler` Makes zed operate in minidump crash handler mode
     if let Some(socket) = &args.crash_handler {
         crashes::crash_server(socket.as_path(), paths::logs_dir().clone());
@@ -2218,6 +2227,11 @@ struct Args {
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
     askpass: Option<String>,
+
+    /// Relays stdin and stdout to an MCP server that Zed runs on a Unix socket, because agents
+    /// can only launch MCP servers as commands.
+    #[arg(long, hide = true)]
+    mcp_relay: Option<PathBuf>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

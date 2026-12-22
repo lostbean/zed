@@ -19,7 +19,8 @@ use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStr
 ///
 /// A successful call returns a `thread_id`. Pass it to `read_thread` to wait for and
 /// collect the result, to `send_message_to_thread` to follow up, or to `cancel_thread`
-/// to stop it. The new thread can message this one only if it runs the native Zed agent.
+/// to stop it. The new thread can message this one if it also has these tools, which
+/// external agents only do when the user has turned that on.
 ///
 /// ### When to use
 /// - The user explicitly asks you to create or start another thread.

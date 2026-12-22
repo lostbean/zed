@@ -7,6 +7,7 @@ use super::{
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
     runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
+use crate::SessionMcpServer;
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
     AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ExistingSession,
@@ -709,6 +710,28 @@ impl AcpV2Connection {
         })
     }
 
+    /// Kept out of [`SessionContext`], which must stay equal when a session is reopened.
+    fn session_mcp_server(
+        &self,
+        project: &Entity<Project>,
+        cx: &mut App,
+    ) -> Option<(acp::McpServer, SessionMcpServer)> {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()?
+            .mcp
+            .as_ref()?
+            .stdio
+            .as_ref()?;
+        let server = SessionMcpServer::for_project(project, cx)?;
+        let configuration = acp::McpServer::Stdio(
+            acp::McpServerStdio::new(server.name.clone(), server.command.clone())
+                .args(server.args.clone()),
+        );
+        Some((configuration, server))
+    }
+
     fn remove_session(&self, session_id: &acp::SessionId, thread_id: gpui::EntityId) {
         let matches = self
             .sessions
@@ -1089,9 +1112,13 @@ impl AcpV2Connection {
             }
             self.remove_session(&session_id, thread.entity_id());
         }
+        let (session_server_configuration, session_server) =
+            self.session_mcp_server(&project, cx).unzip();
+        let mut mcp_servers = context.mcp_servers.clone();
+        mcp_servers.extend(session_server_configuration);
         let mut request = acp::ResumeSessionRequest::new(session_id.clone(), context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(mcp_servers);
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
         }
@@ -1100,6 +1127,9 @@ impl AcpV2Connection {
                 Ok(thread) => thread,
                 Err(error) => return Task::ready(Err(error)),
             };
+        if let Some(server) = session_server {
+            (server.attach)(&thread, cx);
+        }
         thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
         let replay = if replay_history {
             let replay = Rc::new(RefCell::new(super::SessionReplay::default()));
@@ -1404,9 +1434,13 @@ impl AgentConnection for AcpV2Connection {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
+        let (session_server_configuration, session_server) =
+            self.session_mcp_server(&project, cx).unzip();
+        let mut mcp_servers = context.mcp_servers.clone();
+        mcp_servers.extend(session_server_configuration);
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
-            .mcp_servers(context.mcp_servers.clone());
+            .mcp_servers(mcp_servers);
         if self.supports_initial_config_options(cx) {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
@@ -1462,7 +1496,17 @@ impl AgentConnection for AcpV2Connection {
                         }
                     };
                     let thread = cx.update(|cx| {
-                        this.create_session_thread(session_id.clone(), project, context, None, cx)
+                        let thread = this.create_session_thread(
+                            session_id.clone(),
+                            project,
+                            context,
+                            None,
+                            cx,
+                        )?;
+                        if let Some(server) = session_server {
+                            (server.attach)(&thread, cx);
+                        }
+                        anyhow::Ok(thread)
                     })?;
                     let result = (|| {
                         for notification in notifications {
@@ -2971,6 +3015,60 @@ mod tests {
                 harness.client.description_format()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn v2_sessions_get_their_own_mcp_server(cx: &mut TestAppContext) {
+        let attached = cx.update(crate::SessionMcpServerProvider::fake);
+        let expected = acp::McpServer::Stdio(
+            acp::McpServerStdio::new("zed", "/zed").args(vec!["--relay".into()]),
+        );
+        for supports_stdio in [true, false] {
+            let mut mcp = acp::McpCapabilities::new();
+            if supports_stdio {
+                mcp = mcp.stdio(acp::McpStdioCapabilities::new());
+            }
+            let harness = SessionHarness::new(
+                acp::AgentCapabilities::new().session(acp::SessionCapabilities::new().mcp(mcp)),
+                vec![],
+                vec![],
+                cx,
+            )
+            .await;
+            let creation = harness.create(cx);
+            let (request, _) = bounded(harness.new_requests.recv(), cx)
+                .await
+                .expect("wire creation");
+            assert_eq!(request.mcp_servers.contains(&expected), supports_stdio);
+            let response = initial_response();
+            let new_session_id = response.session_id.0.to_string();
+            harness
+                .new_responses
+                .try_send(Ok(response))
+                .expect("response");
+            let _created = bounded(creation, cx).await.expect("created");
+
+            let resumed = harness.reopen(false, cx);
+            let (request, responder) = bounded(harness.resume_requests.recv(), cx)
+                .await
+                .expect("resume");
+            assert_eq!(request.mcp_servers.contains(&expected), supports_stdio);
+            responder
+                .respond(acp::ResumeSessionResponse::new())
+                .expect("respond");
+            let _resumed = bounded(resumed, cx).await.expect("resumed");
+            // Reopening must still find the open session, although it has an extra server.
+            let _reopened = bounded(harness.reopen(false, cx), cx)
+                .await
+                .expect("reopened");
+
+            let expected_sessions = if supports_stdio {
+                vec![new_session_id, "saved".to_string()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(attached.take(), expected_sessions);
+        }
     }
 
     #[gpui::test]

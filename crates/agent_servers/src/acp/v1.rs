@@ -9,6 +9,7 @@ use super::{
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
     terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
+use crate::SessionMcpServer;
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
     AgentSessionListResponse, ElicitationStore, ExistingSession,
@@ -859,6 +860,21 @@ impl AcpConnection {
             .collect()
     }
 
+    fn mcp_servers_for_session(
+        &self,
+        project: &Entity<Project>,
+        cx: &mut App,
+    ) -> (Vec<acp::McpServer>, Option<SessionMcpServer>) {
+        let mut servers = self.mcp_servers_for_project(project, cx);
+        let session_server = SessionMcpServer::for_project(project, cx);
+        if let Some(server) = &session_server {
+            servers.push(acp::McpServer::Stdio(
+                acp::McpServerStdio::new(&server.name, &server.command).args(server.args.clone()),
+            ));
+        }
+        (servers, session_server)
+    }
+
     fn create_session_thread(
         self: &Rc<Self>,
         session_id: acp_v2::SessionId,
@@ -1026,6 +1042,7 @@ impl AcpConnection {
         work_dirs: PathList,
         title: Option<SharedString>,
         replays_history: bool,
+        session_server: Option<SessionMcpServer>,
         rpc_call: impl FnOnce(
             ConnectionTo<Agent>,
             acp_v2::SessionId,
@@ -1069,6 +1086,7 @@ impl AcpConnection {
                         work_dirs,
                         title,
                         replays_history,
+                        session_server,
                         rpc_call,
                         cx,
                     )
@@ -1094,6 +1112,7 @@ impl AcpConnection {
                 work_dirs,
                 title,
                 replays_history,
+                session_server,
                 rpc_call,
                 cx,
             );
@@ -1108,6 +1127,9 @@ impl AcpConnection {
         let replay =
             replays_history.then(|| Rc::new(RefCell::new(super::SessionReplay::default())));
         self.register_session(&thread, replay.clone(), None, None, None, cx);
+        if let Some(server) = session_server {
+            (server.attach)(&thread, cx);
+        }
 
         // The connection owns this task, so retaining the thread (which owns the
         // connection) here would keep both alive after all callers abandon the load.
@@ -1429,7 +1451,7 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, session_server) = self.mcp_servers_for_session(&project, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
         cx.spawn(async move |cx| {
@@ -1554,6 +1576,9 @@ impl AgentConnection for AcpConnection {
             let thread = cx.update(|cx| {
                 let thread = self.create_session_thread(session_id, project, work_dirs, None, cx);
                 self.register_session(&thread, None, modes, config_options, default_config_task, cx);
+                if let Some(server) = session_server {
+                    (server.attach)(&thread, cx);
+                }
                 thread
             });
 
@@ -1600,13 +1625,14 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, session_server) = self.mcp_servers_for_session(&project, cx);
         self.open_or_create_session(
             session_id,
             project,
             work_dirs,
             title,
             true,
+            session_server,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
                     let response = ordered_response(
@@ -1639,13 +1665,14 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, session_server) = self.mcp_servers_for_session(&project, cx);
         self.open_or_create_session(
             session_id,
             project,
             work_dirs,
             title,
             false,
+            session_server,
             move |connection, session_id, directories, applied| {
                 Box::pin(async move {
                     let response = ordered_response(
@@ -1682,13 +1709,17 @@ impl AgentConnection for AcpConnection {
         let source = source.read(cx);
         let project = source.project().clone();
         let title = source.title();
-        let request = acp::ForkSessionRequest::new(
-            acp::SessionId::new(source.session_id().0.clone()),
-            directories.cwd,
-        )
-        .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
-        .additional_directories(directories.additional_directories)
-        .mcp_servers(self.mcp_servers_for_project(&project, cx));
+        let source_id = acp::SessionId::new(source.session_id().0.clone());
+        // A fork that Zed can load gets its server from the load request instead.
+        let (mcp_servers, session_server) = if self.supports_load_session() {
+            (self.mcp_servers_for_project(&project, cx), None)
+        } else {
+            self.mcp_servers_for_session(&project, cx)
+        };
+        let request = acp::ForkSessionRequest::new(source_id, directories.cwd)
+            .cursor_id(cursor_id.map(|cursor_id| acp::CursorId::new(cursor_id.0)))
+            .additional_directories(directories.additional_directories)
+            .mcp_servers(mcp_servers);
         cx.spawn(async move |cx| {
             // Without replay the first update after the response is our only copy.
             let (_response_applied, applied) = futures::channel::oneshot::channel();
@@ -1706,6 +1737,9 @@ impl AgentConnection for AcpConnection {
             let thread = cx.update(|cx| {
                 let thread = self.create_session_thread(fork_id, project, work_dirs, title, cx);
                 self.register_session(&thread, None, modes, config_options, None, cx);
+                if let Some(server) = session_server {
+                    (server.attach)(&thread, cx);
+                }
                 thread
             });
             Ok(ExistingSession::Active(thread))
@@ -6257,6 +6291,77 @@ mod tests {
         assert_eq!(task.label, "Login");
     }
 
+    #[gpui::test]
+    async fn v1_sessions_get_their_own_mcp_server(cx: &mut gpui::TestAppContext) {
+        init_settings_test(cx);
+        let attached = cx.update(crate::SessionMcpServerProvider::fake);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({ "a": {} })).await;
+        let project = project::Project::test(fs, [std::path::Path::new("/a")], cx).await;
+        let mut harness = test_support::connect_fake_acp_connection(project.clone(), cx).await;
+        let (servers_tx, servers) = async_channel::unbounded();
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let _agent_io_task = cx.background_spawn(
+            Agent
+                .v1()
+                .name("mcp-test-agent")
+                .on_receive_request(
+                    {
+                        let servers_tx = servers_tx.clone();
+                        async move |request: acp::NewSessionRequest, responder, _cx| {
+                            servers_tx.send(request.mcp_servers).await.ok();
+                            responder.respond(acp::NewSessionResponse::new("created"))
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: acp::LoadSessionRequest, responder, _cx| {
+                        servers_tx.send(request.mcp_servers).await.ok();
+                        responder.respond(acp::LoadSessionResponse::new())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_transport),
+        );
+        let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
+        let _client_io_task = cx.background_spawn(connect_client_future(
+            "mcp-test-client",
+            client_transport,
+            harness.connection.dispatch_tx.clone(),
+            connection_tx,
+            futures::future::pending(),
+        ));
+        Rc::get_mut(&mut harness.connection)
+            .expect("test harness should own the only ACP connection handle")
+            .connection = connection_rx.await.expect("receive SDK connection");
+
+        let work_dirs = PathList::new(&[std::path::PathBuf::from("/a")]);
+        let connection = harness.connection.clone();
+        let _created = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), work_dirs.clone(), cx)
+            })
+            .await
+            .expect("created");
+        let _loaded = cx
+            .update(|cx| connection.load_session("loaded".into(), project, work_dirs, None, cx))
+            .await
+            .expect("loaded");
+
+        for _ in 0..2 {
+            assert_eq!(
+                servers.recv().await.expect("request"),
+                [acp::McpServer::Stdio(
+                    acp::McpServerStdio::new("zed", "/zed").args(vec!["--relay".into()])
+                )]
+            );
+        }
+        assert_eq!(attached.take(), ["created", "loaded"]);
+    }
+
     #[test]
     fn v1_mcp_servers_require_http_support_and_always_allow_stdio() {
         let http = ContextServerConfiguration::Http {
@@ -6832,6 +6937,7 @@ mod tests {
                     PathList::new(&[std::path::Path::new("/a")]),
                     None,
                     false,
+                    None,
                     {
                         let returned = returned.clone();
                         |_, _, _, _| {
@@ -7185,6 +7291,7 @@ mod tests {
                     PathList::new(&[std::path::Path::new("/a")]),
                     None,
                     false,
+                    None,
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
@@ -7234,6 +7341,7 @@ mod tests {
                     PathList::new(&[std::path::Path::new("/a")]),
                     None,
                     false,
+                    None,
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
@@ -9884,6 +9992,7 @@ exit 7
                     PathList::new(&[std::path::Path::new("/a")]),
                     None,
                     false,
+                    None,
                     {
                         let dispatch_tx = connection.dispatch_tx.clone();
                         let updated_options = updated_options.clone();
@@ -10253,6 +10362,7 @@ exit 7
                 work_dirs.clone(),
                 None,
                 false,
+                None,
                 {
                     let dispatch_tx = connection.dispatch_tx.clone();
                     move |_, session_id, _, _| {

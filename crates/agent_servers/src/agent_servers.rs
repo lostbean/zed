@@ -1,5 +1,6 @@
 mod acp;
 mod custom;
+mod session_mcp_server;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod e2e_tests;
@@ -10,6 +11,7 @@ pub use custom::*;
 use fs::Fs;
 use http_client::read_no_proxy_from_env;
 use project::{AgentId, Project, agent_server_store::AgentServerStore};
+pub use session_mcp_server::*;
 
 use acp_thread::AgentConnection;
 use agent_client_protocol::v2::schema as acp_v2;

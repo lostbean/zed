@@ -207,6 +207,22 @@ Zed-configured [MCP servers](./mcp.md) may be forwarded to External Agents over 
 
 If an MCP tool does not appear in an External Agent, check both Zed's MCP server configuration and the agent's native MCP configuration.
 
+## Working with Other Threads {#thread-tools}
+
+External agents can start other agent threads and work with them, using the same [thread tools](./tools.md) as the Zed Agent. This is off by default. To turn it on, add this to your settings:
+
+```json [settings]
+{
+  "agent": {
+    "external_agent_thread_tools": true
+  }
+}
+```
+
+Zed then gives external agents an MCP server called `zed-threads` in every local project. It applies to threads you open after changing the setting.
+
+Zed asks before an external agent creates, messages, or stops a thread. To change that, use [tool permissions](./tool-permissions.md) for `create_thread`, `send_message_to_thread`, or `cancel_thread`. The agent may also ask, following its own permission settings.
+
 ## Debugging {#debugging-agents}
 
 Use {#action dev::OpenAcpLogs} from the Command Palette to inspect messages between Zed and an External Agent.

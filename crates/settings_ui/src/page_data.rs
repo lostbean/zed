@@ -9662,6 +9662,29 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "External Agent Thread Tools",
+                description: "Whether external agents can create and work with other agent threads. Applies to threads opened after it is changed.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.external_agent_thread_tools"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent
+                            .as_ref()?
+                            .external_agent_thread_tools
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .external_agent_thread_tools = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Turn Stats",
                 description: "Whether to show turn statistics like elapsed time during generation and final turn duration.",
                 field: Box::new(SettingField {
