@@ -3,7 +3,7 @@ use crate::{
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
-    thread_family::ThreadFamilies,
+    thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
@@ -1593,7 +1593,14 @@ impl ThreadView {
                 .get(thread.profile())
                 .is_some_and(|profile| profile.tools.is_empty())
         });
-        message_editor.update(cx, |message_editor, cx| message_editor.contents(expand, cx))
+        let contents =
+            message_editor.update(cx, |message_editor, cx| message_editor.contents(expand, cx));
+        let thread_id = self.root_thread_id;
+        cx.spawn(async move |cx| {
+            let (contents, tracked_buffers) = contents.await?;
+            cx.update(|cx| thread_family::grant_linked_threads(thread_id, &contents, cx));
+            Ok((contents, tracked_buffers))
+        })
     }
 
     pub fn current_model_id(&self, cx: &App) -> Option<String> {

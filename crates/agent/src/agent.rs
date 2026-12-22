@@ -532,7 +532,8 @@ impl LanguageModels {
 /// error rather than being detected up front.
 ///
 /// `caller` is the session of the thread (or of one of its subagents) that the request
-/// comes from. Hosts use it to limit agents to the threads in their own creation tree.
+/// comes from. Hosts use it to limit agents to the threads in their own creation tree
+/// and the ones that the user linked to.
 pub trait SiblingThreadHost {
     fn create_sibling_thread(
         &self,
@@ -545,10 +546,20 @@ pub trait SiblingThreadHost {
 
     fn list_threads(&self, caller: &acp_v2::SessionId, cx: &mut App) -> Result<Vec<ManagedThread>>;
 
+    /// Finds a thread that `caller` may read, by its ID or a link to it.
+    fn find_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        cx: &mut App,
+    ) -> Result<ManagedThread>;
+
+    /// Reopens the thread if it is closed. Its status is `Starting` until it has loaded.
     fn read_thread(
         &self,
         caller: &acp_v2::SessionId,
         thread_id: &str,
+        include_conversation: bool,
         cx: &mut App,
     ) -> Result<ManagedThreadReport>;
 
@@ -558,7 +569,7 @@ pub trait SiblingThreadHost {
         thread_id: &str,
         message: String,
         cx: &mut App,
-    ) -> Result<()>;
+    ) -> Task<Result<()>>;
 
     fn cancel_thread(
         &self,
@@ -3967,14 +3978,31 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         host.list_threads(&caller, cx)
     }
 
-    fn read_thread(&self, thread_id: &str, cx: &mut App) -> Result<ManagedThreadReport> {
+    fn find_thread(&self, thread_id: &str, cx: &mut App) -> Result<ManagedThread> {
         let (host, caller) = self.thread_host_and_caller(cx)?;
-        host.read_thread(&caller, thread_id, cx)
+        host.find_thread(&caller, thread_id, cx)
     }
 
-    fn send_message_to_thread(&self, thread_id: &str, message: String, cx: &mut App) -> Result<()> {
+    fn read_thread(
+        &self,
+        thread_id: &str,
+        include_conversation: bool,
+        cx: &mut App,
+    ) -> Result<ManagedThreadReport> {
         let (host, caller) = self.thread_host_and_caller(cx)?;
-        host.send_message_to_thread(&caller, thread_id, message, cx)
+        host.read_thread(&caller, thread_id, include_conversation, cx)
+    }
+
+    fn send_message_to_thread(
+        &self,
+        thread_id: &str,
+        message: String,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        match self.thread_host_and_caller(cx) {
+            Ok((host, caller)) => host.send_message_to_thread(&caller, thread_id, message, cx),
+            Err(error) => Task::ready(Err(error)),
+        }
     }
 
     fn cancel_thread(&self, thread_id: &str, cx: &mut App) -> Result<()> {

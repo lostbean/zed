@@ -112,12 +112,12 @@ Loads instructions from an available [Skill](./skills.md) so the agent can follo
 Create agent threads that appear in the sidebar, and work with them afterwards. Unlike a subagent, a created thread can run any agent you have configured, including [External Agents](./external-agents.md).
 
 - `create_thread` starts a thread, optionally with a different agent, model, or Git worktree.
-- `list_threads` shows the threads that created each other, with their agent and status.
-- `read_thread` returns a thread's latest response, and can wait for it to finish.
+- `list_threads` shows the threads the agent can reach, with their agent and status.
+- `read_thread` returns a thread's latest response, or the whole conversation if asked, and can wait for the thread to finish. If the thread is closed, Zed reopens it in the background.
 - `send_message_to_thread` sends a follow-up, or queues it if the thread is busy.
 - `cancel_thread` stops a thread that this thread created.
 
-An agent can only reach threads in its own creation tree, never your other conversations. These links are saved, so they still apply after you restart Zed. To stop agents from starting each other endlessly, threads can be nested three levels deep, and a tree can have 16 open threads.
+An agent can only reach threads in its own creation tree, and threads you [reference](./agent-panel.md#referencing-threads) in a message. These links are saved, so they still apply after you restart Zed. To stop agents from starting each other endlessly, threads can be nested three levels deep, and a tree can have 16 open threads.
 
 A thread that created others lists them at the top, with their agent and status. Click one to open it. The created thread has a link back at the top. In the [Threads Sidebar](./parallel-agents.md#sub-threads), created threads are nested under their creator.
 

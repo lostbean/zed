@@ -834,14 +834,26 @@ pub trait ThreadEnvironment {
         )))
     }
 
-    /// Lists the threads in the same creation tree as this one.
+    /// Lists the threads in the same creation tree as this one, and those the user linked to.
     fn list_threads(&self, _cx: &mut App) -> Result<Vec<ManagedThread>> {
         Err(anyhow::anyhow!(
             "Managing threads is not supported in this environment"
         ))
     }
 
-    fn read_thread(&self, _thread_id: &str, _cx: &mut App) -> Result<ManagedThreadReport> {
+    /// Finds a thread that this one may read, by its ID or a link to it.
+    fn find_thread(&self, _thread_id: &str, _cx: &mut App) -> Result<ManagedThread> {
+        Err(anyhow::anyhow!(
+            "Managing threads is not supported in this environment"
+        ))
+    }
+
+    fn read_thread(
+        &self,
+        _thread_id: &str,
+        _include_conversation: bool,
+        _cx: &mut App,
+    ) -> Result<ManagedThreadReport> {
         Err(anyhow::anyhow!(
             "Managing threads is not supported in this environment"
         ))
@@ -852,10 +864,10 @@ pub trait ThreadEnvironment {
         _thread_id: &str,
         _message: String,
         _cx: &mut App,
-    ) -> Result<()> {
-        Err(anyhow::anyhow!(
+    ) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
             "Managing threads is not supported in this environment"
-        ))
+        )))
     }
 
     fn cancel_thread(&self, _thread_id: &str, _cx: &mut App) -> Result<()> {
@@ -934,7 +946,8 @@ impl ManagedThreadStatus {
     }
 }
 
-/// A thread that agents in the same creation tree can observe and message.
+/// A thread that an agent can observe and message, because it is in the same creation tree or
+/// the user linked to it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedThread {
     pub thread_id: String,
@@ -944,6 +957,10 @@ pub struct ManagedThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_thread_id: Option<String>,
     pub is_current: bool,
+    /// Whether it is only accessible because the user linked to it. Messages to it need the
+    /// user's approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_reference: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -953,6 +970,9 @@ pub struct ManagedThreadReport {
     /// The agent's messages since the last prompt, without thoughts or tool calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_response: Option<String>,
+    /// The most recent part of the whole conversation, if it was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -6459,6 +6479,36 @@ impl ToolCallEventStream {
         let title = title.into();
         let options = context.build_permission_options();
         self.run_authorization_loop(title, options, Some(context), None, cx)
+    }
+
+    /// Like [`Self::authorize`], but asks each time, even if settings allow the tool. Use this
+    /// when approving one call says nothing about the next.
+    pub fn authorize_each_time(
+        &self,
+        title: impl Into<String>,
+        context: ToolPermissionContext,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        if let ToolPermissionDecision::Deny(reason) = decide_permission_from_settings(
+            &context.tool_name,
+            &context.input_values,
+            agent_settings::AgentSettings::get_global(cx),
+        ) {
+            return Task::ready(Err(anyhow!(reason)));
+        }
+        let options = acp_thread::PermissionOptions::Flat(vec![
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("allow"),
+                "Allow",
+                acp_v2::PermissionOptionKind::AllowOnce,
+            ),
+            acp_v2::PermissionOption::new(
+                acp_v2::PermissionOptionId::new("deny"),
+                "Deny",
+                acp_v2::PermissionOptionKind::RejectOnce,
+            ),
+        ]);
+        self.run_authorization_loop(title.into(), options, Some(context), None, cx)
     }
 
     /// Gate a sandbox *escalation* (network access, per-path writes, or full

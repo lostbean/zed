@@ -223,6 +223,8 @@ Zed then gives external agents an MCP server called `zed-threads` in every local
 
 Zed asks before an external agent creates, messages, or stops a thread. To change that, use [tool permissions](./tool-permissions.md) for `create_thread`, `send_message_to_thread`, or `cancel_thread`. The agent may also ask, following its own permission settings.
 
+With this setting on, you can also [reference any thread](./agent-panel.md#referencing-threads) in a message to an external agent.
+
 ## Debugging {#debugging-agents}
 
 Use {#action dev::OpenAcpLogs} from the Command Palette to inspect messages between Zed and an External Agent.

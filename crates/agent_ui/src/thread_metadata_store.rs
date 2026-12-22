@@ -8,7 +8,7 @@ use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use collections::{HashMap, HashSet, IndexMap};
+use collections::{HashMap, HashSet, IndexMap, IndexSet};
 use db::{
     kvp::KeyValueStore,
     sqlez::{
@@ -551,6 +551,8 @@ pub struct ThreadMetadataStore {
     threads_by_session: HashMap<acp::SessionId, ThreadId>,
     /// Keyed by the created thread, in creation order.
     creators: IndexMap<ThreadId, ThreadCreator>,
+    /// The threads that the user linked to in each thread, which its agent may read.
+    references: HashMap<ThreadId, IndexSet<ThreadId>>,
     reload_task: Option<Shared<Task<()>>>,
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
@@ -738,13 +740,18 @@ impl ThreadMetadataStore {
                 .context("Failed to fetch thread creators")
                 .log_err()
                 .unwrap_or_default();
+            let references = links_db
+                .list_references()
+                .context("Failed to fetch thread references")
+                .log_err()
+                .unwrap_or_default();
             let rows = db.list().context("Failed to fetch sidebar metadata")?;
-            anyhow::Ok((rows, creators))
+            anyhow::Ok((rows, creators, references))
         });
 
         let reload_task = cx
             .spawn(async move |this, cx| {
-                let Some((rows, creators)) = list_task.await.log_err() else {
+                let Some((rows, creators, references)) = list_task.await.log_err() else {
                     return;
                 };
 
@@ -760,6 +767,12 @@ impl ThreadMetadataStore {
                     let created_while_loading = std::mem::take(&mut this.creators);
                     this.creators = creators.into_iter().collect();
                     this.creators.extend(created_while_loading);
+                    for (thread_id, referenced_id) in references {
+                        this.references
+                            .entry(thread_id)
+                            .or_default()
+                            .insert(referenced_id);
+                    }
                     this.is_loaded = true;
 
                     cx.notify();
@@ -1374,6 +1387,37 @@ impl ThreadMetadataStore {
         cx.notify();
     }
 
+    /// Lets the agent of `thread_id` read `referenced_id`. Only call this for links that the
+    /// user added, or agents could give themselves access to any thread.
+    pub fn add_reference(
+        &mut self,
+        thread_id: ThreadId,
+        referenced_id: ThreadId,
+        cx: &mut Context<Self>,
+    ) {
+        if thread_id == referenced_id
+            || !self
+                .references
+                .entry(thread_id)
+                .or_default()
+                .insert(referenced_id)
+        {
+            return;
+        }
+        let links_db = self.links_db.clone();
+        cx.background_spawn(async move { links_db.save_reference(thread_id, referenced_id).await })
+            .detach_and_log_err(cx);
+    }
+
+    /// The threads that the user linked to in `thread_id`, oldest link first.
+    pub fn references(&self, thread_id: ThreadId) -> impl Iterator<Item = ThreadId> + '_ {
+        self.references
+            .get(&thread_id)
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+
     pub fn creator(&self, thread_id: ThreadId) -> Option<&ThreadCreator> {
         self.creators.get(&thread_id)
     }
@@ -1432,7 +1476,12 @@ impl ThreadMetadataStore {
             }
         }
         self.threads.remove(&thread_id);
-        if self.creators.shift_remove(&thread_id).is_some() {
+        let mut has_links = self.creators.shift_remove(&thread_id).is_some();
+        has_links |= self.references.remove(&thread_id).is_some();
+        for references in self.references.values_mut() {
+            has_links |= references.shift_remove(&thread_id);
+        }
+        if has_links {
             let links_db = self.links_db.clone();
             cx.background_spawn(async move { links_db.delete(thread_id).await })
                 .detach_and_log_err(cx);
@@ -1526,6 +1575,7 @@ impl ThreadMetadataStore {
             threads_by_main_paths: HashMap::default(),
             threads_by_session: HashMap::default(),
             creators: IndexMap::default(),
+            references: HashMap::default(),
             reload_task: None,
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
@@ -1665,13 +1715,22 @@ struct ThreadLinksDb(ThreadSafeConnection);
 impl Domain for ThreadLinksDb {
     const NAME: &str = stringify!(ThreadLinksDb);
 
-    const MIGRATIONS: &[&str] = &[sql!(
-        CREATE TABLE thread_creators(
-            thread_id BLOB PRIMARY KEY,
-            creator_id BLOB NOT NULL,
-            title TEXT NOT NULL
-        ) STRICT;
-    )];
+    const MIGRATIONS: &[&str] = &[
+        sql!(
+            CREATE TABLE thread_creators(
+                thread_id BLOB PRIMARY KEY,
+                creator_id BLOB NOT NULL,
+                title TEXT NOT NULL
+            ) STRICT;
+        ),
+        sql!(
+            CREATE TABLE thread_references(
+                thread_id BLOB NOT NULL,
+                referenced_id BLOB NOT NULL,
+                PRIMARY KEY (thread_id, referenced_id)
+            ) STRICT;
+        ),
+    ];
 }
 
 db::static_connection!(ThreadLinksDb, []);
@@ -1716,10 +1775,40 @@ impl ThreadLinksDb {
         .await
     }
 
+    fn list_references(&self) -> anyhow::Result<Vec<(ThreadId, ThreadId)>> {
+        self.select::<(ThreadId, ThreadId)>(
+            "SELECT thread_id, referenced_id FROM thread_references ORDER BY rowid",
+        )?()
+    }
+
+    async fn save_reference(
+        &self,
+        thread_id: ThreadId,
+        referenced_id: ThreadId,
+    ) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            let mut stmt = Statement::prepare(
+                conn,
+                "INSERT OR IGNORE INTO thread_references(thread_id, referenced_id) VALUES (?1, ?2)",
+            )?;
+            let i = stmt.bind(&thread_id, 1)?;
+            stmt.bind(&referenced_id, i)?;
+            stmt.exec()
+        })
+        .await
+    }
+
     async fn delete(&self, thread_id: ThreadId) -> anyhow::Result<()> {
         self.write(move |conn| {
             let mut stmt =
                 Statement::prepare(conn, "DELETE FROM thread_creators WHERE thread_id = ?")?;
+            stmt.bind(&thread_id, 1)?;
+            stmt.exec()?;
+
+            let mut stmt = Statement::prepare(
+                conn,
+                "DELETE FROM thread_references WHERE thread_id = ?1 OR referenced_id = ?1",
+            )?;
             stmt.bind(&thread_id, 1)?;
             stmt.exec()
         })
@@ -4083,7 +4172,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_thread_creators_survive_a_reload(cx: &mut TestAppContext) {
+    async fn test_thread_links_survive_a_reload(cx: &mut TestAppContext) {
         init_test(cx);
         let store = cx.update(|cx| ThreadMetadataStore::global(cx));
         let paths = PathList::new(&[Path::new("/project")]);
@@ -4099,6 +4188,10 @@ mod tests {
             store.save_all(vec![creator.clone(), external.clone()], cx);
             store.set_creator(external.thread_id, created_from(creator.thread_id), cx);
             store.set_creator(deleted, created_from(creator.thread_id), cx);
+            store.add_reference(creator.thread_id, external.thread_id, cx);
+            store.add_reference(creator.thread_id, creator.thread_id, cx);
+            store.add_reference(creator.thread_id, deleted, cx);
+            store.add_reference(deleted, creator.thread_id, cx);
         });
         cx.run_until_parked();
         store.update(cx, |store, cx| store.delete(deleted, cx));
@@ -4106,6 +4199,7 @@ mod tests {
 
         let reload = store.update(cx, |store, cx| {
             store.creators.clear();
+            store.references.clear();
             store.reload(cx)
         });
         reload.await;
@@ -4114,6 +4208,11 @@ mod tests {
                 store.created_by(creator.thread_id).collect::<Vec<_>>(),
                 [external.thread_id]
             );
+            assert_eq!(
+                store.references(creator.thread_id).collect::<Vec<_>>(),
+                [external.thread_id]
+            );
+            assert_eq!(store.references(deleted).count(), 0);
             assert_eq!(store.display_title(&external), "Given title");
             assert_eq!(store.display_title(&creator), "Creator");
             external.title_override = Some("Renamed".into());

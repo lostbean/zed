@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::{
     AgentTool, ManagedThread, ManagedThreadReport, ThreadEnvironment, ToolCallEventStream,
-    ToolInput,
+    ToolInput, ToolPermissionContext,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -56,8 +56,9 @@ pub struct ThreadActionResult {
 /// The result covers the whole family: the thread that created this one, threads
 /// created with `create_thread` by any member, and this thread itself (`is_current`).
 /// Members can run different agents, including external ones. Other threads the user
-/// has open are never included, and `spawn_agent` subagents are not listed because
-/// `spawn_agent` already returns their results.
+/// has are only included if the user linked to them in this thread (`is_reference`), and
+/// `spawn_agent` subagents are not listed because `spawn_agent` already returns their
+/// results.
 ///
 /// `creator_thread_id` tells you how the threads are nested.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -66,9 +67,11 @@ pub struct ListThreadsToolInput {}
 
 /// Read the status and latest response of a related thread, optionally waiting for it.
 ///
-/// Use this to collect the results of a thread you started with `create_thread`, or its
-/// reply to `send_message_to_thread`. It works with any agent, including external ones.
+/// Use this to collect the results of a thread you started with `create_thread`, its reply
+/// to `send_message_to_thread`, or a thread the user linked to. It works with any agent,
+/// including external ones.
 ///
+/// - A closed thread is reopened first, which takes a moment. Use `wait: true` for those.
 /// - With `wait: true`, returns once the thread stops running, needs input from the user,
 ///   fails, or the timeout passes. Prefer this over calling the tool repeatedly.
 /// - When the status is `waiting_for_input`, only the user can unblock the thread. Tell
@@ -77,11 +80,16 @@ pub struct ListThreadsToolInput {}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ReadThreadToolInput {
-    /// The thread to read, as returned by `create_thread` or `list_threads`.
+    /// The thread to read, as returned by `create_thread` or `list_threads`, or a
+    /// `zed:///agent/thread/` link from the user.
     pub thread_id: String,
     /// Whether to wait for the thread to stop running before returning.
     #[serde(default)]
     pub wait: bool,
+    /// Whether to also return the whole conversation, shortened to its most recent part if it
+    /// is long. Only ask for this when the latest response isn't enough.
+    #[serde(default)]
+    pub include_conversation: bool,
     /// How long to wait, in seconds. Defaults to 300, and is capped at 1800.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
@@ -95,11 +103,13 @@ pub struct ReadThreadToolInput {
 /// - If the thread is running, the message is queued until its current turn ends.
 /// - The recipient sees which thread the message came from, but not this conversation.
 ///   Include the context it needs.
+/// - The user is asked to approve each message to a thread that they linked to.
 /// - This does not return the reply. Call `read_thread` with `wait: true` to get it.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct SendMessageToThreadToolInput {
-    /// The recipient, as returned by `create_thread` or `list_threads`.
+    /// The recipient, as returned by `create_thread` or `list_threads`, or a
+    /// `zed:///agent/thread/` link from the user.
     pub thread_id: String,
     /// The message to send.
     pub message: String,
@@ -208,9 +218,13 @@ impl AgentTool for ReadThreadTool {
             let mut titled = false;
 
             loop {
-                let report = cx
-                    .update(|cx| self.environment.read_thread(&input.thread_id, cx))
-                    .map_err(ManageThreadsToolOutput::error)?;
+                let read = |include_conversation, cx: &mut gpui::AsyncApp| {
+                    cx.update(|cx| {
+                        self.environment
+                            .read_thread(&input.thread_id, include_conversation, cx)
+                    })
+                };
+                let mut report = read(false, cx).map_err(ManageThreadsToolOutput::error)?;
                 if !titled {
                     titled = true;
                     let verb = if input.wait { "Wait for" } else { "Read" };
@@ -219,6 +233,9 @@ impl AgentTool for ReadThreadTool {
                     });
                 }
                 if !input.wait || !report.thread.status.is_busy() || executor.now() >= deadline {
+                    if input.include_conversation {
+                        report = read(true, cx).map_err(ManageThreadsToolOutput::error)?;
+                    }
                     if let Some(response) = report.last_response.clone() {
                         event_stream.update_fields(|update| update.content(vec![response.into()]));
                     }
@@ -275,10 +292,23 @@ impl AgentTool for SendMessageToThreadTool {
                 return Err(ManageThreadsToolOutput::error("The message is empty"));
             }
             event_stream.update_fields(|update| update.content(vec![input.message.clone().into()]));
+            let thread = cx
+                .update(|cx| self.environment.find_thread(&input.thread_id, cx))
+                .map_err(ManageThreadsToolOutput::error)?;
+            let title = format!("Send message to thread: {}", thread.title);
+            if thread.is_reference {
+                let context = ToolPermissionContext::new(Self::NAME, vec![input.message.clone()]);
+                cx.update(|cx| event_stream.authorize_each_time(title, context, cx))
+                    .await
+                    .map_err(ManageThreadsToolOutput::error)?;
+            } else {
+                event_stream.update_fields(|update| update.title(title));
+            }
             cx.update(|cx| {
                 self.environment
                     .send_message_to_thread(&input.thread_id, input.message, cx)
             })
+            .await
             .map_err(ManageThreadsToolOutput::error)?;
             Ok(ManageThreadsToolOutput::Success(ThreadActionResult {
                 thread_id: input.thread_id,
@@ -342,10 +372,26 @@ mod tests {
     use acp_thread::AgentModelId;
     use anyhow::Result;
     use gpui::{AsyncApp, TestAppContext};
-    use std::{cell::Cell, path::PathBuf};
+    use settings::{Settings as _, SettingsStore};
+    use std::{
+        cell::{Cell, RefCell},
+        path::PathBuf,
+    };
 
     struct FakeEnvironment {
         status: Cell<ManagedThreadStatus>,
+        is_reference: bool,
+        sent: RefCell<Vec<String>>,
+    }
+
+    impl FakeEnvironment {
+        fn new(status: ManagedThreadStatus) -> Rc<Self> {
+            Rc::new(Self {
+                status: Cell::new(status),
+                is_reference: false,
+                sent: RefCell::default(),
+            })
+        }
     }
 
     impl ThreadEnvironment for FakeEnvironment {
@@ -370,17 +416,38 @@ mod tests {
             unimplemented!()
         }
 
-        fn read_thread(&self, thread_id: &str, _cx: &mut App) -> Result<ManagedThreadReport> {
+        fn find_thread(&self, thread_id: &str, _cx: &mut App) -> Result<ManagedThread> {
+            Ok(ManagedThread {
+                thread_id: thread_id.to_string(),
+                title: "Child".into(),
+                agent_id: "external".into(),
+                status: self.status.get(),
+                creator_thread_id: None,
+                is_current: false,
+                is_reference: self.is_reference,
+            })
+        }
+
+        fn send_message_to_thread(
+            &self,
+            _thread_id: &str,
+            message: String,
+            _cx: &mut App,
+        ) -> Task<Result<()>> {
+            self.sent.borrow_mut().push(message);
+            Task::ready(Ok(()))
+        }
+
+        fn read_thread(
+            &self,
+            thread_id: &str,
+            include_conversation: bool,
+            cx: &mut App,
+        ) -> Result<ManagedThreadReport> {
             Ok(ManagedThreadReport {
-                thread: ManagedThread {
-                    thread_id: thread_id.to_string(),
-                    title: "Child".into(),
-                    agent_id: "external".into(),
-                    status: self.status.get(),
-                    creator_thread_id: None,
-                    is_current: false,
-                },
+                thread: self.find_thread(thread_id, cx)?,
                 last_response: Some("Result".into()),
+                conversation: include_conversation.then(|| "Conversation".into()),
                 error: None,
             })
         }
@@ -399,6 +466,7 @@ mod tests {
                 ToolInput::resolved(ReadThreadToolInput {
                     thread_id: "child".into(),
                     wait: true,
+                    include_conversation: false,
                     timeout_seconds,
                 }),
                 event_stream,
@@ -415,9 +483,7 @@ mod tests {
 
     #[gpui::test]
     async fn waits_until_the_thread_stops_running(cx: &mut TestAppContext) {
-        let environment = Rc::new(FakeEnvironment {
-            status: Cell::new(ManagedThreadStatus::Running),
-        });
+        let environment = FakeEnvironment::new(ManagedThreadStatus::Running);
         let task = read(&environment, None, cx);
         cx.executor().advance_clock(Duration::from_secs(10));
         cx.run_until_parked();
@@ -430,11 +496,61 @@ mod tests {
 
     #[gpui::test]
     async fn reports_the_current_status_when_the_wait_times_out(cx: &mut TestAppContext) {
-        let environment = Rc::new(FakeEnvironment {
-            status: Cell::new(ManagedThreadStatus::Running),
-        });
+        let environment = FakeEnvironment::new(ManagedThreadStatus::Running);
         let task = read(&environment, Some(1), cx);
         cx.executor().advance_clock(Duration::from_secs(2));
         assert_eq!(task.await, Ok(ManagedThreadStatus::Running));
+    }
+
+    #[gpui::test]
+    async fn asks_before_each_message_to_a_linked_thread(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+        let environment = Rc::new(FakeEnvironment {
+            status: Cell::new(ManagedThreadStatus::Idle),
+            is_reference: true,
+            sent: RefCell::default(),
+        });
+        for (option, kind, sent) in [
+            ("deny", acp::PermissionOptionKind::RejectOnce, 0),
+            ("allow", acp::PermissionOptionKind::AllowOnce, 1),
+        ] {
+            #[allow(clippy::arc_with_non_send_sync)]
+            let tool = Arc::new(SendMessageToThreadTool::new(environment.clone()));
+            let (event_stream, mut events) = ToolCallEventStream::test();
+            let task = cx.update(|cx| {
+                tool.run(
+                    ToolInput::resolved(SendMessageToThreadToolInput {
+                        thread_id: "linked".into(),
+                        message: "hi".into(),
+                    }),
+                    event_stream,
+                    cx,
+                )
+            });
+            events.expect_update_fields().await;
+            let authorization = events.expect_authorization().await;
+            assert!(
+                authorization
+                    .options
+                    .first_option_of_kind(acp::PermissionOptionKind::AllowAlways)
+                    .is_none()
+            );
+            assert_eq!(environment.sent.borrow().len(), 0);
+            authorization
+                .response
+                .send(acp_thread::SelectedPermissionOutcome::new(
+                    acp::PermissionOptionId::new(option),
+                    kind,
+                ))
+                .expect("respond");
+            assert_eq!(task.await.is_ok(), option == "allow");
+            assert_eq!(environment.sent.borrow().len(), sent);
+        }
     }
 }

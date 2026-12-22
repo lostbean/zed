@@ -1782,15 +1782,15 @@ impl AgentPanel {
         // Share links / clipboard imports enter with only a session id. If
         // this machine already has a metadata row for the session, route
         // through the normal thread-id path.
-        let existing_thread_id = ThreadMetadataStore::try_global(cx).and_then(|store| {
+        let existing_thread = ThreadMetadataStore::try_global(cx).and_then(|store| {
             store
                 .read(cx)
                 .entry_by_session(&session_id)
-                .map(|m| m.thread_id)
+                .map(|metadata| (metadata.thread_id, metadata.agent_id.clone()))
         });
-        if let Some(thread_id) = existing_thread_id {
+        if let Some((thread_id, agent_id)) = existing_thread {
             self.load_agent_thread(
-                crate::Agent::NativeAgent,
+                agent_id.into(),
                 thread_id,
                 work_dirs,
                 title,
@@ -4654,6 +4654,37 @@ impl AgentPanel {
         );
     }
 
+    /// Reopens a closed thread like a thread created by an agent, leaving the active one alone.
+    pub(crate) fn load_thread_in_background(
+        &mut self,
+        agent: Agent,
+        thread_id: ThreadId,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConversationView> {
+        let work_dirs = ThreadMetadataStore::try_global(cx).and_then(|store| {
+            let metadata = store.read(cx).entry(thread_id)?;
+            Some(metadata.folder_paths().clone())
+        });
+        let selected_agent = self.selected_agent.clone();
+        let thread = self.create_agent_thread_with_server(
+            agent,
+            None,
+            Some(thread_id),
+            work_dirs,
+            Some(title),
+            None,
+            None,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.set_selected_agent_and_persist(selected_agent, cx);
+        self.insert_retained_thread(thread_id, thread.conversation_view.clone(), cx);
+        thread.conversation_view
+    }
+
     pub(crate) fn project(&self) -> &Entity<Project> {
         &self.project
     }
@@ -5106,13 +5137,23 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
         thread_family::list_threads(caller, cx)
     }
 
-    fn read_thread(
+    fn find_thread(
         &self,
         caller: &acp_v2::SessionId,
         thread_id: &str,
         cx: &mut App,
+    ) -> Result<agent::ManagedThread> {
+        thread_family::find_thread(caller, thread_id, cx)
+    }
+
+    fn read_thread(
+        &self,
+        caller: &acp_v2::SessionId,
+        thread_id: &str,
+        include_conversation: bool,
+        cx: &mut App,
     ) -> Result<agent::ManagedThreadReport> {
-        thread_family::read_thread(caller, thread_id, cx)
+        thread_family::read_thread(caller, thread_id, include_conversation, cx)
     }
 
     fn send_message_to_thread(
@@ -5121,7 +5162,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
         thread_id: &str,
         message: String,
         cx: &mut App,
-    ) -> Result<()> {
+    ) -> Task<Result<()>> {
         thread_family::send_message_to_thread(caller, thread_id, message, cx)
     }
 
@@ -5934,6 +5975,11 @@ impl AgentPanel {
                                         }
                                     });
                                 }
+
+                                let thread_id = conversation_view.read(cx).thread_id;
+                                menu = menu.entry("Copy Thread Reference", None, move |_, cx| {
+                                    thread_family::copy_thread_reference(thread_id, cx)
+                                });
 
                                 if can_fork_thread {
                                     let agent_panel = agent_panel.clone();
@@ -15230,7 +15276,7 @@ mod tests {
         );
 
         let read_child = |cx: &mut VisualTestContext| {
-            TestAppContext::update(cx, |cx| host.read_thread(&creator, &child_key, cx))
+            TestAppContext::update(cx, |cx| host.read_thread(&creator, &child_key, false, cx))
                 .expect("read thread")
         };
         let report = read_child(&mut cx);
@@ -15243,6 +15289,7 @@ mod tests {
         TestAppContext::update(&mut cx, |cx| {
             host.send_message_to_thread(&creator, &child_key, "One more thing".into(), cx)
         })
+        .await
         .expect("queue a message");
         cx.run_until_parked();
         TestAppContext::update(&mut cx, |cx| {
@@ -15287,6 +15334,7 @@ mod tests {
         TestAppContext::update(&mut cx, |cx| {
             host.send_message_to_thread(&child, &creator_id.to_key_string(), "Done".into(), cx)
         })
+        .await
         .expect("message the creator");
         cx.run_until_parked();
         assert!(
@@ -15305,15 +15353,155 @@ mod tests {
             (&unrelated, child_key.clone()),
             (&creator, unrelated_id.to_key_string()),
         ] {
-            TestAppContext::update(&mut cx, |cx| {
-                assert!(host.read_thread(caller, &target, cx).is_err());
+            let sent = TestAppContext::update(&mut cx, |cx| {
+                assert!(host.find_thread(caller, &target, cx).is_err());
+                assert!(host.read_thread(caller, &target, false, cx).is_err());
                 assert!(host.cancel_thread(caller, &target, cx).is_err());
-                assert!(
-                    host.send_message_to_thread(caller, &target, "hi".into(), cx)
-                        .is_err()
-                );
+                host.send_message_to_thread(caller, &target, "hi".into(), cx)
             });
+            assert!(sent.await.is_err());
         }
+    }
+
+    #[gpui::test]
+    async fn test_threads_access_the_threads_the_user_linked_to(cx: &mut TestAppContext) {
+        use agent::{ManagedThreadStatus, SiblingThreadHost as _};
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        // The ID matches the server's, so that reopened threads reuse the connection.
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_agent_id("Test".into());
+        let open_thread = |answer: &str, cx: &mut VisualTestContext| {
+            crate::test_support::open_thread_with_connection(&panel, connection.clone(), cx);
+            send_message(&panel, cx);
+            let session_id = active_session_id(&panel, cx);
+            TestAppContext::update(cx, |cx| {
+                connection.send_update(
+                    session_id.clone(),
+                    acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(answer.into())),
+                    cx,
+                )
+            });
+            connection.end_turn(session_id.clone(), acp::StopReason::EndTurn);
+            cx.run_until_parked();
+            (active_thread_id(&panel, cx), session_id)
+        };
+        let (_, private) = open_thread("Private", &mut cx);
+        let (linked_id, linked) = open_thread("Linked", &mut cx);
+        let (reader_id, reader) = open_thread("Reader", &mut cx);
+        let host = panel.update_in(&mut cx, |_, window, cx| {
+            Rc::new(AgentPanelSiblingHost::new(
+                cx.weak_entity(),
+                window.window_handle(),
+            ))
+        });
+        let link_to = |session_id: &acp_v2::SessionId| {
+            format!("zed:///agent/thread/{session_id}?name=Thread")
+        };
+        let linked_key = linked_id.to_key_string();
+        let find = |caller: &acp_v2::SessionId, thread_id: &str, cx: &mut VisualTestContext| {
+            TestAppContext::update(cx, |cx| host.find_thread(caller, thread_id, cx))
+        };
+        assert!(find(&reader, &linked_key, &mut cx).is_err());
+
+        // The user copies a reference in the sidebar, and pastes it into a message.
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    external_agent_thread_tools: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+            thread_family::copy_thread_reference(linked_id, cx);
+        });
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+        let message_editor = thread_view.read_with(&cx, |view, _| view.message_editor.clone());
+        message_editor.update_in(&mut cx, |editor, window, cx| {
+            editor.paste(&editor::actions::Paste, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            find(&reader, &linked_key, &mut cx).is_err(),
+            "a link only counts once it is sent"
+        );
+        thread_view.update_in(&mut cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        connection.end_turn(reader.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        for thread_id in [linked_key.clone(), link_to(&linked)] {
+            let thread = find(&reader, &thread_id, &mut cx).expect("find the linked thread");
+            assert!(thread.is_reference);
+            assert_eq!(thread.thread_id, linked_key);
+        }
+        let threads = TestAppContext::update(&mut cx, |cx| host.list_threads(&reader, cx))
+            .expect("list threads");
+        assert_eq!(
+            threads
+                .iter()
+                .map(|thread| (thread.thread_id.clone(), thread.is_reference))
+                .collect::<Vec<_>>(),
+            [
+                (reader_id.to_key_string(), false),
+                (linked_key.clone(), true)
+            ]
+        );
+        let read = |include_conversation: bool, cx: &mut VisualTestContext| {
+            TestAppContext::update(cx, |cx| {
+                host.read_thread(&reader, &linked_key, include_conversation, cx)
+            })
+            .expect("read the linked thread")
+        };
+        let report = read(false, &mut cx);
+        assert_eq!(report.last_response.as_deref(), Some("Linked"));
+        assert_eq!(report.conversation, None);
+        let conversation = read(true, &mut cx).conversation.expect("conversation");
+        assert!(
+            conversation.contains("Hello") && conversation.contains("Linked"),
+            "{conversation}"
+        );
+
+        // Access goes one way, and only the user can give it.
+        assert!(find(&linked, &reader_id.to_key_string(), &mut cx).is_err());
+        assert!(
+            TestAppContext::update(&mut cx, |cx| host.cancel_thread(&reader, &linked_key, cx))
+                .is_err()
+        );
+        let message = format!("[@Private]({})", link_to(&private));
+        TestAppContext::update(&mut cx, |cx| {
+            host.send_message_to_thread(&reader, &linked_key, message, cx)
+        })
+        .await
+        .expect("message the linked thread");
+        connection.end_turn(linked.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        assert!(find(&linked, &link_to(&private), &mut cx).is_err());
+
+        // A closed thread is reopened without showing it.
+        panel.update(&mut cx, |panel, _| panel.remove_retained_thread(&linked_id));
+        cx.run_until_parked();
+        assert_eq!(
+            find(&reader, &linked_key, &mut cx).expect("find").status,
+            ManagedThreadStatus::Closed
+        );
+        assert_eq!(
+            read(false, &mut cx).thread.status,
+            ManagedThreadStatus::Starting
+        );
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), reader_id);
+        TestAppContext::update(&mut cx, |cx| {
+            host.send_message_to_thread(&reader, &linked_key, "Are you back?".into(), cx)
+        })
+        .await
+        .expect("message the reopened thread");
+        cx.run_until_parked();
+        let conversation = read(true, &mut cx).conversation.expect("conversation");
+        assert!(conversation.contains("Are you back?"), "{conversation}");
     }
 
     #[gpui::test]
@@ -15474,6 +15662,32 @@ mod tests {
         );
         request("tools/call", call("list_threads", json!({}))).await;
         assert!(text(&response().await).contains(&creator_key));
+
+        // Always allowing messages covers related threads, but not ones the user linked to.
+        let linked_id = panel.update_in(&mut cx, |panel, window, cx| {
+            let options = CreateThreadOptions::default();
+            panel.create_thread_with_options(options, AgentThreadSource::AgentPanel, window, cx)
+        });
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.add_reference(creator_id, linked_id, cx)
+            })
+        });
+        cx.run_until_parked();
+        let message = |thread_id: Value| {
+            call(
+                "send_message_to_thread",
+                json!({ "thread_id": thread_id, "message": "hi" }),
+            )
+        };
+        request("tools/call", message(created["thread_id"].clone())).await;
+        answer("allow_always", &mut cx).await;
+        assert_eq!(response().await["isError"], false);
+        for option in ["allow", "deny"] {
+            request("tools/call", message(json!(linked_id.to_key_string()))).await;
+            answer(option, &mut cx).await;
+            assert_eq!(response().await["isError"], option == "deny");
+        }
 
         set_enabled(false, &mut cx);
         request("tools/call", call("list_threads", json!({}))).await;

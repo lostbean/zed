@@ -3,6 +3,7 @@ use acp_thread::{MentionUri, selection_name};
 use agent::{ThreadStore, outline};
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use editor::{
@@ -10,6 +11,7 @@ use editor::{
     display_map::{Crease, CreaseId, CreaseMetadata, FoldId},
     scroll::Autoscroll,
 };
+use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 use fs::Fs;
 use futures::{AsyncReadExt as _, FutureExt as _, future::Shared};
 use gpui::{
@@ -23,6 +25,7 @@ use multi_buffer::MultiBufferRow;
 use postage::stream::Stream as _;
 use project::{Project, ProjectItem, ProjectPath, Worktree};
 use rope::Point;
+use settings::Settings as _;
 use std::{
     cell::RefCell,
     ffi::OsStr,
@@ -37,7 +40,7 @@ use ui::{Disclosure, Toggleable, prelude::*};
 use util::{ResultExt, debug_panic, rel_path::RelPath};
 use workspace::{Workspace, notifications::NotifyResultExt as _};
 
-use crate::ui::MentionCrease;
+use crate::{thread_family, ui::MentionCrease};
 
 pub type MentionTask = Shared<Task<Result<Mention, String>>>;
 
@@ -62,6 +65,37 @@ pub struct MentionSet {
     thread_store: Option<Entity<ThreadStore>>,
     mentions: HashMap<CreaseId, (MentionUri, MentionTask)>,
     crease_entities: HashMap<CreaseId, Entity<LoadingContext>>,
+    /// Threads to include as a summary, even if the agent could read them itself.
+    summarized_threads: HashSet<acp::SessionId>,
+}
+
+fn summarize_thread(
+    id: acp::SessionId,
+    project: Entity<Project>,
+    thread_store: Entity<ThreadStore>,
+    cx: &mut App,
+) -> Task<Result<Mention>> {
+    let server = Rc::new(agent::NativeAgentServer::new(
+        project.read(cx).fs().clone(),
+        thread_store,
+    ));
+    let delegate =
+        AgentServerDelegate::new(project.read(cx).agent_server_store().clone(), None, None);
+    let connection = server.connect(delegate, project.clone(), cx);
+    cx.spawn(async move |cx| {
+        let agent = connection
+            .await?
+            .downcast::<agent::NativeAgentConnection>()
+            .context("expected the native agent")?;
+        let summary = agent
+            .0
+            .update(cx, |agent, cx| agent.thread_summary(id, project, cx))
+            .await?;
+        Ok(Mention::Text {
+            content: summary.to_string(),
+            tracked_buffers: Vec::new(),
+        })
+    })
 }
 
 impl MentionSet {
@@ -71,7 +105,25 @@ impl MentionSet {
             thread_store,
             mentions: HashMap::default(),
             crease_entities: HashMap::default(),
+            summarized_threads: HashSet::default(),
         }
+    }
+
+    /// Makes later mentions of a thread include its summary instead of linking to it.
+    pub(super) fn summarize_thread(&mut self, session_id: acp::SessionId) {
+        self.summarized_threads.insert(session_id);
+    }
+
+    /// Whether the agent has the tools to read a thread it is given a link to.
+    pub(super) fn can_link_to_threads(&self, cx: &App) -> bool {
+        if self.thread_store.is_some() {
+            return cx.has_flag::<CreateThreadToolFeatureFlag>();
+        }
+        AgentSettings::get_global(cx).external_agent_thread_tools
+            && self
+                .project
+                .upgrade()
+                .is_some_and(|project| project.read(cx).is_local())
     }
 
     pub fn contents(
@@ -83,6 +135,7 @@ impl MentionSet {
             return Task::ready(Err(anyhow!("Project not found")));
         };
         let mentions = self.mentions.clone();
+        let thread_store = self.thread_store.clone();
         cx.spawn(async move |cx| {
             let mut contents = HashMap::default();
             for (crease_id, (mention_uri, task)) in mentions {
@@ -91,6 +144,16 @@ impl MentionSet {
                 {
                     cx.update(|cx| full_mention_for_directory(&project, abs_path, cx))
                         .await?
+                } else if full_mention_content
+                    && let MentionUri::Thread { id, .. } = &mention_uri
+                    && let Some(thread_store) = &thread_store
+                    && cx.update(|cx| thread_family::can_summarize(id, cx))
+                {
+                    // Without tools, the agent can't follow a link.
+                    cx.update(|cx| {
+                        summarize_thread(id.clone(), project.clone(), thread_store.clone(), cx)
+                    })
+                    .await?
                 } else {
                     task.await.map_err(|e| anyhow!("{e}"))?
                 };
@@ -629,36 +692,25 @@ impl MentionSet {
         id: acp::SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Mention>> {
+        if self.can_link_to_threads(cx)
+            && !self.summarized_threads.contains(&id)
+            && let Some(content) = thread_family::describe_link(&id, cx)
+        {
+            return Task::ready(Ok(Mention::Text {
+                content,
+                tracked_buffers: Vec::new(),
+            }));
+        }
         let Some(thread_store) = self.thread_store.clone() else {
             return Task::ready(Err(anyhow!(
-                "Thread mentions are only supported for the native agent"
+                "This agent can't read other threads. To allow it, turn on \
+                 `agent.external_agent_thread_tools` in settings and start a new thread."
             )));
         };
         let Some(project) = self.project.upgrade() else {
             return Task::ready(Err(anyhow!("project not found")));
         };
-
-        let server = Rc::new(agent::NativeAgentServer::new(
-            project.read(cx).fs().clone(),
-            thread_store,
-        ));
-        let delegate =
-            AgentServerDelegate::new(project.read(cx).agent_server_store().clone(), None, None);
-        let connection = server.connect(delegate, project.clone(), cx);
-        cx.spawn(async move |_, cx| {
-            let agent = connection.await?;
-            let agent = agent.downcast::<agent::NativeAgentConnection>().unwrap();
-            let summary = agent
-                .0
-                .update(cx, |agent, cx| {
-                    agent.thread_summary(id, project.clone(), cx)
-                })
-                .await?;
-            Ok(Mention::Text {
-                content: summary.to_string(),
-                tracked_buffers: Vec::new(),
-            })
-        })
+        summarize_thread(id, project, thread_store, cx)
     }
 
     fn confirm_mention_for_diagnostics(
@@ -828,9 +880,7 @@ mod tests {
 
         let error = task.await.unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("Thread mentions are only supported for the native agent"),
+            error.to_string().contains("external_agent_thread_tools"),
             "Unexpected error: {error:#}"
         );
     }

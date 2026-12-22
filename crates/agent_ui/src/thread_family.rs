@@ -1,10 +1,14 @@
-use acp_thread::AcpThread;
+use acp_thread::{AcpThread, MentionUri};
 use agent::{ManagedThread, ManagedThreadReport, ManagedThreadStatus};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result, anyhow, bail};
 use collections::HashMap;
-use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, Subscription, WeakEntity};
-use util::ResultExt as _;
+use gpui::{
+    AnyWindowHandle, App, ClipboardItem, Entity, Global, SharedString, Subscription, Task,
+    WeakEntity,
+};
+use std::time::Duration;
+use util::{ResultExt as _, paths::PathStyle};
 use workspace::PathList;
 
 use crate::{
@@ -18,12 +22,17 @@ use crate::{
 const MAX_CREATION_DEPTH: usize = 3;
 const MAX_OPEN_THREADS_PER_FAMILY: usize = 16;
 
+const MAX_CONVERSATION_BYTES: usize = 32 * 1024;
+const MAX_CONNECTION_WAIT: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Finds the open threads across every agent panel. Which thread created which is kept in
 /// [`ThreadMetadataStore`], so that it survives restarts.
 ///
 /// Agents may only see and message threads in their own creation tree. Without that
 /// limit, one thread could inject prompts into any other conversation the user has open,
-/// including ones running with broader tool permissions.
+/// including ones running with broader tool permissions. The exception is a thread that the
+/// user linked to: an agent may read it, and message it with the user's approval.
 #[derive(Default)]
 pub(crate) struct ThreadFamilies {
     members: HashMap<ThreadId, Member>,
@@ -341,11 +350,22 @@ fn caller_thread(caller: &acp_v2::SessionId, cx: &App) -> Result<ThreadId> {
         .context("This thread is no longer open in the agent panel")
 }
 
-/// Resolves a model-provided ID, treating threads outside the caller's family as unknown.
+fn references(caller: ThreadId, cx: &App) -> impl Iterator<Item = ThreadId> + '_ {
+    ThreadMetadataStore::try_global(cx)
+        .into_iter()
+        .flat_map(move |store| store.read(cx).references(caller))
+}
+
+/// Resolves a model-provided ID or link, treating threads the caller can't access as unknown.
 fn resolve(caller: ThreadId, thread_id: &str, cx: &App) -> Result<ThreadId> {
+    // Agents that can't embed context only see the link of a thread the user mentioned.
+    let linked = MentionUri::parse(thread_id, PathStyle::local())
+        .ok()
+        .and_then(|uri| linked_thread(&uri, cx));
     family(caller, cx)
         .into_iter()
-        .find(|id| id.to_key_string() == thread_id)
+        .chain(references(caller, cx))
+        .find(|id| linked == Some(*id) || id.to_key_string() == thread_id)
         .ok_or_else(|| {
             anyhow!(
                 "No related thread with ID {thread_id:?}. Call `list_threads` to see the \
@@ -376,6 +396,7 @@ fn describe(thread_id: ThreadId, caller: ThreadId, cx: &App) -> Result<ManagedTh
         status,
         creator_thread_id: creator(thread_id, cx).map(|creator| creator.to_key_string()),
         is_current: thread_id == caller,
+        is_reference: !is_family(caller, thread_id, cx),
     })
 }
 
@@ -389,35 +410,83 @@ fn open_view(thread_id: ThreadId, cx: &App) -> Option<Entity<ConversationView>> 
 
 pub(crate) fn list_threads(caller: &acp_v2::SessionId, cx: &App) -> Result<Vec<ManagedThread>> {
     let caller = caller_thread(caller, cx)?;
-    Ok(family(caller, cx)
-        .into_iter()
+    let family = family(caller, cx);
+    let references = references(caller, cx).filter(|id| !family.contains(id));
+    Ok(family
+        .iter()
+        .copied()
+        .chain(references)
         // Fails for threads that were deleted, or never got as far as being saved.
         .filter_map(|id| describe(id, caller, cx).ok())
         .collect())
 }
 
-pub(crate) fn read_thread(
+pub(crate) fn find_thread(
     caller: &acp_v2::SessionId,
     thread_id: &str,
     cx: &App,
+) -> Result<ManagedThread> {
+    let caller = caller_thread(caller, cx)?;
+    describe(resolve(caller, thread_id, cx)?, caller, cx)
+}
+
+pub(crate) fn read_thread(
+    caller: &acp_v2::SessionId,
+    thread_id: &str,
+    include_conversation: bool,
+    cx: &mut App,
 ) -> Result<ManagedThreadReport> {
     let caller = caller_thread(caller, cx)?;
     let thread_id = resolve(caller, thread_id, cx)?;
     if thread_id == caller {
         bail!("A thread can't read itself");
     }
-    let thread = describe(thread_id, caller, cx)?;
-    let (last_response, error) = match open_view(thread_id, cx) {
-        Some(view) => {
+    let (last_response, conversation, error) = match open_or_reopen(thread_id, cx) {
+        Ok(view) => {
             let view = view.read(cx);
-            (view.last_agent_response(cx), view.managed_error())
+            let conversation = include_conversation
+                .then(|| view.root_thread(cx))
+                .flatten()
+                .map(|thread| recent_part(thread.read(cx).to_markdown(cx)));
+            (
+                view.last_agent_response(cx),
+                conversation,
+                view.managed_error(cx),
+            )
         }
-        None => (None, None),
+        Err(error) => (None, None, Some(error.to_string())),
     };
     Ok(ManagedThreadReport {
-        thread,
+        thread: describe(thread_id, caller, cx)?,
         last_response,
+        conversation,
         error,
+    })
+}
+
+/// Shortens a conversation from the start, so that it doesn't fill the reader's context.
+fn recent_part(mut conversation: String) -> String {
+    if conversation.len() > MAX_CONVERSATION_BYTES {
+        let start = conversation.ceil_char_boundary(conversation.len() - MAX_CONVERSATION_BYTES);
+        conversation.replace_range(..start, "[Earlier messages were left out]\n\n");
+    }
+    conversation
+}
+
+/// Loads a closed thread in the background, without changing what the user is looking at.
+fn open_or_reopen(thread_id: ThreadId, cx: &mut App) -> Result<Entity<ConversationView>> {
+    if let Some(view) = open_view(thread_id, cx) {
+        return Ok(view);
+    }
+    let (panel, window) = ThreadFamilies::panel_for(thread_id, cx).context(
+        "The thread is closed, and no open window has its project. Ask the user to open it.",
+    )?;
+    let (agent, title) =
+        agent_and_title(thread_id, cx).context("The thread is no longer tracked")?;
+    window.update(cx, |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.load_thread_in_background(agent, thread_id, title, window, cx)
+        })
     })
 }
 
@@ -426,26 +495,20 @@ pub(crate) fn send_message_to_thread(
     thread_id: &str,
     message: String,
     cx: &mut App,
-) -> Result<()> {
-    let caller = caller_thread(caller, cx)?;
-    let thread_id = resolve(caller, thread_id, cx)?;
-    if thread_id == caller {
-        bail!("A thread can't message itself");
-    }
-    let sender = describe(caller, caller, cx)?;
-    let member = cx
-        .global::<ThreadFamilies>()
-        .members
-        .get(&thread_id)
-        .context("The thread was closed. Ask the user to reopen it from the sidebar.")?;
-    let window = member.window;
-    let view = member
-        .view
-        .upgrade()
-        .context("The thread was closed. Ask the user to reopen it from the sidebar.")?;
-    let thread_view = view.read(cx).root_thread_view().context(
-        "The thread isn't connected to its agent. Call `read_thread` to check its status.",
-    )?;
+) -> Task<Result<()>> {
+    let prepare = |cx: &mut App| {
+        let caller = caller_thread(caller, cx)?;
+        let thread_id = resolve(caller, thread_id, cx)?;
+        if thread_id == caller {
+            bail!("A thread can't message itself");
+        }
+        let sender = describe(caller, caller, cx)?;
+        Ok((sender, thread_id, open_or_reopen(thread_id, cx)?))
+    };
+    let (sender, thread_id, view) = match prepare(cx) {
+        Ok(prepared) => prepared,
+        Err(error) => return Task::ready(Err(error)),
+    };
 
     // Labelled so that neither the recipient nor the user mistakes this for a prompt the
     // user typed.
@@ -454,11 +517,115 @@ pub(crate) fn send_message_to_thread(
         sender.title, sender.thread_id
     );
     let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))];
-    window.update(cx, |_, window, cx| {
-        thread_view.update(cx, |thread_view, cx| {
-            thread_view.receive_message(content, window, cx)
-        })
-    })?
+    cx.spawn(async move |cx| {
+        let executor = cx.background_executor().clone();
+        let deadline = executor.now() + MAX_CONNECTION_WAIT;
+        let thread_view = loop {
+            let connected = view.read_with(cx, |view, cx| match view.managed_error(cx) {
+                Some(error) if view.root_thread_view().is_none() => Err(anyhow!(error)),
+                _ => Ok(view.root_thread_view()),
+            })?;
+            if let Some(thread_view) = connected {
+                break thread_view;
+            }
+            if executor.now() >= deadline {
+                bail!(
+                    "The thread isn't connected to its agent. Call `read_thread` to check its \
+                     status."
+                );
+            }
+            executor.timer(POLL_INTERVAL).await;
+        };
+        let window = cx.update(|cx| {
+            let member = cx.global::<ThreadFamilies>().members.get(&thread_id);
+            member
+                .map(|member| member.window)
+                .context("The thread is no longer tracked")
+        })?;
+        window.update(cx, |_, window, cx| {
+            thread_view.update(cx, |thread_view, cx| {
+                thread_view.receive_message(content, window, cx)
+            })
+        })?
+    })
+}
+
+fn linked_thread(uri: &MentionUri, cx: &App) -> Option<ThreadId> {
+    let MentionUri::Thread { id, .. } = uri else {
+        return None;
+    };
+    let store = ThreadMetadataStore::try_global(cx)?.read(cx);
+    Some(store.entry_by_session(id)?.thread_id)
+}
+
+/// Gives the agent of `thread_id` access to the threads that `content` links to. Only call
+/// this for messages from the user, or agents could give each other access to any thread.
+pub(crate) fn grant_linked_threads(
+    thread_id: ThreadId,
+    content: &[acp_v2::ContentBlock],
+    cx: &mut App,
+) {
+    for block in content {
+        let uri = match block {
+            acp_v2::ContentBlock::ResourceLink(link) => &link.uri,
+            acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
+                ..
+            }) => &resource.uri,
+            _ => continue,
+        };
+        let Some(linked) = MentionUri::parse(uri, PathStyle::local())
+            .ok()
+            .and_then(|uri| linked_thread(&uri, cx))
+        else {
+            continue;
+        };
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.add_reference(thread_id, linked, cx);
+        });
+    }
+}
+
+/// Only Zed's own agent can summarize a thread, and only its own threads.
+pub(crate) fn can_summarize(session_id: &acp_v2::SessionId, cx: &App) -> bool {
+    ThreadMetadataStore::try_global(cx)
+        .and_then(|store| store.read(cx).entry_by_session(session_id))
+        .is_none_or(|metadata| metadata.agent_id == *agent::ZED_AGENT_ID)
+}
+
+/// What an agent is told about a thread that the user mentioned.
+pub(crate) fn describe_link(session_id: &acp_v2::SessionId, cx: &App) -> Option<String> {
+    let store = ThreadMetadataStore::try_global(cx)?.read(cx);
+    let metadata = store.entry_by_session(session_id)?;
+    Some(format!(
+        "The user linked to another agent thread. This is only a link, not its content.\n\
+         Title: {}\n\
+         Agent: {}\n\
+         thread_id: {}\n\
+         Call `read_thread` with this thread_id to see its latest response, and set \
+         `include_conversation` if you need more. You can also message it with \
+         `send_message_to_thread`, which may ask the user first.",
+        store.display_title(metadata),
+        metadata.agent_id,
+        metadata.thread_id.to_key_string(),
+    ))
+}
+
+/// Copies a link that can be pasted into another thread, to let its agent read this one.
+pub fn copy_thread_reference(thread_id: ThreadId, cx: &mut App) {
+    let link = ThreadMetadataStore::try_global(cx).and_then(|store| {
+        let store = store.read(cx);
+        let metadata = store.entry(thread_id)?;
+        let uri = MentionUri::Thread {
+            id: metadata.session_id.clone()?,
+            // Unbalanced brackets would end the link early.
+            name: store.display_title(metadata).replace(['[', ']'], ""),
+        };
+        Some(uri.as_link().to_string())
+    });
+    if let Some(link) = link {
+        cx.write_to_clipboard(ClipboardItem::new_string(link));
+    }
 }
 
 pub(crate) fn cancel_thread(

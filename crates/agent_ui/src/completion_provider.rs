@@ -454,8 +454,12 @@ impl PromptCompletionProvider {
         match mode {
             PromptContextType::File | PromptContextType::Symbol => true,
             PromptContextType::Thread => {
-                self.mention_set.read(cx).has_thread_store()
-                    && self.session_capabilities.read().supports_embedded_context()
+                let mention_set = self.mention_set.read(cx);
+                if mention_set.has_thread_store() {
+                    self.session_capabilities.read().supports_embedded_context()
+                } else {
+                    mention_set.can_link_to_threads(cx)
+                }
             }
             PromptContextType::Fetch
             | PromptContextType::Skill
@@ -1081,7 +1085,8 @@ impl PromptCompletionProvider {
             }
 
             Some(PromptContextType::Thread) => {
-                let sessions = collect_session_matches(cx);
+                let sessions =
+                    collect_session_matches(self.mention_set.read(cx).can_link_to_threads(cx), cx);
                 if !sessions.is_empty() {
                     let search_task =
                         filter_sessions_by_query(query, cancellation_flag, sessions, cx);
@@ -1289,7 +1294,8 @@ impl PromptCompletionProvider {
             return Task::ready(recent);
         }
 
-        let sessions = collect_session_matches(cx);
+        let sessions =
+            collect_session_matches(self.mention_set.read(cx).can_link_to_threads(cx), cx);
         const RECENT_COUNT: usize = 2;
         recent.extend(
             sessions
@@ -2128,24 +2134,25 @@ pub(crate) fn search_symbols(
     })
 }
 
-fn collect_session_matches(cx: &App) -> Vec<SessionMatch> {
+fn collect_session_matches(include_external_agents: bool, cx: &App) -> Vec<SessionMatch> {
     let Some(store) = ThreadMetadataStore::try_global(cx) else {
         return Vec::new();
     };
+    let store = store.read(cx);
     let mut entries: Vec<&ThreadMetadata> = store
-        .read(cx)
         .entries()
-        .filter(|t| !t.archived && t.agent_id == *agent::ZED_AGENT_ID)
+        .filter(|thread| {
+            !thread.archived && (include_external_agents || thread.agent_id == *agent::ZED_AGENT_ID)
+        })
         .collect();
-    entries.sort_by_key(|t| Reverse(t.updated_at));
+    entries.sort_by_key(|thread| Reverse(thread.updated_at));
     entries
         .into_iter()
-        .map(|metadata| {
-            let info = acp_thread::AgentSessionInfo::from(metadata);
-            SessionMatch {
-                session_id: info.session_id,
-                title: session_title(info.title),
-            }
+        .filter_map(|metadata| {
+            Some(SessionMatch {
+                session_id: metadata.session_id.clone()?,
+                title: store.display_title(metadata),
+            })
         })
         .collect()
 }

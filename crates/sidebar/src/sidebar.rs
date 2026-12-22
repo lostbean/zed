@@ -7129,6 +7129,10 @@ impl Sidebar {
                             });
                         }
 
+                        menu = menu.entry("Copy Thread Reference", None, move |_window, cx| {
+                            agent_ui::copy_thread_reference(thread_id, cx);
+                        });
+
                         menu.separator().entry("Archive Thread", None, {
                             let session_id = session_id.clone();
                             move |window, cx| {

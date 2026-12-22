@@ -166,6 +166,20 @@ You can mention files, directories, symbols, previous threads, [skills](./skills
 When you paste multi-line code selections copied from a buffer, Zed automatically formats them as @-mentions with the file context.
 To paste content without this automatic formatting, use {#kb agent::PasteRaw} to paste raw text directly.
 
+### Referencing Other Threads {#referencing-threads}
+
+Mention a thread to let the agent read it, even if it belongs to another agent or project. Type `@thread` to search for one. Or right-click a thread in the [Threads Sidebar](./parallel-agents.md#threads-sidebar), choose **Copy Thread Reference**, and paste it into your message.
+
+The agent gets a link to the thread rather than a copy, so it always reads the latest state. A reference:
+
+- lets the agent read that one thread, not others
+- applies only to the thread you send it in
+- doesn't let the agent send messages freely: Zed asks you before each one, whatever your [tool permissions](./tool-permissions.md) are
+
+If the thread is closed, its project has to be open in a Zed window for the agent to read it.
+
+External agents need [thread tools](./external-agents.md#thread-tools) turned on. If the Zed Agent can't use thread tools, for example with the Minimal profile, it gets a summary of the thread instead. That only works for its own threads.
+
 ### Selection as Context
 
 Additionally, you can also select text in a buffer or terminal and add it as context by using the {#kb agent::AddSelectionToThread} keybinding, running the {#action agent::AddSelectionToThread} action, or choosing the "Selection" item in the `+` menu in the message editor.

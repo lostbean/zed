@@ -771,9 +771,12 @@ impl MessageEditor {
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| SharedString::new_static(DEFAULT_THREAD_TITLE));
         let uri = MentionUri::Thread {
-            id: session_id,
+            id: session_id.clone(),
             name: thread_title.to_string(),
         };
+        self.mention_set.update(cx, |mention_set, _| {
+            mention_set.summarize_thread(session_id)
+        });
         let content = format!("{}\n", uri.as_link());
 
         let content_len = content.len() - 1;

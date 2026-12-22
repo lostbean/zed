@@ -956,18 +956,22 @@ impl ConversationView {
         } else if thread.has_unsettled_submissions() {
             // Agents that report their own activity stay idle until they pick up a prompt.
             ManagedThreadStatus::Running
-        } else if thread.entries().is_empty() {
+        } else if thread.entries().is_empty() && !thread_view.history_unavailable {
             ManagedThreadStatus::Starting
         } else {
             ManagedThreadStatus::Idle
         }
     }
 
-    pub(crate) fn managed_error(&self) -> Option<String> {
+    pub(crate) fn managed_error(&self, cx: &App) -> Option<String> {
         if let ServerState::LoadError { error } = &self.server_state {
             return Some(error.to_string());
         }
-        None
+        self.root_thread_view()
+            .is_some_and(|view| view.read(cx).history_unavailable)
+            .then(|| {
+                "This agent can't reload past messages, so only new ones can be read.".to_string()
+            })
     }
 
     /// The text the agent has written since the last prompt.
