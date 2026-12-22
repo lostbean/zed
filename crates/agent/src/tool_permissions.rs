@@ -597,6 +597,7 @@ mod tests {
             max_content_width: Some(px(850.)),
             default_model: None,
             subagent_model: None,
+            speech_to_text: None,
             commit_message_model: None,
             commit_message_include_project_rules: true,
             commit_message_instructions: None,

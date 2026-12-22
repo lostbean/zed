@@ -778,6 +778,8 @@ pub struct ThreadView {
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
+    #[cfg(feature = "audio")]
+    pub(crate) dictation: crate::dictation::Dictation,
     pub new_server_version_available: Option<SharedString>,
     pub history_unavailable: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
@@ -1389,6 +1391,8 @@ impl ThreadView {
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
+            #[cfg(feature = "audio")]
+            dictation: Default::default(),
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
@@ -5972,6 +5976,11 @@ impl ThreadView {
                                         None => this
                                             .children(self.mode_selector.clone())
                                             .children(self.model_selector.clone()),
+                                    })
+                                    .map(|this| {
+                                        #[cfg(feature = "audio")]
+                                        let this = this.child(self.render_dictation_button(cx));
+                                        this
                                     })
                                     .child(self.render_send_button(cx)),
                             ),
@@ -14554,6 +14563,11 @@ impl Render for ThreadView {
                         .ok();
                 }
             }))
+            .map(|this| {
+                #[cfg(feature = "audio")]
+                let this = this.on_action(cx.listener(Self::toggle_dictation));
+                this
+            })
             .on_action(cx.listener(Self::keep_all))
             .on_action(cx.listener(Self::reject_all))
             .on_action(cx.listener(Self::undo_last_reject))

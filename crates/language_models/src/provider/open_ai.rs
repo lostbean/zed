@@ -346,6 +346,39 @@ impl LanguageModelProvider for OpenAiLanguageModelProvider {
             .collect()
     }
 
+    fn default_transcription_model(&self, _cx: &App) -> Option<String> {
+        Some(open_ai::transcription::DEFAULT_TRANSCRIPTION_MODEL.into())
+    }
+
+    fn transcribe_wav(
+        &self,
+        model: String,
+        wav: Vec<u8>,
+        cx: &App,
+    ) -> BoxFuture<'static, Result<String, LanguageModelCompletionError>> {
+        let http_client = self.http_client.clone();
+        let api_url = Self::api_url(cx);
+        let api_key = self.state.read(cx).api_key_state.key(&api_url);
+        let extra_headers = Self::settings(cx).custom_headers.clone();
+        let provider = PROVIDER_NAME;
+        async move {
+            let Some(api_key) = api_key else {
+                return Err(LanguageModelCompletionError::NoApiKey { provider });
+            };
+            Ok(open_ai::transcription::transcribe_wav(
+                http_client.as_ref(),
+                provider.0.as_str(),
+                &api_url,
+                &api_key,
+                &model,
+                &wav,
+                &extra_headers,
+            )
+            .await?)
+        }
+        .boxed()
+    }
+
     fn is_authenticated(&self, cx: &App) -> bool {
         self.state.read(cx).is_authenticated()
     }

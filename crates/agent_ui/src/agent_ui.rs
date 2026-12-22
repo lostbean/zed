@@ -8,6 +8,8 @@ mod config_options;
 mod context_server_configuration;
 pub(crate) mod conversation_view;
 mod diagnostics;
+#[cfg(feature = "audio")]
+mod dictation;
 pub mod draft_prompt_store;
 mod entry_view_state;
 mod external_source_prompt;
@@ -336,6 +338,8 @@ actions!(
         ResetTrialEndUpsell,
         /// Re-enables the fast mode warning for every provider and model.
         ResetFastModeWarnings,
+        /// Starts dictating into the message editor, or stops and transcribes the recording.
+        ToggleDictation,
         /// Opens the "Add Context" menu in the message editor.
         OpenAddContextMenu,
         /// Interrupts the current generation and sends the message immediately.
@@ -1158,6 +1162,7 @@ mod tests {
             max_content_width: Some(px(850.)),
             default_model: None,
             subagent_model: None,
+            speech_to_text: None,
             commit_message_model: None,
             commit_message_include_project_rules: true,
             commit_message_instructions: None,

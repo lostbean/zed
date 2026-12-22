@@ -331,6 +331,32 @@ impl LanguageModelProvider for GoogleLanguageModelProvider {
             .collect()
     }
 
+    fn default_transcription_model(&self, cx: &App) -> Option<String> {
+        Some(self.default_fast_model(cx)?.id.0.to_string())
+    }
+
+    fn transcribe_wav(
+        &self,
+        model: String,
+        wav: Vec<u8>,
+        cx: &App,
+    ) -> BoxFuture<'static, Result<String, LanguageModelCompletionError>> {
+        let http_client = self.http_client.clone();
+        let api_url = Self::api_url(cx);
+        let api_key = self.state.read(cx).api_key_state.key(&api_url);
+        let extra_headers = Self::settings(cx).custom_headers.clone();
+        async move {
+            let Some(api_key) = api_key else {
+                return Err(LanguageModelCompletionError::NoApiKey {
+                    provider: PROVIDER_NAME,
+                });
+            };
+            google_ai::transcribe_wav(http_client, &api_url, &api_key, model, &wav, &extra_headers)
+                .await
+        }
+        .boxed()
+    }
+
     fn is_authenticated(&self, cx: &App) -> bool {
         self.state.read(cx).is_authenticated()
     }

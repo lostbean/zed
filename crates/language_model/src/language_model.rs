@@ -513,6 +513,29 @@ pub trait LanguageModelProvider: LanguageModelClient {
         Task::ready(Ok(()))
     }
 
+    /// The model to transcribe speech with when the user hasn't chosen one. `None` when
+    /// the provider can't transcribe, or needs the user to name a model.
+    fn default_transcription_model(&self, _cx: &App) -> Option<String> {
+        None
+    }
+
+    /// Transcribes a WAV recording.
+    fn transcribe_wav(
+        &self,
+        _model: String,
+        _wav: Vec<u8>,
+        _cx: &App,
+    ) -> BoxFuture<'static, Result<String, LanguageModelCompletionError>> {
+        let provider = self.name();
+        async move {
+            Err(LanguageModelCompletionError::Other(anyhow::anyhow!(
+                "{} doesn't support speech-to-text in Zed",
+                provider.0
+            )))
+        }
+        .boxed()
+    }
+
     /// Copy shown when this provider rejects a request as unauthenticated
     /// (HTTP 401). The default assumes API-key authentication; providers using
     /// other mechanisms (account or subscription based auth) should override

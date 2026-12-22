@@ -15260,6 +15260,29 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "audio")]
+    #[gpui::test]
+    async fn test_dictated_text_is_inserted_at_the_cursor(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        crate::test_support::open_thread_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+        thread_view.update_in(&mut cx, |view, window, cx| {
+            view.insert_transcript(" Fix the bug.\n", window, cx);
+            view.insert_transcript("   ", window, cx);
+            view.insert_transcript("Then add a test.", window, cx);
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Fix the bug. Then add a test. "
+            );
+        });
+    }
+
     async fn open_draft(
         cx: &mut TestAppContext,
     ) -> (

@@ -286,6 +286,9 @@ pub struct AgentSettingsContent {
     /// thinking, effort, and speed settings when not specified. If the configured
     /// model is unavailable, the parent thread's model is used instead.
     pub subagent_model: Option<LanguageModelSelection>,
+    /// The provider and model that transcribe speech dictated in the agent panel.
+    /// Defaults to the first configured provider that supports it.
+    pub speech_to_text: Option<SpeechToTextSettingsContent>,
     /// Favorite models to show at the top of the model selector.
     #[serde(default)]
     pub favorite_models: Vec<LanguageModelSelection>,
@@ -729,6 +732,15 @@ pub struct LanguageModelSelection {
     pub enable_thinking: bool,
     pub effort: Option<String>,
     pub speed: Option<language_model_core::Speed>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct SpeechToTextSettingsContent {
+    pub provider: LanguageModelProviderSetting,
+    /// Defaults to the provider's recommended transcription model. Required for
+    /// OpenAI-compatible providers.
+    pub model: Option<String>,
 }
 
 #[with_fallible_options]

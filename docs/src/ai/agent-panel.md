@@ -79,6 +79,27 @@ Right-click on any agent response in the thread view to access a context menu wi
 - **Scroll to Top / Scroll to Bottom**: Scrolls to the beginning or end of the thread, depending on your current position.
 - **Open Thread as Markdown**: Opens the entire thread as a Markdown file in a new tab.
 
+### Dictation {#dictation}
+
+Click the microphone button next to the send button, or run {#action agent::ToggleDictation}, to dictate into the message editor. Click it again to stop. The transcript is inserted at the cursor, so you can edit it before sending. Recordings stop automatically after five minutes.
+
+Dictation uses the API key of a provider you've already configured in [LLM Providers](./llm-providers.md): OpenAI, Google AI, Mistral, or any OpenAI-compatible API with an `/audio/transcriptions` endpoint. By default, Zed uses the first configured provider that supports it. Your recording is sent to that provider; the button's tooltip shows which one.
+
+To choose the provider and model:
+
+```json [settings]
+{
+  "agent": {
+    "speech_to_text": {
+      "provider": "openai",
+      "model": "gpt-transcribe"
+    }
+  }
+}
+```
+
+`model` is optional, except for OpenAI-compatible providers.
+
 ### Navigating the Thread {#navigating-the-thread}
 
 In long conversations, use the scroll arrow buttons at the bottom of the panel to jump to your most recent prompt or to the very beginning of the thread. You can also scroll the thread using arrow keys, Page Up/Down, Home/End, and Shift+Page Up/Down to jump between messages, when the thread pane is focused.

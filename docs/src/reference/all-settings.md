@@ -7129,6 +7129,12 @@ Several of these settings have their own documentation with complete examples: [
 - Description: The model, reasoning, and speed settings for new Zed Agent subagents. This setting does not configure external agents. See [Subagent Models](../ai/agent-settings.md#subagent-models).
 - Setting: `agent.subagent_model`
 
+### Speech to Text {#agent-speech-to-text}
+
+- Description: The provider and model that transcribe speech dictated in the agent panel. See [Dictation](../ai/agent-panel.md#dictation).
+- Setting: `agent.speech_to_text`
+- Default: the first configured provider that supports it
+
 ## Context Servers {#context-servers}
 
 - Description: Model Context Protocol (MCP) servers available to the agent, keyed by server ID.

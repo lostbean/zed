@@ -7424,6 +7424,7 @@ name = "google_ai"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures 0.3.34",
  "gpui_http_client",
  "language_model_core",
