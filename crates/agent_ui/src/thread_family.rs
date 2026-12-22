@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use collections::HashMap;
 use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, Subscription, WeakEntity};
 use util::ResultExt as _;
-use workspace::MultiWorkspace;
+use workspace::PathList;
 
 use crate::{
     Agent, DEFAULT_THREAD_TITLE,
@@ -27,6 +27,7 @@ const MAX_OPEN_THREADS_PER_FAMILY: usize = 16;
 #[derive(Default)]
 pub(crate) struct ThreadFamilies {
     members: HashMap<ThreadId, Member>,
+    panels: Vec<(WeakEntity<AgentPanel>, AnyWindowHandle)>,
 }
 
 impl Global for ThreadFamilies {}
@@ -43,6 +44,22 @@ struct Member {
 }
 
 impl ThreadFamilies {
+    pub(crate) fn register_panel(
+        panel: WeakEntity<AgentPanel>,
+        window: AnyWindowHandle,
+        cx: &mut App,
+    ) {
+        let panels = &mut cx.default_global::<Self>().panels;
+        panels.retain(|(panel, _)| panel.upgrade().is_some());
+        panels.push((panel, window));
+    }
+
+    /// Leaves only what is saved, like a restart does.
+    #[cfg(test)]
+    pub(crate) fn forget_open_threads(cx: &mut App) {
+        cx.default_global::<Self>().members.clear();
+    }
+
     pub(crate) fn register(
         view: &Entity<ConversationView>,
         panel: WeakEntity<AgentPanel>,
@@ -202,23 +219,26 @@ impl ThreadFamilies {
 
     /// The panel showing a thread, or one for the same project if it hasn't been opened yet.
     fn panel_for(thread_id: ThreadId, cx: &App) -> Option<(Entity<AgentPanel>, AnyWindowHandle)> {
-        if let Some(member) = cx
-            .try_global::<Self>()
-            .and_then(|families| families.members.get(&thread_id))
+        let families = cx.try_global::<Self>()?;
+        if let Some(member) = families.members.get(&thread_id)
             && let Some(panel) = member.panel.upgrade()
         {
             return Some((panel, member.window));
         }
         let store = ThreadMetadataStore::try_global(cx)?.read(cx);
         let metadata = store.entry(thread_id)?;
-        cx.windows().into_iter().find_map(|window| {
-            let multi_workspace = window.downcast::<MultiWorkspace>()?.read(cx).ok()?;
-            let workspace = multi_workspace.workspace_for_paths(
-                metadata.folder_paths(),
-                metadata.remote_connection.as_ref(),
-                cx,
-            )?;
-            Some((workspace.read(cx).panel::<AgentPanel>(cx)?, window))
+        // This goes through the panels' projects because callers may be updating a workspace,
+        // or drawing its window, and neither can be read during that.
+        families.panels.iter().find_map(|(panel, window)| {
+            let panel = panel.upgrade()?;
+            let project = panel.read(cx).project().read(cx);
+            let folders = project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path())
+                .collect::<Vec<_>>();
+            (PathList::new(&folders) == *metadata.folder_paths()
+                && project.remote_connection_options(cx) == metadata.remote_connection.as_ref())
+            .then_some((panel, *window))
         })
     }
 

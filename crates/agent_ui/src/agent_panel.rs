@@ -1569,7 +1569,8 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        ThreadFamilies::register_panel(cx.weak_entity(), window.window_handle(), cx);
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
@@ -4651,6 +4652,10 @@ impl AgentPanel {
             window,
             cx,
         );
+    }
+
+    pub(crate) fn project(&self) -> &Entity<Project> {
+        &self.project
     }
 
     pub(crate) fn show_thread(
@@ -15547,14 +15552,19 @@ mod tests {
         assert_eq!(active_thread_id(&panel, &cx), child_id);
 
         // After a restart, only the saved links are left.
-        cx.update(|_, cx| {
-            cx.remove_global::<ThreadFamilies>();
-        });
+        cx.update(|_, cx| ThreadFamilies::forget_open_threads(cx));
         let children = cx.update(|_, cx| ThreadFamilies::created_by(root_id, cx));
         assert_eq!(children.len(), 14);
         assert_eq!(children[0].0, child_id);
         assert_eq!(children[0].1.title, "Child");
         assert_eq!(children[0].1.status, agent::ManagedThreadStatus::Closed);
+        assert!(
+            cx.update(|_, cx| ThreadFamilies::can_open(root_id, cx)),
+            "the panel must be found while its window is in use, as it is during rendering"
+        );
+        cx.update(|_, cx| ThreadFamilies::open(root_id, cx));
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), root_id);
     }
 
     #[cfg(feature = "audio")]
