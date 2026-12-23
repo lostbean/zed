@@ -15584,6 +15584,69 @@ mod tests {
         cx.run_until_parked();
         let conversation = read(true, &mut cx).conversation.expect("conversation");
         assert!(conversation.contains("Are you back?"), "{conversation}");
+        connection.end_turn(linked.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        // Reading an archived thread leaves it archived, but giving it work brings it back.
+        let is_archived = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let store = ThreadMetadataStore::global(cx).read(cx);
+                store.entry(linked_id).expect("saved thread").archived
+            })
+        };
+        let archive = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ThreadMetadataStore::global(cx)
+                    .update(cx, |store, cx| store.archive(linked_id, None, cx))
+            });
+            cx.run_until_parked();
+        };
+        archive(&mut cx);
+        read(false, &mut cx);
+        cx.run_until_parked();
+        assert!(is_archived(&mut cx));
+        TestAppContext::update(&mut cx, |cx| {
+            host.send_message_to_thread(&reader, &linked_key, "One more".into(), cx)
+        })
+        .await
+        .expect("message the archived thread");
+        cx.run_until_parked();
+        assert!(!is_archived(&mut cx));
+        assert_eq!(active_thread_id(&panel, &cx), reader_id);
+        connection.end_turn(linked.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+
+        // Only the thread history can restore a worktree, and only for an archived thread.
+        archive(&mut cx);
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx);
+            let worktree = store.read(cx).create_archived_worktree(
+                "/worktree".into(),
+                "/project".into(),
+                None,
+                "staged".into(),
+                "unstaged".into(),
+                "original".into(),
+                cx,
+            );
+            cx.spawn(async move |cx| {
+                let worktree = worktree.await?;
+                store
+                    .read_with(cx, |store, cx| {
+                        store.link_thread_to_archived_worktree(linked_id, worktree, cx)
+                    })
+                    .await
+            })
+        })
+        .await
+        .expect("record the removed worktree");
+        let error = TestAppContext::update(&mut cx, |cx| {
+            host.send_message_to_thread(&reader, &linked_key, "Again".into(), cx)
+        })
+        .await
+        .expect_err("the worktree is gone");
+        assert!(error.to_string().contains("thread history"), "{error}");
+        assert!(is_archived(&mut cx));
     }
 
     #[gpui::test]

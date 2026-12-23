@@ -37,6 +37,8 @@ Threads that [an agent created](./tools.md) are nested under the thread they wer
 
 If you archive a parent thread, its sub-threads move up a level.
 
+Restoring a thread brings back only that thread. An archived thread also returns to the sidebar when another thread's agent sends it a message, unless its Git worktree was removed.
+
 ### Thread History {#threads-history}
 
 To remove a thread from the sidebar, you can archive it by hovering over it and clicking the archive icon that appears. You can also select a thread and press {#kb agent::ArchiveSelectedThread}. Running threads cannot be moved to history until they finish.

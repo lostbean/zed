@@ -1436,6 +1436,17 @@ impl ThreadMetadataStore {
             .map(|(thread_id, _)| *thread_id)
     }
 
+    /// Every thread nested below `thread_id`, at any depth.
+    pub fn created_below(&self, thread_id: ThreadId) -> Vec<ThreadId> {
+        let mut threads = self.created_by(thread_id).collect::<Vec<_>>();
+        let mut index = 0;
+        while let Some(thread_id) = threads.get(index).copied() {
+            threads.extend(self.created_by(thread_id));
+            index += 1;
+        }
+        threads
+    }
+
     /// The title that a thread's creator gave it, if that describes it better than the title
     /// its agent reports.
     pub fn title_from_creator(

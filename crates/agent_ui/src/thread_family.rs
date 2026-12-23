@@ -307,15 +307,10 @@ fn is_family(first: ThreadId, second: ThreadId, cx: &App) -> bool {
 
 /// The caller and the threads related to it, whether or not they are open.
 fn family(caller: ThreadId, cx: &App) -> Vec<ThreadId> {
-    let mut family = vec![creators(caller, cx).last().unwrap_or(caller)];
-    let Some(store) = ThreadMetadataStore::try_global(cx) else {
-        return family;
-    };
-    let store = store.read(cx);
-    let mut index = 0;
-    while let Some(thread_id) = family.get(index).copied() {
-        family.extend(store.created_by(thread_id));
-        index += 1;
+    let root = creators(caller, cx).last().unwrap_or(caller);
+    let mut family = vec![root];
+    if let Some(store) = ThreadMetadataStore::try_global(cx) {
+        family.extend(store.read(cx).created_below(root));
     }
     family
 }
@@ -509,16 +504,16 @@ pub(crate) fn send_message_to_thread(
     message: String,
     cx: &mut App,
 ) -> Task<Result<()>> {
-    let prepare = |cx: &mut App| {
+    let prepare = |cx: &App| {
         let caller = caller_thread(caller, cx)?;
         let thread_id = resolve(caller, thread_id, cx)?;
         if thread_id == caller {
             bail!("A thread can't message itself");
         }
         let sender = describe(caller, caller, cx)?;
-        Ok((sender, thread_id, open_or_reopen(thread_id, cx)?))
+        Ok((sender, thread_id))
     };
-    let (sender, thread_id, view) = match prepare(cx) {
+    let (sender, thread_id) = match prepare(cx) {
         Ok(prepared) => prepared,
         Err(error) => return Task::ready(Err(error)),
     };
@@ -530,12 +525,40 @@ pub(crate) fn send_message_to_thread(
         sender.title, sender.thread_id
     );
     let content = vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))];
+    let removed_worktrees = ThreadMetadataStore::try_global(cx).and_then(|store| {
+        let store = store.read(cx);
+        store
+            .entry(thread_id)
+            .is_some_and(|metadata| metadata.archived)
+            .then(|| store.get_archived_worktrees_for_thread(thread_id, cx))
+    });
     cx.spawn(async move |cx| {
+        if let Some(removed_worktrees) = removed_worktrees
+            && !removed_worktrees.await?.is_empty()
+        {
+            bail!(
+                "The thread is archived and its Git worktree was removed. Ask the user to \
+                 restore it from the thread history."
+            );
+        }
+        let view = cx.update(|cx| open_or_reopen(thread_id, cx))?;
         let (thread_view, window) = wait_for_connection(thread_id, view, cx).await?;
         window.update(cx, |_, window, cx| {
             thread_view.update(cx, |thread_view, cx| {
                 thread_view.receive_message(content, window, cx)
-            })
+            })?;
+            // Otherwise, the user wouldn't see that the thread is working again.
+            if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                store.update(cx, |store, cx| {
+                    if store
+                        .entry(thread_id)
+                        .is_some_and(|metadata| metadata.archived)
+                    {
+                        store.unarchive(thread_id, cx);
+                    }
+                });
+            }
+            anyhow::Ok(())
         })?
     })
 }
