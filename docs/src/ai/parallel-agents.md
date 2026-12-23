@@ -35,7 +35,7 @@ For quick switching without opening the sidebar, use the thread switcher: press 
 
 Threads that [an agent created](./tools.md) are nested under the thread they were created from, and so are [side chats](./agent-panel.md#side-chats). Click the arrow next to the parent's timestamp to hide or show them, or select the parent and press the left or right arrow key. While they're hidden, the parent shows if one of them is running, needs your confirmation, or has finished.
 
-If you archive a parent thread, its sub-threads move up a level.
+If you archive a parent thread, its sub-threads stay in the sidebar and move up a level. To archive them too, right-click the parent and choose **Archive with Sub-Threads**. If any of them is still running, nothing is archived. Unsent drafts are left in the sidebar.
 
 Restoring a thread brings back only that thread. An archived thread also returns to the sidebar when another thread's agent sends it a message, unless its Git worktree was removed.
 

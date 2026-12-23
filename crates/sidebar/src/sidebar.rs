@@ -4161,7 +4161,11 @@ impl Sidebar {
             .detach_and_log_err(cx);
     }
 
-    fn show_thread_title_toast(workspace: Entity<Workspace>, message: &'static str, cx: &mut App) {
+    fn show_warning_toast(
+        workspace: Entity<Workspace>,
+        message: impl Into<SharedString>,
+        cx: &mut App,
+    ) {
         workspace.update(cx, |workspace, cx| {
             let toast = StatusToast::new(message, cx, |this, _cx| {
                 this.icon(
@@ -4176,7 +4180,7 @@ impl Sidebar {
     }
 
     fn show_no_thread_summary_model_toast(workspace: Entity<Workspace>, cx: &mut App) {
-        Self::show_thread_title_toast(
+        Self::show_warning_toast(
             workspace,
             "No model is configured for summarizing thread titles.",
             cx,
@@ -4271,7 +4275,7 @@ impl Sidebar {
                     }
                     None => {
                         if let Some(workspace) = this.active_workspace(cx) {
-                            Self::show_thread_title_toast(
+                            Self::show_warning_toast(
                                 workspace,
                                 "Failed to regenerate thread title.",
                                 cx,
@@ -5724,6 +5728,88 @@ impl Sidebar {
         close_item_tasks
     }
 
+    /// The threads nested below `thread_id`, except drafts, which can't be archived.
+    fn sub_threads_to_archive(thread_id: ThreadId, cx: &App) -> Vec<ThreadId> {
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        store
+            .created_below(thread_id)
+            .into_iter()
+            .filter(|id| {
+                store
+                    .entry(*id)
+                    .is_some_and(|metadata| !metadata.archived && !metadata.is_draft())
+            })
+            .collect()
+    }
+
+    fn archive_with_sub_threads(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut thread_ids = Self::sub_threads_to_archive(thread_id, cx);
+        thread_ids.push(thread_id);
+        self.archive_idle_threads(thread_ids, window, cx);
+    }
+
+    /// Archives the threads, or none of them if one is still running.
+    fn archive_idle_threads(
+        &mut self,
+        mut thread_ids: Vec<ThreadId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let running_sessions = multi_workspace
+            .read(cx)
+            .workspaces()
+            .flat_map(|workspace| all_thread_infos_for_workspace(workspace, cx))
+            .filter(|info| is_running(info.status))
+            .map(|info| info.session_id)
+            .collect::<HashSet<_>>();
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        let running_thread = thread_ids
+            .iter()
+            .filter_map(|id| store.entry(*id))
+            .find(|metadata| {
+                metadata
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|session_id| running_sessions.contains(session_id))
+            })
+            .map(|metadata| store.display_title(metadata));
+        if let Some(title) = running_thread {
+            let workspace = multi_workspace.read(cx).workspace().clone();
+            Self::show_warning_toast(
+                workspace,
+                format!("Nothing was archived, because \u{201c}{title}\u{201d} is still running."),
+                cx,
+            );
+            return;
+        }
+
+        // Archiving the open thread activates its neighbor, which must not be one of the
+        // threads that are about to be archived.
+        thread_ids.sort_by_key(|id| {
+            self.active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_thread(id))
+        });
+        for thread_id in thread_ids {
+            let session_id = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(thread_id)
+                .and_then(|metadata| metadata.session_id.clone());
+            if let Some(session_id) = session_id {
+                self.archive_thread(&session_id, window, cx);
+                self.update_entries(cx);
+            }
+        }
+    }
+
     fn archive_thread(
         &mut self,
         session_id: &acp::SessionId,
@@ -6155,13 +6241,8 @@ impl Sidebar {
         };
         match self.contents.entries.get(ix) {
             Some(ListEntry::Thread(thread)) => {
-                match thread.status {
-                    AgentThreadStatus::Running
-                    | AgentThreadStatus::WaitingForConfirmation
-                    | AgentThreadStatus::Unconfirmed => {
-                        return;
-                    }
-                    AgentThreadStatus::Completed | AgentThreadStatus::Error => {}
+                if is_running(thread.status) {
+                    return;
                 }
                 if thread.draft.is_some() {
                     let workspace = thread.workspace.clone();
@@ -7050,7 +7131,7 @@ impl Sidebar {
                     let markdown_title = markdown_title.clone();
                     let rename_title = rename_title.clone();
                     let folder_paths = folder_paths.clone();
-                    ContextMenu::build(_window, cx, move |mut menu, _window, _cx| {
+                    ContextMenu::build(_window, cx, move |mut menu, _window, cx| {
                         menu = menu.entry("Rename Title", None, {
                             let sidebar = sidebar.clone();
                             let rename_title = rename_title.clone();
@@ -7133,15 +7214,26 @@ impl Sidebar {
                             agent_ui::copy_thread_reference(thread_id, cx);
                         });
 
-                        menu.separator().entry("Archive Thread", None, {
-                            let session_id = session_id.clone();
+                        let sub_threads = Self::sub_threads_to_archive(thread_id, cx);
+                        menu = menu.separator().entry("Archive Thread", None, {
+                            let sidebar = sidebar.clone();
                             move |window, cx| {
                                 sidebar
                                     .update(cx, |sidebar, cx| {
-                                        sidebar.archive_thread(&session_id, window, cx);
+                                        sidebar.archive_idle_threads(vec![thread_id], window, cx);
                                     })
                                     .ok();
                             }
+                        });
+                        if sub_threads.is_empty() {
+                            return menu;
+                        }
+                        menu.entry("Archive with Sub-Threads", None, move |window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.archive_with_sub_threads(thread_id, window, cx);
+                                })
+                                .ok();
                         })
                     })
                 }
@@ -8728,6 +8820,15 @@ impl Render for Sidebar {
                 })
             })
             .child(self.render_sidebar_bottom_bar(cx))
+    }
+}
+
+fn is_running(status: AgentThreadStatus) -> bool {
+    match status {
+        AgentThreadStatus::Running
+        | AgentThreadStatus::WaitingForConfirmation
+        | AgentThreadStatus::Unconfirmed => true,
+        AgentThreadStatus::Completed | AgentThreadStatus::Error => false,
     }
 }
 

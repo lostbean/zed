@@ -1645,6 +1645,85 @@ async fn test_sub_threads_are_nested_below_their_creator(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_archive_with_sub_threads(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(5, &project, cx).await;
+    let [parent, child, grandchild, archived, other] =
+        ["thread-0", "thread-1", "thread-2", "thread-3", "thread-4"]
+            .map(|id| thread_id_for_session(id, cx));
+
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let open_session = active_session_id(&panel, cx);
+    save_test_thread_metadata(&open_session, &project, cx).await;
+    let open = thread_id_for_session(&open_session.0, cx);
+
+    // The open thread is below one that is already archived.
+    set_creator(child, parent, cx);
+    set_creator(grandchild, child, cx);
+    set_creator(archived, parent, cx);
+    set_creator(open, archived, cx);
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(archived, None, cx))
+    });
+    cx.run_until_parked();
+    let unarchived = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            [parent, child, grandchild, archived, open, other]
+                .map(|id| !store.entry(id).expect("saved thread").archived)
+        })
+    };
+
+    // The open thread is still running, so everything stays.
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.archive_with_sub_threads(parent, window, cx);
+        sidebar.archive_idle_threads(vec![open], window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(unarchived(cx), [true, true, true, false, true, true]);
+
+    connection.end_turn(open_session.clone(), acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert!(Sidebar::sub_threads_to_archive(other, cx).is_empty());
+        sidebar.archive_with_sub_threads(parent, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(unarchived(cx), [false, false, false, false, false, true]);
+    assert_eq!(
+        sidebar.read_with(cx, |sidebar, _| match &sidebar.active_entry {
+            Some(ActiveEntry::Thread { thread_id, .. }) => Some(*thread_id),
+            _ => None,
+        }),
+        Some(other),
+        "the open thread is replaced by one that wasn't archived"
+    );
+
+    // Restoring brings back one thread at a time, and the links are kept.
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.unarchive(parent, cx);
+            store.unarchive(grandchild, cx);
+        })
+    });
+    cx.run_until_parked();
+    let visible = visible_entries_as_strings(&sidebar, cx);
+    let parent_ix = visible
+        .iter()
+        .position(|entry| entry.starts_with("  Thread 1"))
+        .expect("restored parent");
+    assert!(
+        visible[parent_ix + 1].starts_with("    Thread 3"),
+        "{visible:?}"
+    );
+}
+
+#[gpui::test]
 async fn test_sidebar_background_with_transparent_panel(cx: &mut TestAppContext) {
     let (_, project) = init_multi_project_test(&["/my-project"], cx).await;
     let (multi_workspace, cx) =
