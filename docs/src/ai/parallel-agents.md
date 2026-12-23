@@ -35,7 +35,13 @@ For quick switching without opening the sidebar, use the thread switcher: press 
 
 Threads with GitHub pull requests show a badge with their state and, when there are several, their number. The badge turns red when checks fail, there are merge conflicts, or a reviewer requested changes, and yellow while checks run. Hover over it to see each pull request and its failed checks, or click it to open the latest one.
 
-A pull request belongs to a thread when the thread's agent creates it with `gh pr create` or a `create_pull_request` tool, or when its branch is checked out in the thread's [linked Git worktree](#worktree-isolation). Zed reads the state through the [GitHub CLI](https://cli.github.com), so `gh` must be installed and signed in. Only pull requests on github.com are supported.
+A pull request belongs to a thread when the thread's agent creates it with `gh pr create` or a `create_pull_request` tool, or when its branch is checked out in the thread's [linked Git worktree](#worktree-isolation). Only pull requests on github.com are supported.
+
+Zed reads the state through the [GitHub CLI](https://cli.github.com), with the account that `gh` is signed in to. If `gh` is missing or signed out, a notice at the bottom of the sidebar says so. Its **Sign In** button runs `gh auth login` in Zed's terminal. In a remote project, the button copies the command instead, because `gh` runs on your own computer rather than on the remote machine. If you install `gh` in a folder that wasn't in your `PATH` before, restart Zed.
+
+If `GH_TOKEN` or `GITHUB_TOKEN` is set, `gh` uses that token instead of its own login. While GitHub can't be reached, Zed keeps the last known state and tries again. A pull request that your account can't access is listed as unavailable.
+
+To hide pull requests, and stop Zed from running `gh`, turn off [`agent.threads_sidebar.show_pull_requests`](../reference/all-settings.md#agent-threads-sidebar-pull-requests).
 
 ### Sub-Threads {#sub-threads}
 

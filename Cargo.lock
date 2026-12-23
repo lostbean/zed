@@ -510,6 +510,7 @@ dependencies = [
  "log",
  "lru 0.16.4",
  "lsp",
+ "managed_resources",
  "markdown",
  "menu",
  "multi_buffer",

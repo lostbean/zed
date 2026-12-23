@@ -14,6 +14,7 @@ use agent_ui::thread_metadata_store::{
 };
 use agent_ui::thread_pull_requests::{
     PullRequestHead, PullRequestStatusStore, render_pull_requests_badge,
+    render_pull_requests_notice,
 };
 use agent_ui::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
@@ -31,7 +32,7 @@ use editor::Editor;
 use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
-use git::{GitHostingProviderRegistry, parse_git_remote_url};
+use git::{GitHostingProviderRegistry, RemoteUrl, parse_git_remote_url};
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
     FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
@@ -1159,7 +1160,11 @@ impl Sidebar {
         .detach();
 
         if let Some(status_store) = PullRequestStatusStore::try_global(cx) {
-            cx.observe(&status_store, |_, _, cx| cx.notify()).detach();
+            cx.observe(&status_store, |this, _, cx| {
+                this.watch_pull_request_heads(cx);
+                cx.notify();
+            })
+            .detach();
         }
 
         cx.observe(
@@ -2361,7 +2366,7 @@ impl Sidebar {
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
 
         self.prefetch_worktree_default_branches(cx);
-        self.watch_pull_request_heads(multi_workspace.read(cx).workspaces().cloned().collect(), cx);
+        self.watch_pull_request_heads(cx);
 
         if had_notifications != self.has_notifications(cx) {
             multi_workspace.update(cx, |_, cx| {
@@ -3108,30 +3113,53 @@ impl Sidebar {
 
     /// Only linked worktrees are matched by branch. Every thread of a main checkout would
     /// otherwise claim the pull request of whichever branch is checked out there now.
-    fn watch_pull_request_heads(
-        &mut self,
-        workspaces: Vec<Entity<Workspace>>,
-        cx: &mut Context<Self>,
-    ) {
+    fn watch_pull_request_heads(&mut self, cx: &mut Context<Self>) {
         let Some(status_store) = PullRequestStatusStore::try_global(cx) else {
             return;
         };
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let workspaces = multi_workspace
+            .read(cx)
+            .workspaces()
+            .cloned()
+            .collect::<Vec<_>>();
 
         let registry = GitHostingProviderRegistry::default_global(cx);
+        let parse_github_url = |url: &str| {
+            let (provider, remote) = parse_git_remote_url(registry.clone(), url)?;
+            (provider.base_url().host_str() == Some("github.com")).then_some(remote)
+        };
         let mut heads_by_path: HashMap<PathBuf, PullRequestHead> = HashMap::new();
         for workspace in &workspaces {
             let project = workspace.read(cx).project().read(cx);
-            for repository in project.repositories(cx).values() {
-                let snapshot = repository.read(cx).snapshot();
-                let github_repository = |url: &Option<String>| {
-                    let (provider, remote) =
-                        parse_git_remote_url(registry.clone(), url.as_deref()?)?;
-                    (provider.base_url().host_str() == Some("github.com")).then(|| {
-                        (
-                            SharedString::from(remote.owner),
-                            SharedString::from(remote.repo),
-                        )
-                    })
+            let snapshots = project
+                .repositories(cx)
+                .values()
+                .map(|repository| repository.read(cx).snapshot())
+                .collect::<Vec<_>>();
+            for snapshot in snapshots {
+                let mut github_repository = |url: &Option<String>| {
+                    let url = url.as_deref()?;
+                    let remote = parse_github_url(url).or_else(|| {
+                        // The host can be an alias from the user's SSH configuration, which is
+                        // how Git picks between several GitHub accounts.
+                        let mut url = (*url.parse::<RemoteUrl>().ok()?).clone();
+                        let host = url.host_str()?.to_string();
+                        let is_github = url.scheme() == "ssh"
+                            && status_store
+                                .update(cx, |store, cx| store.is_github_ssh_host(&host, cx));
+                        if !is_github {
+                            return None;
+                        }
+                        url.set_host(Some("github.com")).ok()?;
+                        parse_github_url(url.as_str())
+                    })?;
+                    Some((
+                        SharedString::from(remote.owner),
+                        SharedString::from(remote.repo),
+                    ))
                 };
                 let Some(origin) = github_repository(&snapshot.remote_origin_url) else {
                     continue;
@@ -8913,12 +8941,13 @@ impl Render for Sidebar {
                     .import_banners_use_verbose_labels
                     .get_or_insert(show_acp && show_cross_channel);
 
-                this.when(show_acp, |this| {
-                    this.child(self.render_acp_import_onboarding(verbose, cx))
-                })
-                .when(show_cross_channel, |this| {
-                    this.child(self.render_cross_channel_import_onboarding(verbose, cx))
-                })
+                this.children(render_pull_requests_notice(self.active_workspace(cx), cx))
+                    .when(show_acp, |this| {
+                        this.child(self.render_acp_import_onboarding(verbose, cx))
+                    })
+                    .when(show_cross_channel, |this| {
+                        this.child(self.render_cross_channel_import_onboarding(verbose, cx))
+                    })
             })
             .child(self.render_sidebar_bottom_bar(cx))
     }

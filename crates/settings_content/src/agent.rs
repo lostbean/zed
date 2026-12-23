@@ -57,6 +57,11 @@ pub struct ThreadsSidebarSettingsContent {
     /// Default: 300
     #[schemars(range(min = 200, max = 800))]
     pub default_width: Option<crate::PixelSetting>,
+    /// Whether to show the GitHub pull requests of each thread in the threads sidebar. Their
+    /// state is read with the GitHub CLI (`gh`).
+    ///
+    /// Default: true
+    pub show_pull_requests: Option<bool>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

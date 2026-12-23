@@ -1,22 +1,39 @@
 use std::{sync::Arc, time::Duration};
 
 use acp_thread::{AcpThread, AgentThreadEntry, ToolCall, ToolCallStatus};
+use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet, IndexMap};
-use futures::future::BoxFuture;
-use gpui::{App, Context, Entity, Global, SharedString, Subscription, Task, Window};
+use db::kvp::Dismissable;
+use futures::{FutureExt as _, future::BoxFuture};
+use gpui::{
+    App, BackgroundExecutor, ClipboardItem, Context, Entity, Global, SharedString, Subscription,
+    Task, Window,
+};
+use managed_resources::ShellEnvironmentLoaded;
 use serde::Deserialize;
+use settings::{Settings as _, SettingsStore};
+use task::{SpawnInTerminal, TaskId};
+use terminal_view::terminal_panel::TerminalPanel;
 use ui::{ButtonLike, DiffStat, prelude::*, tooltip_container};
+use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
 
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(3 * 60);
-const ERROR_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Noticing that `gh` got installed or signed in needs no request to GitHub, so it can be often.
+const SETUP_POLL_INTERVAL: Duration = Duration::from_secs(30);
+const MIN_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+const RATE_LIMIT_RETRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// GitHub needs a moment after a push before it reports the new commit's checks.
 const PUSH_REFRESH_DELAY: Duration = Duration::from_secs(5);
 const MAX_LOOKUPS_PER_QUERY: usize = 25;
+const GITHUB_CLI_URL: &str = "https://cli.github.com";
+const SIGN_IN_COMMAND: &str = "gh auth login --hostname github.com --web";
 
 const PULL_REQUEST_FIELDS: &str = "number title url state isDraft additions deletions createdAt \
     mergeable reviewDecision headRepositoryOwner { login } \
@@ -272,10 +289,117 @@ struct FoundPullRequest {
 struct Lookup {
     pull_requests: HashMap<PullRequestRef, PullRequestStatus>,
     by_head: Vec<(PullRequestHead, FoundPullRequest)>,
-    error: Option<SharedString>,
+    /// Pull requests that GitHub won't show to this account, with the reason.
+    unavailable: HashMap<PullRequestRef, SharedString>,
+    problem: Option<GitHubProblem>,
 }
 
-type RunQuery = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<u8>>> + Send + Sync>;
+/// Why the state of pull requests can't be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitHubProblem {
+    NotInstalled,
+    SignedOut,
+    /// GitHub refused the token in this environment variable, which `gh` prefers to its own login.
+    TokenRejected {
+        variable: &'static str,
+    },
+    RateLimited,
+    Unreachable,
+    Other(SharedString),
+}
+
+impl GitHubProblem {
+    fn from_failure(
+        exit_code: Option<i32>,
+        stderr: &str,
+        token_variable: Option<&'static str>,
+    ) -> Self {
+        let message = stderr.to_lowercase();
+        let mentions = |phrases: &[&str]| phrases.iter().any(|phrase| message.contains(phrase));
+        // `gh` exits with 4 when it has no login.
+        if exit_code == Some(4) || mentions(&["gh auth login", "http 401", "bad credentials"]) {
+            token_variable.map_or(Self::SignedOut, |variable| Self::TokenRejected { variable })
+        } else if mentions(&["rate limit"]) {
+            Self::RateLimited
+        } else if mentions(&[
+            "error connecting to",
+            "check your internet connection",
+            "dial tcp",
+            "no such host",
+            "connection re",
+            "timeout",
+            "timed out",
+        ]) {
+            Self::Unreachable
+        } else {
+            Self::Other(stderr.lines().next().unwrap_or_default().to_string().into())
+        }
+    }
+
+    /// Whether it lasts until the user does something about it.
+    fn needs_user(&self) -> bool {
+        matches!(
+            self,
+            Self::NotInstalled | Self::SignedOut | Self::TokenRejected { .. }
+        )
+    }
+
+    /// Whether other queries would fail in the same way.
+    fn affects_every_query(&self) -> bool {
+        !matches!(self, Self::Other(_))
+    }
+
+    fn retry_interval(&self, failures: u32) -> Duration {
+        match self {
+            Self::NotInstalled | Self::SignedOut => SETUP_POLL_INTERVAL,
+            Self::TokenRejected { .. } => MAX_RETRY_INTERVAL,
+            Self::RateLimited => RATE_LIMIT_RETRY_INTERVAL,
+            Self::Unreachable | Self::Other(_) => MIN_RETRY_INTERVAL
+                .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
+                .min(MAX_RETRY_INTERVAL),
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "GitHub CLI Not Found",
+            Self::SignedOut => "Sign in to GitHub",
+            Self::TokenRejected { .. } => "GitHub Token Rejected",
+            Self::RateLimited => "GitHub Rate Limit Reached",
+            Self::Unreachable => "Can't Reach GitHub",
+            Self::Other(_) => "Couldn't Update from GitHub",
+        }
+    }
+
+    fn description(&self) -> SharedString {
+        match self {
+            Self::NotInstalled => "Install the GitHub CLI (gh) and sign in to see the pull \
+                requests of your threads."
+                .into(),
+            Self::SignedOut => {
+                "Sign in with the GitHub CLI (gh) to see the pull requests of your threads.".into()
+            }
+            Self::TokenRejected { variable } => format!(
+                "The token in {variable} is invalid or expired. Update or remove it, then \
+                restart Zed."
+            )
+            .into(),
+            Self::RateLimited => "Zed tries again in a few minutes.".into(),
+            Self::Unreachable => "Zed keeps trying. What you see may be out of date.".into(),
+            Self::Other(message) => message.clone(),
+        }
+    }
+}
+
+struct PullRequestsNotice;
+
+impl Dismissable for PullRequestsNotice {
+    const KEY: &'static str = "dismissed-pull-requests-notice";
+}
+
+type RunQuery = Arc<
+    dyn Fn(String) -> BoxFuture<'static, std::result::Result<Vec<u8>, GitHubProblem>> + Send + Sync,
+>;
 
 /// Keeps the GitHub status of the pull requests linked to threads up to date.
 pub struct PullRequestStatusStore {
@@ -283,11 +407,16 @@ pub struct PullRequestStatusStore {
     statuses: HashMap<PullRequestRef, PullRequestStatus>,
     heads: HashMap<ThreadId, Vec<PullRequestHead>>,
     requested: HashSet<PullRequestRef>,
-    error: Option<SharedString>,
+    unavailable: HashMap<PullRequestRef, SharedString>,
+    /// Whether each SSH host that isn't github.com itself is an alias of it.
+    ssh_hosts: HashMap<String, Option<bool>>,
+    problem: Option<GitHubProblem>,
+    consecutive_failures: u32,
+    is_enabled: bool,
     /// Whether `refresh_task` keeps going, rather than having run out of things to look up.
     is_polling: bool,
     refresh_task: Option<Task<()>>,
-    _metadata_subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 struct GlobalPullRequestStatusStore(Entity<PullRequestStatusStore>);
@@ -303,13 +432,20 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalPullRequestStatusStore(store));
 }
 
-/// Like [`init`], but answers every query with an error instead of running `gh`.
+/// Like [`init`], but answers every query with this problem instead of running `gh`.
 #[cfg(any(test, feature = "test-support"))]
-pub fn init_offline(cx: &mut App) {
-    let run_query: RunQuery =
-        Arc::new(|_| Box::pin(async { Err(anyhow::anyhow!("GitHub is unavailable in tests")) }));
+pub fn init_with_problem(problem: GitHubProblem, cx: &mut App) {
+    let run_query: RunQuery = Arc::new(move |_| {
+        let problem = problem.clone();
+        Box::pin(async move { Err(problem) })
+    });
     let store = cx.new(|cx| PullRequestStatusStore::new(run_query, cx));
     cx.set_global(GlobalPullRequestStatusStore(store));
+}
+
+fn is_enabled(cx: &App) -> bool {
+    let settings = AgentSettings::get_global(cx);
+    settings.enabled(cx) && settings.threads_sidebar.show_pull_requests
 }
 
 impl PullRequestStatusStore {
@@ -325,24 +461,94 @@ impl PullRequestStatusStore {
             statuses: HashMap::default(),
             heads: HashMap::default(),
             requested: HashSet::default(),
-            error: None,
+            unavailable: HashMap::default(),
+            ssh_hosts: HashMap::default(),
+            problem: None,
+            consecutive_failures: 0,
+            is_enabled: is_enabled(cx),
             is_polling: false,
             refresh_task: None,
-            _metadata_subscription: cx.observe(&metadata_store, |this, _, cx| {
-                // A thread that is brought back from the archive can restart the polling.
-                let needs_refresh = this
-                    .unfinished_pull_requests(cx)
-                    .iter()
-                    .any(|pull_request| !this.is_polling || !this.requested.contains(pull_request));
-                if needs_refresh {
-                    this.refresh_after(Duration::ZERO, cx);
-                }
-            }),
+            _subscriptions: [
+                cx.observe(&metadata_store, |this, _, cx| {
+                    // A thread that is brought back from the archive can restart the polling.
+                    let needs_refresh = this.is_enabled
+                        && this
+                            .unfinished_pull_requests(cx)
+                            .iter()
+                            .any(|pull_request| {
+                                !this.is_polling || !this.requested.contains(pull_request)
+                            });
+                    if needs_refresh {
+                        this.refresh_after(Duration::ZERO, cx);
+                    }
+                }),
+                cx.observe_global::<SettingsStore>(|this, cx| {
+                    let is_enabled = is_enabled(cx);
+                    if this.is_enabled != is_enabled {
+                        this.is_enabled = is_enabled;
+                        this.refresh_after(Duration::ZERO, cx);
+                        cx.notify();
+                    }
+                }),
+            ],
         }
+    }
+
+    /// The problem that the user should be told about, unless they dismissed it.
+    pub fn problem_to_notify(&self, cx: &App) -> Option<&GitHubProblem> {
+        self.problem
+            .as_ref()
+            .filter(|problem| problem.needs_user() && !PullRequestsNotice::dismissed(cx))
+    }
+
+    fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        PullRequestsNotice::set_dismissed(true, cx);
+        cx.notify();
+    }
+
+    /// Whether SSH reaches github.com under this name, as set up in the user's SSH configuration.
+    /// `false` until it is known, and then the store notifies its observers.
+    pub fn is_github_ssh_host(&mut self, host: &str, cx: &mut Context<Self>) -> bool {
+        if !self.is_enabled {
+            return false;
+        }
+        if let Some(is_github) = self.ssh_hosts.get(host) {
+            return is_github.unwrap_or(false);
+        }
+        self.ssh_hosts.insert(host.to_string(), None);
+        let host = host.to_string();
+        cx.spawn(async move |this, cx| {
+            let resolved = cx
+                .background_spawn({
+                    let host = host.clone();
+                    async move { resolve_ssh_host(&host).await }
+                })
+                .await;
+            let is_github = match resolved {
+                Ok(name) => is_github_host(&name),
+                Err(error) => {
+                    log::warn!("Couldn't look up the SSH host {host}: {error:#}");
+                    false
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.ssh_hosts.insert(host, Some(is_github));
+                if is_github {
+                    cx.notify();
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+        false
     }
 
     pub fn status(&self, pull_request: &PullRequestRef) -> Option<&PullRequestStatus> {
         self.statuses.get(pull_request)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_github_ssh_host(&mut self, host: &str) {
+        self.ssh_hosts.insert(host.to_string(), Some(true));
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -387,7 +593,14 @@ impl PullRequestStatusStore {
 
     fn refresh_after(&mut self, delay: Duration, cx: &mut Context<Self>) {
         self.is_polling = true;
+        // `gh` can be missing from the `PATH` that an app gets when it isn't started from a shell.
+        let shell_environment_loaded = cx
+            .try_global::<ShellEnvironmentLoaded>()
+            .map(|loaded| loaded.0.clone());
         self.refresh_task = Some(cx.spawn(async move |this, cx| {
+            if let Some(shell_environment_loaded) = shell_environment_loaded {
+                shell_environment_loaded.await;
+            }
             let mut delay = delay;
             loop {
                 if !delay.is_zero() {
@@ -407,6 +620,10 @@ impl PullRequestStatusStore {
     }
 
     fn start_lookup(&mut self, cx: &mut Context<Self>) -> Option<Task<Lookup>> {
+        if !self.is_enabled {
+            self.stop_polling(cx);
+            return None;
+        }
         let pull_requests = self.unfinished_pull_requests(cx);
         self.requested.extend(pull_requests.iter().cloned());
 
@@ -424,21 +641,44 @@ impl PullRequestStatusStore {
             .cloned()
             .collect::<HashSet<_>>();
         if pull_requests.is_empty() && heads.is_empty() {
-            self.is_polling = false;
+            self.stop_polling(cx);
             return None;
         }
         let run_query = self.run_query.clone();
-        Some(cx.background_spawn(look_up(pull_requests, heads, run_query)))
+        let executor = cx.background_executor().clone();
+        Some(cx.background_spawn(look_up(pull_requests, heads, run_query, executor)))
+    }
+
+    fn stop_polling(&mut self, cx: &mut Context<Self>) {
+        self.is_polling = false;
+        self.consecutive_failures = 0;
+        if self.problem.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn finish_lookup(&mut self, lookup: Lookup, cx: &mut Context<Self>) -> Duration {
-        if let Some(error) = &lookup.error
-            && self.error.as_ref() != Some(error)
-        {
-            log::error!("Failed to load pull requests from GitHub: {error}");
+        if let Some(problem) = &lookup.problem {
+            if self.problem.as_ref() != Some(problem) {
+                log::error!("Failed to load pull requests from GitHub: {problem:?}");
+            }
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        } else {
+            self.consecutive_failures = 0;
+            // Dismissing the notice shouldn't hide the next problem, such as a login that expires.
+            if PullRequestsNotice::dismissed(cx) {
+                PullRequestsNotice::set_dismissed(false, cx);
+            }
         }
-        self.error = lookup.error;
-        self.statuses.extend(lookup.pull_requests);
+        self.problem = lookup.problem;
+        for (pull_request, status) in lookup.pull_requests {
+            self.unavailable.remove(&pull_request);
+            self.statuses.insert(pull_request, status);
+        }
+        for (pull_request, reason) in lookup.unavailable {
+            self.statuses.remove(&pull_request);
+            self.unavailable.insert(pull_request, reason);
+        }
 
         let mut links = Vec::new();
         let metadata_store = ThreadMetadataStore::global(cx);
@@ -460,6 +700,7 @@ impl PullRequestStatusStore {
                 }
             }
             self.requested.insert(found.pull_request.clone());
+            self.unavailable.remove(&found.pull_request);
             self.statuses.insert(found.pull_request, found.status);
         }
         metadata_store.update(cx, |store, cx| {
@@ -469,9 +710,14 @@ impl PullRequestStatusStore {
         });
         cx.notify();
 
-        if self.error.is_some() {
-            ERROR_POLL_INTERVAL
-        } else if self.statuses.values().any(PullRequestStatus::is_settling) {
+        if let Some(problem) = &self.problem {
+            problem.retry_interval(self.consecutive_failures)
+        } else if self
+            .unfinished_pull_requests(cx)
+            .iter()
+            .filter_map(|pull_request| self.statuses.get(pull_request))
+            .any(PullRequestStatus::is_settling)
+        {
             ACTIVE_POLL_INTERVAL
         } else {
             IDLE_POLL_INTERVAL
@@ -479,20 +725,68 @@ impl PullRequestStatusStore {
     }
 }
 
-async fn run_gh_query(query: String) -> Result<Vec<u8>> {
+async fn run_gh_query(query: String) -> std::result::Result<Vec<u8>, GitHubProblem> {
     let output = util::command::new_command("gh")
-        .args(["api", "graphql", "-f"])
+        // Without a host, `gh` uses the one that the user made its default.
+        .args(["api", "--hostname", "github.com", "graphql", "-f"])
         .arg(format!("query={query}"))
+        .env_remove("GH_FORCE_TTY")
+        .env_remove("CLICOLOR_FORCE")
         .kill_on_drop(true)
         .output()
         .await
-        .context("Couldn't run the GitHub CLI (gh). Is it installed?")?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => GitHubProblem::NotInstalled,
+            _ => GitHubProblem::Other(format!("Couldn't run gh: {error}").into()),
+        })?;
     // When only some of the repositories are accessible, `gh` fails but still prints the rest.
-    if !output.status.success() && !output.stdout.starts_with(b"{\"data\"") {
-        let error = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("{}", error.trim());
+    if output.status.success() || output.stdout.starts_with(b"{\"data\"") {
+        return Ok(output.stdout);
     }
-    Ok(output.stdout)
+    let token_variable = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .into_iter()
+        .find(|variable| std::env::var_os(variable).is_some_and(|token| !token.is_empty()));
+    Err(GitHubProblem::from_failure(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stderr),
+        token_variable,
+    ))
+}
+
+fn is_github_host(host: &str) -> bool {
+    // GitHub also takes SSH connections on the HTTPS port, under a name of its own.
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("ssh.github.com")
+}
+
+/// The name that SSH connects to for a host, which can be an alias from the user's configuration.
+async fn resolve_ssh_host(host: &str) -> Result<String> {
+    // The host comes from the repository's configuration, so it must not pass for an option.
+    anyhow::ensure!(
+        host.starts_with(|character: char| character.is_ascii_alphanumeric())
+            && is_github_name(host),
+        "unexpected characters in the host name"
+    );
+    let output = util::command::new_command("ssh")
+        .args(["-G", "--", host])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("running ssh")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    ssh_host_name(&String::from_utf8_lossy(&output.stdout))
+        .map(ToString::to_string)
+        .context("ssh didn't print a host name")
+}
+
+fn ssh_host_name(configuration: &str) -> Option<&str> {
+    configuration
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname "))
+        .map(str::trim)
 }
 
 enum LookupTarget {
@@ -505,7 +799,7 @@ enum LookupTarget {
 }
 
 impl LookupTarget {
-    fn query(&self, index: usize) -> Result<String> {
+    fn query(&self, index: usize) -> serde_json::Result<String> {
         let (owner, repo, field) = match self {
             Self::PullRequest(pull_request) => (
                 &pull_request.owner,
@@ -531,7 +825,7 @@ impl LookupTarget {
             ),
         };
         Ok(format!(
-            "r{index}: repository(owner: {}, name: {}) {{ {field} }}\n",
+            "r{index}: repository(owner: {}, name: {}) {{ owner {{ login }} {field} }}\n",
             serde_json::to_string(owner.as_ref())?,
             serde_json::to_string(repo.as_ref())?,
         ))
@@ -542,6 +836,7 @@ async fn look_up(
     pull_requests: HashSet<PullRequestRef>,
     heads: HashSet<PullRequestHead>,
     run_query: RunQuery,
+    executor: BackgroundExecutor,
 ) -> Lookup {
     let targets = pull_requests
         .into_iter()
@@ -560,9 +855,12 @@ async fn look_up(
 
     let mut lookup = Lookup::default();
     for targets in targets.chunks(MAX_LOOKUPS_PER_QUERY) {
-        if let Err(error) = look_up_chunk(targets, &run_query, &mut lookup).await {
-            lookup.error = Some(format!("{error:#}").into());
-            break;
+        if let Err(problem) = look_up_chunk(targets, &run_query, &executor, &mut lookup).await {
+            let affects_every_query = problem.affects_every_query();
+            lookup.problem = Some(problem);
+            if affects_every_query {
+                break;
+            }
         }
     }
     lookup
@@ -571,30 +869,71 @@ async fn look_up(
 async fn look_up_chunk(
     targets: &[LookupTarget],
     run_query: &RunQuery,
+    executor: &BackgroundExecutor,
     lookup: &mut Lookup,
-) -> Result<()> {
+) -> std::result::Result<(), GitHubProblem> {
+    let unexpected = |error: serde_json::Error| {
+        GitHubProblem::Other(format!("Unexpected response from GitHub: {error}").into())
+    };
     let mut query = String::from("query {\n");
     for (index, target) in targets.iter().enumerate() {
-        query.push_str(&target.query(index)?);
+        query.push_str(&target.query(index).map_err(unexpected)?);
     }
     query.push('}');
 
-    let response = run_query(query).await?;
-    let mut response: Response =
-        serde_json::from_slice(&response).context("Unexpected response from GitHub")?;
+    let response = futures::select_biased! {
+        response = run_query(query).fuse() => response?,
+        _ = executor.timer(QUERY_TIMEOUT).fuse() => return Err(GitHubProblem::Unreachable),
+    };
+    let response: Response = serde_json::from_slice(&response).map_err(unexpected)?;
+    let Some(mut data) = response.data else {
+        return Err(response.errors.into_iter().next().map_or(
+            GitHubProblem::Unreachable,
+            |error| {
+                if error.kind.as_deref() == Some("RATE_LIMITED") {
+                    GitHubProblem::RateLimited
+                } else {
+                    GitHubProblem::Other(error.message.into())
+                }
+            },
+        ));
+    };
+    let mut problem = None;
     for (index, target) in targets.iter().enumerate() {
-        let Some(repository) = response.data.remove(&format!("r{index}")).flatten() else {
-            continue;
+        let key = format!("r{index}");
+        // Each one is read on its own, so that one GitHub can't answer doesn't hide the others.
+        let repository = match data.remove(&key).map(serde_json::from_value) {
+            Some(Ok(repository)) => repository,
+            Some(Err(error)) => {
+                problem = Some(unexpected(error));
+                continue;
+            }
+            None => None,
         };
+        let repository: RepositoryNode = repository.unwrap_or_default();
         match target {
             LookupTarget::PullRequest(pull_request) => {
                 if let Some(node) = repository.pull_request {
                     lookup
                         .pull_requests
                         .insert(pull_request.clone(), node.into_status());
+                } else if let Some(reason) = response
+                    .errors
+                    .iter()
+                    .filter(|error| error.is_about(&key))
+                    .find_map(ResponseError::unavailable_reason)
+                {
+                    lookup.unavailable.insert(pull_request.clone(), reason);
                 }
             }
-            LookupTarget::Head { head, .. } => {
+            LookupTarget::Head {
+                head, base_owner, ..
+            } => {
+                // A remote can still have the name that its owner had before a rename or transfer.
+                let head_owner = repository
+                    .owner
+                    .filter(|_| head.owner.eq_ignore_ascii_case(base_owner))
+                    .map_or_else(|| head.owner.to_string(), |owner| owner.login);
                 let nodes = repository
                     .pull_requests
                     .map(|connection| connection.nodes)
@@ -604,7 +943,7 @@ async fn look_up_chunk(
                     let is_same_head = node
                         .head_repository_owner
                         .as_ref()
-                        .is_some_and(|owner| owner.login.eq_ignore_ascii_case(&head.owner));
+                        .is_some_and(|owner| owner.login.eq_ignore_ascii_case(&head_owner));
                     let Some(pull_request) = PullRequestRef::from_url(&node.url) else {
                         continue;
                     };
@@ -622,17 +961,46 @@ async fn look_up_chunk(
             }
         }
     }
-    Ok(())
+    problem.map_or(Ok(()), Err)
 }
 
 #[derive(Deserialize)]
 struct Response {
-    data: HashMap<String, Option<RepositoryNode>>,
+    data: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    errors: Vec<ResponseError>,
 }
 
 #[derive(Deserialize)]
+struct ResponseError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    path: Vec<serde_json::Value>,
+    #[serde(default)]
+    message: String,
+}
+
+impl ResponseError {
+    fn is_about(&self, key: &str) -> bool {
+        self.path.first().and_then(|segment| segment.as_str()) == Some(key)
+    }
+
+    /// `None` when GitHub may well answer next time.
+    fn unavailable_reason(&self) -> Option<SharedString> {
+        match self.kind.as_deref()? {
+            // GitHub answers the same for what doesn't exist and what the account can't see.
+            "NOT_FOUND" => Some("It was deleted, or your GitHub account can't access it.".into()),
+            "FORBIDDEN" | "INSUFFICIENT_SCOPES" => Some(self.message.clone().into()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RepositoryNode {
+    owner: Option<OwnerNode>,
     pull_request: Option<PullRequestNode>,
     pull_requests: Option<Connection<PullRequestNode>>,
 }
@@ -806,6 +1174,9 @@ pub fn render_pull_requests_badge(
     cx: &App,
 ) -> Option<AnyElement> {
     let status_store = PullRequestStatusStore::try_global(cx)?;
+    if !status_store.read(cx).is_enabled {
+        return None;
+    }
     let metadata_store = ThreadMetadataStore::try_global(cx)?;
     let statuses = metadata_store
         .read(cx)
@@ -855,6 +1226,154 @@ fn badge(
     )
 }
 
+/// Tells the user what keeps pull requests from showing, and helps them fix it. `None` if nothing
+/// does, or if they dismissed it.
+pub fn render_pull_requests_notice(
+    workspace: Option<Entity<Workspace>>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let store = PullRequestStatusStore::try_global(cx)?;
+    let problem = store.read(cx).problem_to_notify(cx)?.clone();
+    Some(notice(&problem, workspace, cx).into_any_element())
+}
+
+fn notice(
+    problem: &GitHubProblem,
+    workspace: Option<Entity<Workspace>>,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    // A remote project's terminals run on the remote machine, but `gh` runs on this one.
+    let local_workspace =
+        workspace.filter(|workspace| workspace.read(cx).project().read(cx).is_local());
+    let button = |id: &'static str, label: &'static str| {
+        Button::new(id, label)
+            .full_width()
+            .style(ButtonStyle::OutlinedCustom(cx.theme().colors().border))
+            .label_size(LabelSize::Small)
+    };
+    let action = match problem {
+        GitHubProblem::NotInstalled => Some(
+            button("install-github-cli", "Install GitHub CLI")
+                .on_click(|_, _, cx| cx.open_url(GITHUB_CLI_URL)),
+        ),
+        GitHubProblem::SignedOut => Some(match local_workspace {
+            Some(workspace) => button("sign-in-to-github", "Sign In")
+                .on_click(move |_, window, cx| sign_in(&workspace, window, cx)),
+            None => button("copy-github-sign-in", "Copy Sign-In Command")
+                .tooltip(ui::Tooltip::text(
+                    "Run it in a terminal on this computer, not on the remote one",
+                ))
+                .on_click(|_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(SIGN_IN_COMMAND.to_string()));
+                }),
+        }),
+        _ => None,
+    };
+
+    v_flex()
+        .min_w_0()
+        .w_full()
+        .p_2()
+        .gap_1()
+        .border_t_1()
+        .border_color(cx.theme().colors().border)
+        .child(
+            h_flex()
+                .min_w_0()
+                .w_full()
+                .gap_1()
+                .child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Small)
+                        .color(Color::Warning),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(Label::new(problem.title()).size(LabelSize::Small)),
+                )
+                .child(
+                    IconButton::new("retry-github", IconName::RotateCw)
+                        .icon_size(IconSize::Small)
+                        .tooltip(ui::Tooltip::text("Check Again"))
+                        .on_click(|_, _, cx| {
+                            update_status_store(cx, |store, cx| {
+                                store.refresh_after(Duration::ZERO, cx)
+                            })
+                        }),
+                )
+                .child(
+                    IconButton::new("dismiss-github-notice", IconName::Close)
+                        .icon_size(IconSize::Small)
+                        .tooltip(ui::Tooltip::text("Dismiss"))
+                        .on_click(|_, _, cx| {
+                            update_status_store(cx, PullRequestStatusStore::dismiss_notice)
+                        }),
+                ),
+        )
+        .child(
+            Label::new(problem.description())
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+        )
+        .children(action)
+}
+
+fn update_status_store(
+    cx: &mut App,
+    update: impl FnOnce(&mut PullRequestStatusStore, &mut Context<PullRequestStatusStore>),
+) {
+    if let Some(store) = PullRequestStatusStore::try_global(cx) {
+        store.update(cx, update);
+    }
+}
+
+/// Runs the sign-in of `gh` in a terminal, and looks up the pull requests again when it ends.
+fn sign_in(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    let terminal_panel = workspace.read(cx).panel::<TerminalPanel>(cx);
+    let task = window.spawn(cx, async move |cx| {
+        let terminal = terminal_panel
+            .context("The terminal panel is unavailable")?
+            .update_in(cx, |terminal_panel, window, cx| {
+                terminal_panel.spawn_task(&sign_in_task(), window, cx)
+            })?
+            .await?;
+        terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))?
+            .await;
+        cx.update(|_, cx| {
+            update_status_store(cx, |store, cx| store.refresh_after(Duration::ZERO, cx))
+        })
+    });
+    task.detach_and_notify_err(workspace.downgrade(), window, cx);
+}
+
+fn sign_in_task() -> SpawnInTerminal {
+    let mut words = SIGN_IN_COMMAND.split(' ').map(ToString::to_string);
+    SpawnInTerminal {
+        id: TaskId("github-sign-in".to_string()),
+        label: "Sign in to GitHub".to_string(),
+        full_label: "Sign in to GitHub".to_string(),
+        command: words.next(),
+        args: words.collect(),
+        command_label: SIGN_IN_COMMAND.to_string(),
+        cwd: Some(paths::home_dir().clone()),
+        // Clicking again starts over in the same terminal.
+        allow_concurrent_runs: true,
+        show_command: true,
+        show_summary: true,
+        ..Default::default()
+    }
+}
+
+#[derive(Clone)]
+enum CardStatus {
+    Known(PullRequestStatus),
+    Unavailable(SharedString),
+    Loading,
+}
+
 #[derive(RegisterComponent)]
 struct PullRequestsCard {
     thread_id: ThreadId,
@@ -875,8 +1394,8 @@ impl PullRequestsCard {
     }
 
     fn render_pull_requests(
-        pull_requests: &IndexMap<PullRequestRef, Option<PullRequestStatus>>,
-        error: Option<SharedString>,
+        pull_requests: &IndexMap<PullRequestRef, CardStatus>,
+        problem: Option<&GitHubProblem>,
         cx: &App,
     ) -> impl IntoElement + use<> {
         v_flex()
@@ -886,16 +1405,24 @@ impl PullRequestsCard {
             .overflow_y_scroll()
             .children(pull_requests.iter().rev().enumerate().map(
                 |(index, (pull_request, status))| {
-                    Self::render_pull_request(index, pull_request, status.as_ref(), cx)
+                    Self::render_pull_request(index, pull_request, status, problem, cx)
                 },
             ))
-            .when_some(error, |this, error| {
+            .when_some(problem, |this, problem| {
                 this.child(
-                    div().px_2().py_1().child(
-                        Label::new(format!("Couldn't update from GitHub: {error}"))
-                            .size(LabelSize::Small)
-                            .color(Color::Error),
-                    ),
+                    v_flex()
+                        .px_2()
+                        .py_1()
+                        .child(
+                            Label::new(problem.title())
+                                .size(LabelSize::Small)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            Label::new(problem.description())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
                 )
             })
     }
@@ -903,10 +1430,21 @@ impl PullRequestsCard {
     fn render_pull_request(
         index: usize,
         pull_request: &PullRequestRef,
-        status: Option<&PullRequestStatus>,
+        status: &CardStatus,
+        problem: Option<&GitHubProblem>,
         cx: &App,
     ) -> impl IntoElement + use<> {
-        let (icon, color, state) = state_appearance(status, cx);
+        let (status, unavailable_reason) = match status {
+            CardStatus::Known(status) => (Some(status), None),
+            CardStatus::Unavailable(reason) => (None, Some(reason.clone())),
+            CardStatus::Loading => (None, None),
+        };
+        let (icon, color, mut state) = state_appearance(status, cx);
+        if unavailable_reason.is_some() {
+            state = "Unavailable";
+        } else if status.is_none() && problem.is_some() {
+            state = "Unknown";
+        }
         let url = pull_request.url();
         let title = status.map_or_else(
             || format!("Pull request #{}", pull_request.number).into(),
@@ -951,6 +1489,11 @@ impl PullRequestsCard {
                     .filter(|status| status.state == PullRequestState::Open)
                     .map(|status| Self::render_open_details(index, status)),
             )
+            .children(unavailable_reason.map(|reason| {
+                Label::new(reason)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+            }))
     }
 
     fn render_open_details(index: usize, status: &PullRequestStatus) -> impl IntoElement + use<> {
@@ -1014,19 +1557,26 @@ impl PullRequestsCard {
 impl Render for PullRequestsCard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut statuses = IndexMap::default();
-        let mut error = None;
+        let mut problem = None;
         if let Some(store) = PullRequestStatusStore::try_global(cx) {
             let store = store.read(cx);
-            error = store.error.clone();
+            problem = store.problem.clone();
             for pull_request in ThreadMetadataStore::global(cx)
                 .read(cx)
                 .pull_requests(self.thread_id)
             {
-                statuses.insert(pull_request.clone(), store.status(pull_request).cloned());
+                let status = if let Some(status) = store.status(pull_request) {
+                    CardStatus::Known(status.clone())
+                } else if let Some(reason) = store.unavailable.get(pull_request) {
+                    CardStatus::Unavailable(reason.clone())
+                } else {
+                    CardStatus::Loading
+                };
+                statuses.insert(pull_request.clone(), status);
             }
         }
         tooltip_container(cx, move |this, cx| {
-            this.child(Self::render_pull_requests(&statuses, error, cx))
+            this.child(Self::render_pull_requests(&statuses, problem.as_ref(), cx))
         })
     }
 }
@@ -1085,57 +1635,102 @@ impl Component for PullRequestsCard {
             )
         };
 
-        let examples = [
-            ("Merged", vec![Some(merged.clone()), Some(merged.clone())]),
-            ("Open", vec![Some(merged), Some(approved)]),
-            ("Checks Running", vec![Some(running)]),
-            ("Needs Attention", vec![Some(failing)]),
-            ("Loading", vec![None]),
+        let known = CardStatus::Known;
+        let unavailable = CardStatus::Unavailable(
+            "It was deleted, or your GitHub account can't access it.".into(),
+        );
+        let unreachable = Some(GitHubProblem::Unreachable);
+        let examples =
+            [
+                (
+                    "Merged",
+                    vec![known(merged.clone()), known(merged.clone())],
+                    None,
+                ),
+                ("Open", vec![known(merged.clone()), known(approved)], None),
+                ("Checks Running", vec![known(running)], None),
+                ("Needs Attention", vec![known(failing)], None),
+                ("Loading", vec![CardStatus::Loading], None),
+                ("Unavailable", vec![unavailable], None),
+                (
+                    "Offline",
+                    vec![known(merged), CardStatus::Loading],
+                    unreachable,
+                ),
+            ]
+            .into_iter()
+            .map(|(name, statuses, problem)| {
+                let badge_statuses = statuses
+                    .iter()
+                    .map(|status| match status {
+                        CardStatus::Known(status) => Some(status),
+                        CardStatus::Unavailable(_) | CardStatus::Loading => None,
+                    })
+                    .collect::<Vec<_>>();
+                let thread_item = ui::ThreadItem::new(name, "Entropy report: http_gun")
+                    .timestamp("3h")
+                    .metadata_end_slot(badge(name, &badge_statuses, cx));
+                let pull_requests = statuses
+                    .into_iter()
+                    .zip(40..)
+                    .map(|(status, number)| {
+                        (
+                            PullRequestRef {
+                                owner: "gleam-dream".into(),
+                                repo: "http_gun".into(),
+                                number,
+                            },
+                            status,
+                        )
+                    })
+                    .collect();
+                single_example(
+                    name,
+                    v_flex()
+                        .id(name)
+                        .gap_2()
+                        .child(div().w_72().child(thread_item))
+                        .child(div().elevation_2(cx).py_1().px_2().child(
+                            Self::render_pull_requests(&pull_requests, problem.as_ref(), cx),
+                        ))
+                        .into_any_element(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let notices = [
+            ("GitHub CLI Missing", GitHubProblem::NotInstalled),
+            ("Signed Out", GitHubProblem::SignedOut),
+            (
+                "Token Rejected",
+                GitHubProblem::TokenRejected {
+                    variable: "GH_TOKEN",
+                },
+            ),
         ]
         .into_iter()
-        .map(|(name, statuses)| {
-            let badge_statuses = statuses.iter().map(Option::as_ref).collect::<Vec<_>>();
-            let thread_item = ui::ThreadItem::new(name, "Entropy report: http_gun")
-                .timestamp("3h")
-                .metadata_end_slot(badge(name, &badge_statuses, cx));
-            let pull_requests = statuses
-                .into_iter()
-                .zip(40..)
-                .map(|(status, number)| {
-                    (
-                        PullRequestRef {
-                            owner: "gleam-dream".into(),
-                            repo: "http_gun".into(),
-                            number,
-                        },
-                        status,
-                    )
-                })
-                .collect();
+        .map(|(name, problem)| {
             single_example(
                 name,
-                v_flex()
+                div()
                     .id(name)
-                    .gap_2()
-                    .child(div().w_72().child(thread_item))
-                    .child(
-                        div()
-                            .elevation_2(cx)
-                            .py_1()
-                            .px_2()
-                            .child(Self::render_pull_requests(&pull_requests, None, cx)),
-                    )
+                    .w_72()
+                    .child(notice(&problem, None, cx))
                     .into_any_element(),
             )
         })
         .collect::<Vec<_>>();
-        v_flex().gap_6().children(examples).into_any_element()
+        v_flex()
+            .gap_6()
+            .children(examples)
+            .children(notices)
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::UpdateGlobal as _;
     use parking_lot::Mutex;
     use serde_json::json;
 
@@ -1232,7 +1827,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_look_up_reads_status_and_skips_other_forks() {
+    async fn test_look_up_reads_status_and_skips_other_forks(executor: BackgroundExecutor) {
         let (run_query, queries) = respond_with(json!({ "data": {
             "r0": { "pullRequest": node(42, "gleam-dream", "OPEN") },
             "r1": { "pullRequests": { "nodes": [
@@ -1244,10 +1839,11 @@ mod tests {
             HashSet::from_iter([pull_request(42)]),
             HashSet::from_iter([head()]),
             run_query,
+            executor,
         )
         .await;
 
-        assert_eq!(lookup.error, None);
+        assert_eq!(lookup.problem, None);
         assert_eq!(queries.lock().len(), 1);
         let status = &lookup.pull_requests[&pull_request(42)];
         assert_eq!(status.checks, Some(ChecksState::Failed));
@@ -1275,19 +1871,25 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_look_up_keeps_accessible_repositories() {
+    async fn test_look_up_keeps_accessible_repositories(executor: BackgroundExecutor) {
         let (run_query, _) = respond_with(json!({
             "data": { "r0": { "pullRequest": node(1, "gleam-dream", "MERGED") }, "r1": null },
-            "errors": [{ "message": "Could not resolve to a Repository" }]
+            "errors": [{
+                "type": "NOT_FOUND",
+                "path": ["r1"],
+                "message": "Could not resolve to a Repository"
+            }]
         }));
         let lookup = look_up(
             HashSet::from_iter([pull_request(1), pull_request(2)]),
             HashSet::default(),
             run_query,
+            executor,
         )
         .await;
-        assert_eq!(lookup.error, None);
+        assert_eq!(lookup.problem, None);
         assert_eq!(lookup.pull_requests.len(), 1);
+        assert_eq!(lookup.unavailable.len(), 1);
         assert!(
             lookup
                 .pull_requests
@@ -1296,12 +1898,249 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_recognizes_problems() {
+        // What gh 2.102 prints.
+        for (exit_code, stderr, expected) in [
+            (
+                4,
+                "To get started with GitHub CLI, please run:  gh auth login\n\
+                 Alternatively, populate the GH_TOKEN environment variable with a GitHub API \
+                 authentication token.",
+                GitHubProblem::SignedOut,
+            ),
+            (
+                1,
+                "gh: Bad credentials (HTTP 401)",
+                GitHubProblem::SignedOut,
+            ),
+            (
+                1,
+                "error connecting to api.github.com\n\
+                 check your internet connection or https://githubstatus.com",
+                GitHubProblem::Unreachable,
+            ),
+            (
+                1,
+                "Post \"https://api.github.com/graphql\": proxyconnect tcp: dial tcp \
+                 127.0.0.1:9: connect: connection refused",
+                GitHubProblem::Unreachable,
+            ),
+            (
+                1,
+                "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+                GitHubProblem::RateLimited,
+            ),
+            (
+                1,
+                "gh: Something went wrong (HTTP 502)\nmore",
+                GitHubProblem::Other("gh: Something went wrong (HTTP 502)".into()),
+            ),
+        ] {
+            assert_eq!(
+                GitHubProblem::from_failure(Some(exit_code), stderr, None),
+                expected,
+                "{stderr}"
+            );
+        }
+        // `gh auth login` refuses to run while this variable is set.
+        assert_eq!(
+            GitHubProblem::from_failure(
+                Some(1),
+                "gh: Bad credentials (HTTP 401)",
+                Some("GH_TOKEN")
+            ),
+            GitHubProblem::TokenRejected {
+                variable: "GH_TOKEN"
+            }
+        );
+    }
+
+    #[test]
+    fn test_retries_less_often_after_each_failure() {
+        let intervals = [1, 2, 3, 100].map(|failures| {
+            GitHubProblem::Unreachable
+                .retry_interval(failures)
+                .as_secs()
+        });
+        assert_eq!(intervals, [15, 30, 60, 300]);
+    }
+
+    #[test]
+    fn test_reads_ssh_host_name() {
+        assert_eq!(
+            ssh_host_name("user git\nhostname github.com\nport 22\n"),
+            Some("github.com")
+        );
+        assert!(is_github_host("ssh.github.com"));
+        assert!(!is_github_host("github.com.example.com"));
+    }
+
     #[gpui::test]
-    async fn test_links_pull_requests_of_watched_heads(cx: &mut gpui::TestAppContext) {
+    async fn test_rejects_ssh_hosts_that_look_like_options() {
+        for host in ["-oProxyCommand=evil", "", "host name", "host;evil"] {
+            assert!(resolve_ssh_host(host).await.is_err(), "{host}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_look_up_survives_partial_and_failed_responses(executor: BackgroundExecutor) {
+        let look_up_two = |response| {
+            look_up(
+                HashSet::from_iter([pull_request(1), pull_request(2)]),
+                HashSet::default(),
+                respond_with(response).0,
+                executor.clone(),
+            )
+        };
+
+        let lookup = look_up_two(json!({ "data": {
+            "r0": { "pullRequest": { "title": 1 } },
+            "r1": { "pullRequest": node(2, "gleam-dream", "OPEN") }
+        } }))
+        .await;
+        assert_eq!(lookup.pull_requests.len(), 1);
+        assert!(matches!(lookup.problem, Some(GitHubProblem::Other(_))));
+
+        // An outage on GitHub's side doesn't mean that the pull request is gone.
+        let lookup = look_up_two(json!({
+            "data": { "r0": null, "r1": null },
+            "errors": [{ "path": ["r0"], "message": "Something went wrong" }]
+        }))
+        .await;
+        assert!(lookup.unavailable.is_empty());
+
+        let lookup = look_up_two(json!({
+            "data": null,
+            "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }]
+        }))
+        .await;
+        assert_eq!(lookup.problem, Some(GitHubProblem::RateLimited));
+    }
+
+    #[gpui::test]
+    async fn test_look_up_gives_up_on_a_stalled_query(cx: &mut gpui::TestAppContext) {
+        let run_query: RunQuery = Arc::new(|_| Box::pin(futures::future::pending()));
+        let lookup = cx.background_spawn(look_up(
+            HashSet::from_iter([pull_request(1)]),
+            HashSet::default(),
+            run_query,
+            cx.executor(),
+        ));
+        cx.run_until_parked();
+        cx.executor().advance_clock(QUERY_TIMEOUT);
+        assert_eq!(lookup.await.problem, Some(GitHubProblem::Unreachable));
+    }
+
+    #[gpui::test]
+    async fn test_look_up_follows_a_renamed_owner(executor: BackgroundExecutor) {
+        let (run_query, _) = respond_with(json!({ "data": { "r0": {
+            "owner": { "login": "new-name" },
+            "pullRequests": { "nodes": [
+                node(43, "new-name", "OPEN"),
+                node(44, "someone-else", "OPEN"),
+            ] }
+        } } }));
+        let lookup = look_up(
+            HashSet::default(),
+            HashSet::from_iter([head()]),
+            run_query,
+            executor,
+        )
+        .await;
+        assert_eq!(lookup.by_head.len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_reports_problems_until_they_are_solved(cx: &mut gpui::TestAppContext) {
+        let thread_id = init_with_thread(cx);
+        let response = Arc::new(Mutex::new(Err(GitHubProblem::SignedOut)));
+        let query_count = Arc::new(Mutex::new(0));
+        let run_query: RunQuery = Arc::new({
+            let response = response.clone();
+            let query_count = query_count.clone();
+            move |_| {
+                *query_count.lock() += 1;
+                let response = response.lock().clone();
+                Box::pin(async move { response })
+            }
+        });
+        let store = cx.new(|cx| PullRequestStatusStore::new(run_query, cx));
+        let problem_to_notify = |cx: &mut gpui::TestAppContext| {
+            cx.read(|cx| store.read(cx).problem_to_notify(cx).cloned())
+        };
+        assert_eq!(problem_to_notify(cx), None);
+
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.add_pull_request(thread_id, pull_request(42), cx)
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(problem_to_notify(cx), Some(GitHubProblem::SignedOut));
+
+        store.update(cx, |store, cx| store.dismiss_notice(cx));
+        cx.run_until_parked();
+        assert_eq!(problem_to_notify(cx), None);
+
+        let open = json!({ "data": {
+            "r0": { "pullRequest": node(42, "gleam-dream", "OPEN") }
+        } });
+        *response.lock() = Ok(open.to_string().into_bytes());
+        cx.executor().advance_clock(SETUP_POLL_INTERVAL);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(store.read(cx).problem, None);
+            assert!(store.read(cx).status(&pull_request(42)).is_some());
+        });
+
+        // Dismissing the first problem doesn't hide the next one, but being offline needs no
+        // action from the user.
+        *response.lock() = Err(GitHubProblem::Unreachable);
+        cx.executor().advance_clock(IDLE_POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(problem_to_notify(cx), None);
+        cx.read(|cx| {
+            assert_eq!(store.read(cx).problem, Some(GitHubProblem::Unreachable));
+            assert!(store.read(cx).status(&pull_request(42)).is_some());
+        });
+        *response.lock() = Err(GitHubProblem::SignedOut);
+        cx.executor().advance_clock(IDLE_POLL_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(problem_to_notify(cx), Some(GitHubProblem::SignedOut));
+
+        let set_enabled = |enabled: bool, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings
+                            .agent
+                            .get_or_insert_default()
+                            .threads_sidebar
+                            .get_or_insert_default()
+                            .show_pull_requests = Some(enabled);
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
+        set_enabled(false, cx);
+        assert_eq!(problem_to_notify(cx), None);
+        let queries_before = *query_count.lock();
+        cx.executor().advance_clock(MAX_RETRY_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(*query_count.lock(), queries_before);
+        set_enabled(true, cx);
+        assert_eq!(*query_count.lock(), queries_before + 1);
+    }
+
+    fn init_with_thread(cx: &mut gpui::TestAppContext) -> ThreadId {
         use crate::thread_metadata_store::{ThreadMetadata, WorktreePaths};
         use workspace::PathList;
 
         cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
             cx.set_global(db::AppDatabase::test_new());
             ThreadMetadataStore::init_global(cx);
         });
@@ -1331,6 +2170,13 @@ mod tests {
                 );
             });
         });
+
+        thread_id
+    }
+
+    #[gpui::test]
+    async fn test_links_pull_requests_of_watched_heads(cx: &mut gpui::TestAppContext) {
+        let thread_id = init_with_thread(cx);
 
         // The merged one was created before the thread, by earlier work on the same branch.
         let (run_query, queries) = respond_with(json!({ "data": { "r0": {

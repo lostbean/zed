@@ -1213,6 +1213,9 @@
       "default_width": 300,
       // Automatically open the Threads Sidebar when opening a folder in an existing window.
       "auto_open": true,
+      // Whether to show the GitHub pull requests of each thread. Their state is read with the
+      // GitHub CLI (`gh`).
+      "show_pull_requests": true,
     },
     // Default fixed width when the agent panel is docked to the left or right and
     // `flexible` is false.
