@@ -13,6 +13,8 @@ pub struct QueueEntry {
     /// instead of waiting for generation to fully complete. Only the front
     /// entry's value matters, since messages are delivered in FIFO order.
     pub steer: bool,
+    /// Whether the whole message is shown instead of a single-line summary.
+    pub expanded: bool,
     pub editor: Entity<MessageEditor>,
     pub _subscription: Subscription,
 }

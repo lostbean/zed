@@ -22218,6 +22218,144 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_queued_message_takes_one_line_until_expanded(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+
+        thread_view.update_in(cx, |thread, window, cx| {
+            thread.add_to_queue(vec!["short".into()], vec![], window, cx);
+            thread.add_to_queue(
+                vec!["A long dictated line.\n".repeat(8).into()],
+                vec![],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let short_height = cx.debug_bounds("queue-entry-0").unwrap().size.height;
+        let collapsed_height = cx.debug_bounds("queue-entry-1").unwrap().size.height;
+        // Only the last entry has no separator below it.
+        assert_eq!(collapsed_height + px(1.), short_height);
+
+        let summary = cx.debug_bounds("queue-entry-summary-1").unwrap();
+        cx.simulate_click(summary.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("queue-entry-summary-1").is_none());
+        assert!(cx.debug_bounds("queue-entry-1").unwrap().size.height > collapsed_height * 2.);
+
+        let (id, queued_editor) = thread_view.read_with(cx, |thread, _| {
+            let entry = thread.message_queue.iter().nth(1).unwrap();
+            (entry.id, entry.editor.clone())
+        });
+        cx.focus(&queued_editor);
+        thread_view.update_in(cx, |thread, window, cx| {
+            thread.toggle_queue_entry_expansion(id, window, cx);
+            assert!(
+                thread
+                    .message_editor
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+                "collapsing must not leave focus on the hidden editor"
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("queue-entry-1").unwrap().size.height,
+            collapsed_height
+        );
+    }
+
+    #[gpui::test]
+    async fn test_command_takes_one_line_until_expanded(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let command = "echo mango\n".repeat(20);
+        let long_call = acp_v1::ToolCall::new("long", command)
+            .kind(acp_v1::ToolKind::Execute)
+            .status(acp_v1::ToolCallStatus::Completed)
+            .content(vec!["output".into()]);
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(acp_v1::SessionUpdate::ToolCall(long_call), cx)
+                .expect("command tool call");
+        });
+        cx.run_until_parked();
+
+        let card = "tool-call-long-standalone";
+        let collapsed_height = cx.debug_bounds(card).unwrap().size.height;
+        assert!(collapsed_height < px(50.), "got {collapsed_height:?}");
+
+        let line = cx.debug_bounds("collapsed-command").unwrap();
+        cx.simulate_click(line.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("collapsed-command").is_none());
+        assert!(cx.debug_bounds(card).unwrap().size.height > collapsed_height * 4.);
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_some());
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_tool_call_expansion(&acp_v2::ToolCallId::new("long"), 0, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("collapsed-command").is_some());
+
+        let label = thread.read_with(cx, |thread, _| match &thread.entries()[0] {
+            AgentThreadEntry::ToolCall(tool_call) => tool_call.label.clone(),
+            _ => panic!("expected a tool call"),
+        });
+        label.update(cx, |label, cx| {
+            label.set_search_highlights(vec![5..10], None, cx);
+        });
+        thread_view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("collapsed-command").is_none(),
+            "a command with search matches must be shown whole"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_command_awaiting_approval_is_shown_whole(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let tool_call_id = acp_v2::ToolCallId::new("approve");
+        let command = "echo mango\n".repeat(5);
+        let connection =
+            StubAgentConnection::new().with_permission_requests(HashMap::from_iter([(
+                tool_call_id.clone(),
+                ToolPermissionContext::new(TerminalTool::NAME, vec![command.clone()])
+                    .build_permission_options(),
+            )]));
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(
+            acp_v1::ToolCall::new(acp_v1::ToolCallId::new(tool_call_id.0), command)
+                .kind(acp_v1::ToolKind::Execute)
+                .status(acp_v1::ToolCallStatus::Pending),
+        )]);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+            editor.set_text("Run it", window, cx);
+        });
+        active_thread(&conversation_view, cx)
+            .update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("tool-call-approve-standalone").is_some());
+        assert!(cx.debug_bounds("collapsed-command").is_none());
+    }
+
+    #[gpui::test]
     async fn test_paste_text_into_queued_message_promotes_to_main_editor(cx: &mut TestAppContext) {
         init_test(cx);
 

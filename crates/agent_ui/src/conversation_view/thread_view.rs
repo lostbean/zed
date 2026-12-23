@@ -26,6 +26,7 @@ use editor::actions::OpenExcerpts;
 use sandbox::{SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 
 use crate::completion_provider::{AvailableSkill, PromptLocalCommand, pluralize};
+use crate::draft_prompt_store::clean_mention_links;
 use crate::message_editor::SharedSessionCapabilities;
 use crate::ui::{
     SandboxGroup, SandboxRow, SandboxSection, SandboxStatusTooltip, TerminalSandboxWarning,
@@ -1662,6 +1663,21 @@ impl ThreadView {
         });
     }
 
+    pub(super) fn toggle_tool_call_expansion(
+        &mut self,
+        tool_call_id: &acp_v2::ToolCallId,
+        entry_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry_view_state.update(cx, |state, _cx| {
+            state.toggle_tool_call_expansion(tool_call_id);
+        });
+        self.materialize_tool_call_views(entry_ix, window, cx);
+        self.refresh_thread_search(window, cx);
+        cx.notify();
+    }
+
     // events
 
     pub fn handle_entry_view_event(
@@ -3145,6 +3161,7 @@ impl ThreadView {
             content,
             tracked_buffers,
             steer: false,
+            expanded: false,
             editor,
             _subscription: subscription,
         });
@@ -3233,6 +3250,25 @@ impl ThreadView {
             self.sync_queue_flag_to_native_thread(cx);
         }
         removed
+    }
+
+    pub(super) fn toggle_queue_entry_expansion(
+        &mut self,
+        id: QueueEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.message_queue.entry_by_id_mut(id) else {
+            return;
+        };
+        let editor_focused = entry.editor.focus_handle(cx).is_focused(window);
+        entry.expanded = !(entry.expanded || editor_focused);
+        if editor_focused {
+            // A focused queue editor holds back auto-sending, so focus must not
+            // stay behind on an editor that is no longer shown.
+            window.focus(&self.message_editor.focus_handle(cx), cx);
+        }
+        cx.notify();
     }
 
     fn toggle_queue_entry_steer(&mut self, id: QueueEntryId, cx: &mut Context<Self>) {
@@ -6376,18 +6412,33 @@ impl ThreadView {
                 let editor_focused = editor.focus_handle(cx).is_focused(_window);
                 let keybinding_size = rems_from_px(12_f32);
                 let steer_on = entry.steer;
+                let is_expanded = entry.expanded || editor_focused;
 
                 h_flex()
                     .group("queue_entry")
+                    .debug_selector(move || format!("queue-entry-{index}"))
                     .w_full()
-                    .flex_wrap()
-                    .p_1p5()
+                    .px_1p5()
+                    .map(|this| {
+                        if is_expanded {
+                            this.flex_wrap().py_1p5()
+                        } else {
+                            this.py_0p5()
+                        }
+                    })
                     .gap_1()
                     .bg(cx.theme().colors().editor_background)
                     .when(index < queue_len - 1, |this| {
                         this.border_b_1()
                             .border_color(cx.theme().colors().border_variant)
                     })
+                    .child(
+                        Disclosure::new(("queue_entry_disclosure", index), is_expanded).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.toggle_queue_entry_expansion(entry_id, window, cx);
+                            }),
+                        ),
+                    )
                     .child(
                         div()
                             .id("next_in_queue")
@@ -6399,14 +6450,35 @@ impl ThreadView {
                             )
                             .tooltip(Tooltip::text(tooltip_text)),
                     )
-                    .child(
+                    .child(if is_expanded {
                         div()
                             .flex_1()
                             .min_w(rems_from_px(120_f32))
-                            .child(editor.clone()),
-                    )
+                            .child(editor.clone())
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(("queue_entry_summary", index))
+                            .debug_selector(move || format!("queue-entry-summary-{index}"))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .child(
+                                Label::new(clean_mention_links(editor.read(cx).text(cx).trim()))
+                                    .size(LabelSize::Small)
+                                    .single_line()
+                                    .truncate(),
+                            )
+                            .tooltip(Tooltip::text("Show Full Message"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_queue_entry_expansion(entry_id, window, cx);
+                            }))
+                            .into_any_element()
+                    })
                     .child(if editor_focused {
                         h_flex()
+                            .flex_none()
                             .gap_1()
                             .ml_auto()
                             .justify_end()
@@ -6450,6 +6522,7 @@ impl ThreadView {
                             )
                     } else {
                         h_flex()
+                            .flex_none()
                             .when(!is_next, |this| this.visible_on_hover("queue_entry"))
                             .gap_1()
                             .ml_auto()
@@ -9953,22 +10026,51 @@ impl ThreadView {
         })
     }
 
-    fn render_collapsible_command(
+    fn command_text(command: &Markdown) -> &str {
+        // The label's markdown source can be a fenced code block (```\n...\n```);
+        // strip the fences to get just the command text.
+        let source = command.source();
+        source
+            .strip_prefix("```\n")
+            .and_then(|source| source.strip_suffix("\n```"))
+            .unwrap_or(source)
+    }
+
+    fn collapsed_command_text(command: &Markdown) -> SharedString {
+        // Commands can embed whole files (e.g. heredocs), and only the start of
+        // one ever fits on the line, so don't lay out the rest on every frame.
+        const MAX_COLLAPSED_COMMAND_CHARS: usize = 500;
+
+        Self::command_text(command)
+            .trim()
+            .chars()
+            .take(MAX_COLLAPSED_COMMAND_CHARS)
+            .collect::<String>()
+            .into()
+    }
+
+    /// Whether a command is shown whole rather than cut to a single line. One
+    /// that awaits approval always is, so nobody approves what they can't see,
+    /// and so is one with search matches, which the single line could cut off.
+    fn shows_full_command(
+        command: &Entity<Markdown>,
+        is_expanded: bool,
+        needs_confirmation: bool,
+        cx: &App,
+    ) -> bool {
+        is_expanded || needs_confirmation || !command.read(cx).search_highlights().is_empty()
+    }
+
+    fn render_full_command(
         &self,
         group: SharedString,
         is_preview: bool,
         command: Entity<Markdown>,
+        disclosure: Option<Disclosure>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        // The label's markdown source is a fenced code block (```\n...\n```);
-        // strip the fences so the copy button yields just the command text.
-        let command_source = command.read(cx).source();
-        let command_text = command_source
-            .strip_prefix("```\n")
-            .and_then(|s| s.strip_suffix("\n```"))
-            .unwrap_or(&command_source)
-            .to_string();
+        let command_text = Self::command_text(command.read(cx)).to_string();
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -10015,7 +10117,15 @@ impl ThreadView {
             .p_1p5()
             .when(is_preview, |this| this.pt_1().children(run_command_label))
             .child(markdown_element)
-            .child(div().absolute().top_1().right_1().child(copy_button))
+            .child(
+                h_flex()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .gap_1()
+                    .child(copy_button)
+                    .children(disclosure),
+            )
     }
 
     fn render_terminal_tool_call(
@@ -10081,18 +10191,24 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+
+        let command_element =
+            Self::shows_full_command(&tool_call.label, is_expanded, needs_confirmation, cx).then(
+                || {
+                    self.render_full_command(
+                        header_group.clone(),
+                        false,
+                        tool_call.label.clone(),
+                        None,
+                        window,
+                        cx,
+                    )
+                },
+            );
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -10136,12 +10252,7 @@ impl ThreadView {
         .on_toggle_expand(cx.listener({
             let id = tool_call.id.clone();
             move |this, _event, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.toggle_tool_call_expansion(&id);
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
-                this.refresh_thread_search(window, cx);
-                cx.notify();
+                this.toggle_tool_call_expansion(&id, entry_ix, window, cx);
             }
         }))
         .when(terminal_data.is_process_backed(), |header| {
@@ -10174,7 +10285,12 @@ impl ThreadView {
         .when_some(tool_call.sandbox_not_applied.as_ref(), |header, reason| {
             header.sandbox_warning(self.sandbox_not_applied_warning(reason, cx))
         })
-        .command_slot(command_element);
+        .map(|header| match command_element {
+            Some(command_element) => header.command_slot(command_element),
+            None => {
+                header.collapsed_command(Self::collapsed_command_text(tool_call.label.read(cx)))
+            }
+        });
 
         let terminal_content = terminal_view.filter(|_| is_expanded).map(|terminal_view| {
             let element = if terminal_view
@@ -10707,16 +10823,51 @@ impl ThreadView {
         let body = v_flex()
             .map(|this| {
                 if is_terminal_tool {
-                    this.child(
-                        self.render_collapsible_command(
-                            card_header_id.clone(),
-                            true,
-                            tool_call.label.clone(),
-                            window,
-                            cx,
+                    let toggle_expansion = cx.listener({
+                        let id = tool_call.id.clone();
+                        move |this: &mut Self, _: &ClickEvent, window, cx| {
+                            this.toggle_tool_call_expansion(&id, entry_ix, window, cx);
+                        }
+                    });
+
+                    if Self::shows_full_command(&tool_call.label, is_open, needs_confirmation, cx) {
+                        let disclosure = (!needs_confirmation).then(|| {
+                            Disclosure::new(("expand-command", entry_ix), is_open)
+                                .opened_icon(IconName::ChevronUp)
+                                .closed_icon(IconName::ChevronDown)
+                                .visible_on_hover(&card_header_id)
+                                .on_click(toggle_expansion)
+                        });
+                        this.child(
+                            self.render_full_command(
+                                card_header_id.clone(),
+                                true,
+                                tool_call.label.clone(),
+                                disclosure,
+                                window,
+                                cx,
+                            )
+                            .bg(self.tool_card_header_bg(cx)),
                         )
-                        .bg(self.tool_card_header_bg(cx)),
-                    )
+                    } else {
+                        this.child(
+                            TerminalToolHeader::new(
+                                format!("command-{entry_ix}"),
+                                card_header_id.clone(),
+                                "",
+                                false,
+                            )
+                            .running(matches!(
+                                tool_call.status(),
+                                ToolCallStatus::Pending | ToolCallStatus::InProgress
+                            ))
+                            .when(failed_or_canceled, |header| header.failed(None))
+                            .collapsed_command(Self::collapsed_command_text(
+                                tool_call.label.read(cx),
+                            ))
+                            .on_toggle_expand(toggle_expansion),
+                        )
+                    }
                 } else {
                     this.child(
                         h_flex()
@@ -10769,18 +10920,7 @@ impl ThreadView {
                                                                   _,
                                                                   window,
                                                                   cx: &mut Context<Self>| {
-                                                                this.entry_view_state.update(
-                                                                    cx,
-                                                                    |state, _cx| {
-                                                                        state
-                                                                            .toggle_tool_call_expansion(
-                                                                                &id,
-                                                                            );
-                                                                    },
-                                                                );
-                                                                this.materialize_tool_call_views(entry_ix, window, cx);
-                                                                this.refresh_thread_search(window, cx);
-                                                                cx.notify();
+                                                                this.toggle_tool_call_expansion(&id, entry_ix, window, cx);
                                                             }
                                                         })),
                                                     )

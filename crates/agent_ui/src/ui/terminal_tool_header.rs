@@ -30,6 +30,7 @@ pub struct TerminalToolHeader {
     on_stop: Option<ClickHandler>,
     stop_description: SharedString,
     command_slot: Option<AnyElement>,
+    collapsed_command: Option<SharedString>,
     rounded_top: bool,
     rounded_bottom: bool,
 }
@@ -56,6 +57,7 @@ impl TerminalToolHeader {
             on_stop: None,
             stop_description: "Also possible by placing your cursor inside the terminal and using regular terminal bindings.".into(),
             command_slot: None,
+            collapsed_command: None,
             rounded_top: false,
             rounded_bottom: false,
         }
@@ -118,6 +120,13 @@ impl TerminalToolHeader {
         self.command_slot = Some(element.into_any_element());
         self
     }
+
+    /// Reduces the header to a single line showing this command in place of the
+    /// working directory. Clicking anywhere on the line expands the card.
+    pub fn collapsed_command(mut self, command: impl Into<SharedString>) -> Self {
+        self.collapsed_command = Some(command.into());
+        self
+    }
 }
 
 impl RenderOnce for TerminalToolHeader {
@@ -141,9 +150,16 @@ impl RenderOnce for TerminalToolHeader {
             on_stop,
             stop_description,
             command_slot,
+            collapsed_command,
             rounded_top,
             rounded_bottom,
         } = self;
+
+        let (on_row_click, on_disclosure_click) = if collapsed_command.is_some() {
+            (on_toggle_expand, None)
+        } else {
+            (None, on_toggle_expand)
+        };
 
         let child_id = |name: &str| format!("terminal-tool-{name}-{id}");
 
@@ -162,21 +178,50 @@ impl RenderOnce for TerminalToolHeader {
             .gap_1()
             .justify_between()
             .rounded_t_md()
-            .child(
-                div().w_full().min_w_0().overflow_hidden().child(
-                    Label::new(working_dir)
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted)
-                        .truncate_start(),
+            .when_some(on_row_click, |header, handler| {
+                header
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                    .on_click(handler)
+            })
+            .map(|header| match collapsed_command {
+                Some(command) => header.pb_1().child(
+                    h_flex()
+                        .debug_selector(|| "collapsed-command".into())
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(
+                            Icon::new(IconName::ToolTerminal)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new(command)
+                                .buffer_font(cx)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted)
+                                .single_line()
+                                .truncate(),
+                        ),
                 ),
-            )
+                None => header.child(
+                    div().w_full().min_w_0().overflow_hidden().child(
+                        Label::new(working_dir)
+                            .buffer_font(cx)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate_start(),
+                    ),
+                ),
+            })
             .child(
                 Disclosure::new(child_id("disclosure"), is_expanded)
                     .opened_icon(IconName::ChevronUp)
                     .closed_icon(IconName::ChevronDown)
                     .visible_on_hover(&hover_group)
-                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
+                    .when_some(on_disclosure_click, |this, handler| this.on_click(handler)),
             )
             .when(show_elapsed, |header| {
                 let elapsed = elapsed.unwrap_or_default();
@@ -359,6 +404,26 @@ impl Component for TerminalToolHeader {
         v_flex()
             .gap_4()
             .child(example_group(vec![
+                single_example(
+                    "Collapsed",
+                    v_flex()
+                        .w_full()
+                        .border_1()
+                        .border_color(cx.theme().colors().border.opacity(0.6))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .child(
+                            TerminalToolHeader::new(
+                                "collapsed",
+                                "preview-terminal-header-group-collapsed",
+                                working_dir,
+                                false,
+                            )
+                            .collapsed_command("cargo build --release")
+                            .on_toggle_expand(|_, _, _| {}),
+                        )
+                        .into_any_element(),
+                ),
                 single_example(
                     "Running",
                     card(
