@@ -29,7 +29,10 @@ use ui::{App, Context, SharedString, ThreadItemWorktreeInfo, WorktreeKind};
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
-use crate::{DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState};
+use crate::{
+    DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState,
+    thread_pull_requests::PullRequestRef,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThreadId(uuid::Uuid);
@@ -553,6 +556,7 @@ pub struct ThreadMetadataStore {
     creators: IndexMap<ThreadId, ThreadCreator>,
     /// The threads that the user linked to in each thread, which its agent may read.
     references: HashMap<ThreadId, IndexSet<ThreadId>>,
+    pull_requests: HashMap<ThreadId, IndexSet<PullRequestRef>>,
     reload_task: Option<Shared<Task<()>>>,
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
@@ -746,13 +750,19 @@ impl ThreadMetadataStore {
                 .context("Failed to fetch thread references")
                 .log_err()
                 .unwrap_or_default();
+            let pull_requests = links_db
+                .list_pull_requests()
+                .context("Failed to fetch thread pull requests")
+                .log_err()
+                .unwrap_or_default();
             let rows = db.list().context("Failed to fetch sidebar metadata")?;
-            anyhow::Ok((rows, creators, references))
+            anyhow::Ok((rows, creators, references, pull_requests))
         });
 
         let reload_task = cx
             .spawn(async move |this, cx| {
-                let Some((rows, creators, references)) = list_task.await.log_err() else {
+                let Some((rows, creators, references, pull_requests)) = list_task.await.log_err()
+                else {
                     return;
                 };
 
@@ -773,6 +783,12 @@ impl ThreadMetadataStore {
                             .entry(thread_id)
                             .or_default()
                             .insert(referenced_id);
+                    }
+                    for (thread_id, pull_request) in pull_requests {
+                        this.pull_requests
+                            .entry(thread_id)
+                            .or_default()
+                            .insert(pull_request);
                     }
                     this.is_loaded = true;
 
@@ -1419,6 +1435,35 @@ impl ThreadMetadataStore {
             .copied()
     }
 
+    pub fn add_pull_request(
+        &mut self,
+        thread_id: ThreadId,
+        pull_request: PullRequestRef,
+        cx: &mut Context<Self>,
+    ) {
+        let (position, is_new) = self
+            .pull_requests
+            .entry(thread_id)
+            .or_default()
+            .insert_full(pull_request.clone());
+        if !is_new {
+            return;
+        }
+        let links_db = self.links_db.clone();
+        cx.background_spawn(async move {
+            links_db
+                .save_pull_request(thread_id, pull_request, position)
+                .await
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
+    }
+
+    /// The pull requests that belong to `thread_id`, in the order they were linked.
+    pub fn pull_requests(&self, thread_id: ThreadId) -> impl Iterator<Item = &PullRequestRef> + '_ {
+        self.pull_requests.get(&thread_id).into_iter().flatten()
+    }
+
     pub fn creator(&self, thread_id: ThreadId) -> Option<&ThreadCreator> {
         self.creators.get(&thread_id)
     }
@@ -1490,6 +1535,7 @@ impl ThreadMetadataStore {
         self.threads.remove(&thread_id);
         let mut has_links = self.creators.shift_remove(&thread_id).is_some();
         has_links |= self.references.remove(&thread_id).is_some();
+        has_links |= self.pull_requests.remove(&thread_id).is_some();
         for references in self.references.values_mut() {
             has_links |= references.shift_remove(&thread_id);
         }
@@ -1588,6 +1634,7 @@ impl ThreadMetadataStore {
             threads_by_session: HashMap::default(),
             creators: IndexMap::default(),
             references: HashMap::default(),
+            pull_requests: HashMap::default(),
             reload_task: None,
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
@@ -1742,6 +1789,14 @@ impl Domain for ThreadLinksDb {
                 PRIMARY KEY (thread_id, referenced_id)
             ) STRICT;
         ),
+        sql!(
+            CREATE TABLE thread_pull_requests(
+                thread_id BLOB NOT NULL,
+                url TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (thread_id, url)
+            ) STRICT;
+        ),
     ];
 }
 
@@ -1822,6 +1877,41 @@ impl ThreadLinksDb {
                 "DELETE FROM thread_references WHERE thread_id = ?1 OR referenced_id = ?1",
             )?;
             stmt.bind(&thread_id, 1)?;
+            stmt.exec()?;
+
+            let mut stmt =
+                Statement::prepare(conn, "DELETE FROM thread_pull_requests WHERE thread_id = ?")?;
+            stmt.bind(&thread_id, 1)?;
+            stmt.exec()
+        })
+        .await
+    }
+
+    fn list_pull_requests(&self) -> anyhow::Result<Vec<(ThreadId, PullRequestRef)>> {
+        let rows = self.select::<(ThreadId, String)>(
+            "SELECT thread_id, url FROM thread_pull_requests ORDER BY position",
+        )?()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(thread_id, url)| Some((thread_id, PullRequestRef::from_url(&url)?)))
+            .collect())
+    }
+
+    async fn save_pull_request(
+        &self,
+        thread_id: ThreadId,
+        pull_request: PullRequestRef,
+        position: usize,
+    ) -> anyhow::Result<()> {
+        self.write(move |conn| {
+            let mut stmt = Statement::prepare(
+                conn,
+                "INSERT OR IGNORE INTO thread_pull_requests(thread_id, url, position) \
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            let mut i = stmt.bind(&thread_id, 1)?;
+            i = stmt.bind(&pull_request.url(), i)?;
+            stmt.bind(&(position as i64), i)?;
             stmt.exec()
         })
         .await
@@ -3220,6 +3310,67 @@ mod tests {
                 store.entry(thread_id).unwrap().session_id.as_ref(),
                 Some(&session_id),
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_links_pull_requests_created_by_the_agent(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None::<&Path>, cx).await;
+        let connection = StubAgentConnection::new();
+        let (panel, mut vcx) = setup_panel_with_project(project, cx);
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut vcx);
+
+        let run = |id: &'static str, command: &str, number: u32| {
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(id, "Run a command")
+                    .kind(acp_v1::ToolKind::Execute)
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .raw_input(serde_json::json!({ "command": command }))
+                    .content(vec![
+                        format!("https://github.com/gleam-dream/http_gun/pull/{number}\n").into(),
+                    ]),
+            )
+        };
+        connection.set_next_prompt_updates(vec![
+            run("1", "gh pr view 40 --json url --jq .url", 40),
+            run("2", "git push && gh pr create --fill", 41),
+            run("3", "gh pr create --fill", 42),
+        ]);
+        crate::test_support::send_message(&panel, &mut vcx);
+
+        let session_id = crate::test_support::active_session_id(&panel, &vcx);
+        let store = cx.read(ThreadMetadataStore::global);
+        let numbers = |store: &ThreadMetadataStore, thread_id| {
+            store
+                .pull_requests(thread_id)
+                .map(|pull_request| pull_request.number)
+                .collect::<Vec<_>>()
+        };
+        let thread_id = store.read_with(cx, |store, _| {
+            store.entry_by_session(&session_id).unwrap().thread_id
+        });
+        store.read_with(cx, |store, _| {
+            assert_eq!(numbers(store, thread_id), vec![41, 42]);
+        });
+
+        store
+            .update(cx, |store, cx| {
+                store.pull_requests.clear();
+                store.reload(cx)
+            })
+            .await;
+        store.read_with(cx, |store, _| {
+            assert_eq!(numbers(store, thread_id), vec![41, 42]);
+        });
+
+        store.update(cx, |store, cx| store.delete(thread_id, cx));
+        cx.run_until_parked();
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        store.read_with(cx, |store, _| {
+            assert_eq!(numbers(store, thread_id), Vec::<u32>::new());
         });
     }
 

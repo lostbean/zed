@@ -3,6 +3,7 @@ use acp_thread::{AcpThread, PermissionOptions, StubAgentConnection};
 use agent::ThreadStore;
 use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
 use agent_settings::AgentSettings;
+use agent_ui::thread_pull_requests::GitHubProblem;
 use agent_ui::{
     ThreadId,
     terminal_thread_metadata_store::{
@@ -3894,6 +3895,86 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
                 })
                 .count(),
             1
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_watches_pull_requests_of_linked_worktrees_only(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        agent_ui::thread_pull_requests::init_with_problem(GitHubProblem::SignedOut, cx);
+        PullRequestStatusStore::try_global(cx)
+            .unwrap()
+            .update(cx, |store, _| store.add_github_ssh_host("github-work"));
+        GitHostingProviderRegistry::default_global(cx)
+            .register_hosting_provider(Arc::new(git_hosting_providers::Github::public_instance()));
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    let dot_git = Path::new("/project/.git");
+    fs.set_branch_name(dot_git, Some("main"));
+    fs.set_remote_for_repo(dot_git, "origin", "git@github-work:lostbean/zed.git");
+    fs.set_remote_for_repo(dot_git, "upstream", "git@github.com:zed-industries/zed.git");
+    fs.add_linked_worktree_for_repo(
+        dot_git,
+        false,
+        git::repository::Worktree {
+            path: PathBuf::from("/wt-feature-a"),
+            ref_name: Some("refs/heads/feature-a".into()),
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let worktree_project = project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
+    for project in [&main_project, &worktree_project] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let _sidebar = setup_sidebar(&multi_workspace, cx);
+    multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
+    });
+
+    let main_session = acp::SessionId::new("main");
+    let worktree_session = acp::SessionId::new("worktree");
+    save_test_thread_metadata(&main_session, &main_project, cx).await;
+    save_test_thread_metadata(&worktree_session, &worktree_project, cx).await;
+    cx.run_until_parked();
+
+    cx.update(|_, cx| {
+        let metadata_store = ThreadMetadataStore::global(cx).read(cx);
+        let status_store = PullRequestStatusStore::try_global(cx).unwrap().read(cx);
+        let watched_heads = |session_id| {
+            let thread = metadata_store.entry_by_session(session_id).unwrap();
+            status_store.watched_heads(thread.thread_id).to_vec()
+        };
+        assert_eq!(
+            status_store.problem_to_notify(cx),
+            Some(&GitHubProblem::SignedOut)
+        );
+        assert_eq!(watched_heads(&main_session), vec![]);
+        assert_eq!(
+            watched_heads(&worktree_session),
+            vec![PullRequestHead {
+                owner: "lostbean".into(),
+                branch: "feature-a".into(),
+                base_repositories: vec![
+                    ("lostbean".into(), "zed".into()),
+                    ("zed-industries".into(), "zed".into()),
+                ],
+            }]
         );
     });
 }

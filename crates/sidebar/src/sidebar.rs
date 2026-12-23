@@ -12,6 +12,10 @@ use agent_ui::thread_metadata_store::{
     ThreadMetadata, ThreadMetadataStore, ThreadTitleChanged, WorktreePaths,
     worktree_info_from_thread_paths,
 };
+use agent_ui::thread_pull_requests::{
+    PullRequestHead, PullRequestStatusStore, render_pull_requests_badge,
+    render_pull_requests_notice,
+};
 use agent_ui::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
     fuzzy_match_positions,
@@ -28,6 +32,7 @@ use editor::Editor;
 use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
+use git::{GitHostingProviderRegistry, RemoteUrl, parse_git_remote_url};
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
     FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
@@ -1153,6 +1158,14 @@ impl Sidebar {
             }
         })
         .detach();
+
+        if let Some(status_store) = PullRequestStatusStore::try_global(cx) {
+            cx.observe(&status_store, |this, _, cx| {
+                this.watch_pull_request_heads(cx);
+                cx.notify();
+            })
+            .detach();
+        }
 
         cx.observe(
             &TerminalThreadMetadataStore::global(cx),
@@ -2353,6 +2366,7 @@ impl Sidebar {
         self.apply_list_state_diff(&previous_shapes, multi_workspace.read(cx));
 
         self.prefetch_worktree_default_branches(cx);
+        self.watch_pull_request_heads(cx);
 
         if had_notifications != self.has_notifications(cx) {
             multi_workspace.update(cx, |_, cx| {
@@ -3095,6 +3109,113 @@ impl Sidebar {
             y: px(1.),
         })
         .into_any_element()
+    }
+
+    /// Only linked worktrees are matched by branch. Every thread of a main checkout would
+    /// otherwise claim the pull request of whichever branch is checked out there now.
+    fn watch_pull_request_heads(&mut self, cx: &mut Context<Self>) {
+        let Some(status_store) = PullRequestStatusStore::try_global(cx) else {
+            return;
+        };
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let workspaces = multi_workspace
+            .read(cx)
+            .workspaces()
+            .cloned()
+            .collect::<Vec<_>>();
+
+        let registry = GitHostingProviderRegistry::default_global(cx);
+        let parse_github_url = |url: &str| {
+            let (provider, remote) = parse_git_remote_url(registry.clone(), url)?;
+            (provider.base_url().host_str() == Some("github.com")).then_some(remote)
+        };
+        let mut heads_by_path: HashMap<PathBuf, PullRequestHead> = HashMap::new();
+        for workspace in &workspaces {
+            let project = workspace.read(cx).project().read(cx);
+            let snapshots = project
+                .repositories(cx)
+                .values()
+                .map(|repository| repository.read(cx).snapshot())
+                .collect::<Vec<_>>();
+            for snapshot in snapshots {
+                let mut github_repository = |url: &Option<String>| {
+                    let url = url.as_deref()?;
+                    let remote = parse_github_url(url).or_else(|| {
+                        // The host can be an alias from the user's SSH configuration, which is
+                        // how Git picks between several GitHub accounts.
+                        let mut url = (*url.parse::<RemoteUrl>().ok()?).clone();
+                        let host = url.host_str()?.to_string();
+                        let is_github = url.scheme() == "ssh"
+                            && status_store
+                                .update(cx, |store, cx| store.is_github_ssh_host(&host, cx));
+                        if !is_github {
+                            return None;
+                        }
+                        url.set_host(Some("github.com")).ok()?;
+                        parse_github_url(url.as_str())
+                    })?;
+                    Some((
+                        SharedString::from(remote.owner),
+                        SharedString::from(remote.repo),
+                    ))
+                };
+                let Some(origin) = github_repository(&snapshot.remote_origin_url) else {
+                    continue;
+                };
+                let mut base_repositories = vec![origin.clone()];
+                base_repositories.extend(
+                    github_repository(&snapshot.remote_upstream_url)
+                        .filter(|upstream| *upstream != origin),
+                );
+                let own_worktree = snapshot
+                    .is_linked_worktree()
+                    .then(|| {
+                        let branch = snapshot.branch.as_ref()?;
+                        Some((
+                            snapshot.work_directory_abs_path.to_path_buf(),
+                            branch.name().to_string(),
+                        ))
+                    })
+                    .flatten();
+                let worktrees = snapshot
+                    .linked_worktrees()
+                    .iter()
+                    // A linked worktree lists the main one among the others.
+                    .filter(|worktree| !worktree.is_main)
+                    .filter_map(|worktree| {
+                        Some((worktree.path.clone(), worktree.branch_name()?.to_string()))
+                    })
+                    .chain(own_worktree);
+                for (path, branch) in worktrees {
+                    heads_by_path.insert(
+                        path,
+                        PullRequestHead {
+                            owner: origin.0.clone(),
+                            branch: branch.into(),
+                            base_repositories: base_repositories.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let heads = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entries()
+            .filter(|thread| !thread.archived && !thread.is_draft())
+            .filter_map(|thread| {
+                let heads = thread
+                    .folder_paths()
+                    .paths()
+                    .iter()
+                    .filter_map(|path| heads_by_path.get(path).cloned())
+                    .collect::<Vec<_>>();
+                (!heads.is_empty()).then_some((thread.thread_id, heads))
+            })
+            .collect::<Vec<_>>();
+        status_store.update(cx, |store, cx| store.watch_heads(heads, cx));
     }
 
     // Warms `worktree_default_branches` for every open workspace, so the submenu can read the result synchronously when it opens.
@@ -6956,6 +7077,14 @@ impl Sidebar {
             .selected(is_selected)
             .focused(is_focused)
             .hovered(is_hovered)
+            .when_some(
+                render_pull_requests_badge(
+                    ("thread-pull-requests", ix),
+                    thread.metadata.thread_id,
+                    cx,
+                ),
+                |this, badge| this.metadata_end_slot(badge),
+            )
             .on_hover(cx.listener(move |this, is_hovered: &bool, _window, cx| {
                 if *is_hovered {
                     this.hovered_thread_index = Some(ix);
@@ -8812,12 +8941,13 @@ impl Render for Sidebar {
                     .import_banners_use_verbose_labels
                     .get_or_insert(show_acp && show_cross_channel);
 
-                this.when(show_acp, |this| {
-                    this.child(self.render_acp_import_onboarding(verbose, cx))
-                })
-                .when(show_cross_channel, |this| {
-                    this.child(self.render_cross_channel_import_onboarding(verbose, cx))
-                })
+                this.children(render_pull_requests_notice(self.active_workspace(cx), cx))
+                    .when(show_acp, |this| {
+                        this.child(self.render_acp_import_onboarding(verbose, cx))
+                    })
+                    .when(show_cross_channel, |this| {
+                        this.child(self.render_cross_channel_import_onboarding(verbose, cx))
+                    })
             })
             .child(self.render_sidebar_bottom_bar(cx))
     }

@@ -217,6 +217,26 @@ Open the Settings Editor and search for “Threads Sidebar Auto Open”. Or add 
 }
 ```
 
+### Threads Sidebar Pull Requests {#agent-threads-sidebar-pull-requests}
+
+- Description: Whether to show the [GitHub pull requests](../ai/parallel-agents.md#pull-requests) of each thread in the Threads Sidebar.
+- Setting: `agent.threads_sidebar.show_pull_requests`
+- Default: `true`
+
+**Options**
+
+`true` or `false`. With `false`, Zed doesn't run the GitHub CLI.
+
+```json [settings]
+{
+  "agent": {
+    "threads_sidebar": {
+      "show_pull_requests": false
+    }
+  }
+}
+```
+
 ## Agent UI Font Family {#agent-ui-font-family}
 
 - Description: Font family for agent responses in the Agent Panel.
