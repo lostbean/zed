@@ -1323,6 +1323,9 @@ impl ConversationView {
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         if matches!(&self.server_state, ServerState::Connected(_)) {
             cx.emit(RootThreadUpdated);
+            if let Some(thread) = self.root_thread(cx) {
+                crate::thread_pull_requests::track_all_entries(self.thread_id, &thread, cx);
+            }
         }
         cx.notify();
     }
@@ -2170,6 +2173,14 @@ impl ConversationView {
         let is_subagent = thread.read(cx).parent_session_id().is_some();
         if !is_subagent && affects_thread_metadata(event) {
             cx.emit(RootThreadUpdated);
+        }
+        let changed_entry = match event {
+            AcpThreadEvent::EntryUpdated(index) => Some(*index),
+            AcpThreadEvent::NewEntry => thread.read(cx).entries().len().checked_sub(1),
+            _ => None,
+        };
+        if let Some(index) = changed_entry {
+            crate::thread_pull_requests::track_entry(self.thread_id, thread, index, cx);
         }
         match event {
             AcpThreadEvent::ActivityConfirmedIdle => {

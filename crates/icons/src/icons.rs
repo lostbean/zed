@@ -166,6 +166,7 @@ pub enum IconName {
     GitBranchPlus,
     GitCommit,
     GitGraph,
+    GitMerge,
     GitMergeConflict,
     GitWorktree,
     Gitea,

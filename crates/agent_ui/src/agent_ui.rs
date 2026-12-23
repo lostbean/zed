@@ -27,6 +27,7 @@ pub mod test_support;
 mod thread_family;
 mod thread_import;
 pub mod thread_metadata_store;
+pub mod thread_pull_requests;
 mod thread_tools_server;
 pub mod thread_worktree_archive;
 
@@ -687,6 +688,7 @@ pub fn init(
     thread_tools_server::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
+    thread_pull_requests::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {

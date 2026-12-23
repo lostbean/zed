@@ -73,6 +73,7 @@ pub struct ThreadItem {
     base_bg: Option<Hsla>,
     depth: usize,
     sub_threads_toggle: Option<AnyElement>,
+    metadata_end_slot: Option<AnyElement>,
 }
 
 impl ThreadItem {
@@ -109,6 +110,7 @@ impl ThreadItem {
             base_bg: None,
             depth: 0,
             sub_threads_toggle: None,
+            metadata_end_slot: None,
         }
     }
 
@@ -262,6 +264,12 @@ impl ThreadItem {
     /// Requires a timestamp or other metadata, which it is shown next to.
     pub fn sub_threads_toggle(mut self, element: impl IntoElement) -> Self {
         self.sub_threads_toggle = Some(element.into_any_element());
+        self
+    }
+
+    /// Shown at the end of the line below the title.
+    pub fn metadata_end_slot(mut self, element: impl IntoElement) -> Self {
+        self.metadata_end_slot = Some(element.into_any_element());
         self
     }
 }
@@ -452,7 +460,8 @@ impl RenderOnce for ThreadItem {
             || has_project_paths
             || has_worktree
             || has_diff_stats
-            || has_timestamp;
+            || has_timestamp
+            || self.metadata_end_slot.is_some();
 
         v_flex()
             .id(self.id.clone())
@@ -649,6 +658,17 @@ impl RenderOnce for ThreadItem {
                                 Label::new(timestamp.clone())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
+                            )
+                        })
+                        .when_some(self.metadata_end_slot, |this, slot| {
+                            this.child(
+                                div()
+                                    .ml_auto()
+                                    .flex_none()
+                                    .child(slot)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    }),
                             )
                         }),
                 )
