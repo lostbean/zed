@@ -530,6 +530,7 @@ dependencies = [
  "release_channel",
  "remote",
  "remote_connection",
+ "ring",
  "rope",
  "sandbox",
  "schemars 1.0.4",

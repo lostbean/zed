@@ -16096,6 +16096,171 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_devices_are_notified_when_a_thread_needs_the_user(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action, TestDevice};
+        use futures::AsyncReadExt as _;
+
+        const PHONE: &str = "https://push.example/phone";
+        const LAPTOP: &str = "https://push.example/laptop";
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let statuses = Arc::new(parking_lot::Mutex::new(Vec::<u16>::new()));
+        let http_client = http_client::FakeHttpClient::create({
+            let sent = sent.clone();
+            let statuses = statuses.clone();
+            move |request| {
+                let sent = sent.clone();
+                let status = statuses.lock().pop().unwrap_or(201);
+                async move {
+                    let endpoint = request.uri().to_string();
+                    let mut body = Vec::new();
+                    request.into_body().read_to_end(&mut body).await?;
+                    sent.lock().push((endpoint, body));
+                    Ok(http_client::Response::builder()
+                        .status(status)
+                        .body(Default::default())?)
+                }
+            }
+        });
+        cx.update(|_, cx| {
+            cx.set_http_client(http_client);
+            AgentSettings::override_global(
+                AgentSettings {
+                    remote_access: true,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let take_sent = || std::mem::take(&mut *sent.lock());
+        let settle = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        async fn subscribe(
+            id: &str,
+            endpoint: &str,
+            is_new: bool,
+            cx: &mut VisualTestContext,
+        ) -> Result<TestDevice> {
+            let device = TestDevice::new();
+            let action = Action::Subscribe {
+                device: id.into(),
+                subscription: device.subscription(endpoint),
+                is_new,
+            };
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await?;
+            Ok(device)
+        }
+
+        let connection = StubAgentConnection::new().with_agent_id("Test".into());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        let thread_id = active_thread_id(&panel, &cx).to_key_string();
+        let thread = panel.read_with(&cx, |panel, cx| {
+            let view = panel.active_conversation_view().expect("view").read(cx);
+            view.root_thread(cx).expect("thread")
+        });
+        let session_id = thread.read_with(&cx, |thread, _| thread.session_id().clone());
+
+        let phone = subscribe("phone", PHONE, true, &mut cx)
+            .await
+            .expect("subscribe");
+        let [(endpoint, first)] = take_sent().try_into().expect("a first notification");
+        assert_eq!(endpoint, PHONE);
+        assert_eq!(phone.open(&first)["title"], json!("Notifications are on"));
+        statuses.lock().push(403);
+        assert!(subscribe("other", LAPTOP, true, &mut cx).await.is_err());
+        assert!(
+            subscribe("other", "http://push.example/x", false, &mut cx)
+                .await
+                .is_err()
+        );
+        take_sent();
+
+        let phone = subscribe("phone", PHONE, false, &mut cx)
+            .await
+            .expect("subscribe");
+        send_message(&panel, &mut cx);
+        settle(&mut cx);
+        assert!(take_sent().is_empty(), "nothing happened yet");
+        let ask = |cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .request_tool_call_authorization(
+                        acp::ToolCall::new("call", "Delete the folder").into(),
+                        acp_thread::PermissionOptions::Flat(vec![acp_v2::PermissionOption::new(
+                            "yes",
+                            "Allow",
+                            acp_v2::PermissionOptionKind::AllowOnce,
+                        )]),
+                        acp_thread::AuthorizationKind::PermissionGrant,
+                        cx,
+                    )
+                    .expect("request")
+            })
+        };
+        let _outcome = ask(&mut cx);
+        settle(&mut cx);
+        let [(_, alert)] = take_sent().try_into().expect("one notification");
+        let alert = phone.open(&alert);
+        assert_eq!(alert["body"], json!("Needs your approval"));
+        assert_eq!(alert["thread"], json!(thread_id));
+        assert!(!alert.to_string().contains("Delete"), "{alert}");
+
+        subscribe("laptop", LAPTOP, false, &mut cx)
+            .await
+            .expect("subscribe");
+        let read = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| remote_access::note_reading("laptop".into(), thread_id.clone(), cx))
+        };
+        read(&mut cx);
+        thread
+            .update(&mut cx, |thread, cx| thread.cancel(cx))
+            .await
+            .expect("cancel");
+        settle(&mut cx);
+        assert!(take_sent().is_empty(), "the user stopped it");
+
+        // A device that keeps showing the thread needs no notification.
+        send_message(&panel, &mut cx);
+        read(&mut cx);
+        connection.end_turn(session_id.clone(), acp::StopReason::EndTurn);
+        settle(&mut cx);
+        read(&mut cx);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        let [(endpoint, _)] = take_sent().try_into().expect("one notification");
+        assert_eq!(endpoint, PHONE);
+
+        // It was put away right before the agent finished. The first try of the phone fails.
+        send_message(&panel, &mut cx);
+        read(&mut cx);
+        statuses.lock().push(503);
+        connection.end_turn(session_id.clone(), acp::StopReason::EndTurn);
+        for _ in 0..10 {
+            settle(&mut cx);
+        }
+        let mut endpoints = take_sent()
+            .into_iter()
+            .map(|(endpoint, _)| endpoint)
+            .collect::<Vec<_>>();
+        endpoints.sort();
+        assert_eq!(endpoints, [LAPTOP, PHONE, PHONE]);
+
+        // Devices that are gone aren't tried again.
+        for expected in [2, 0] {
+            statuses.lock().extend([410, 410]);
+            send_message(&panel, &mut cx);
+            connection.end_turn(session_id.clone(), acp::StopReason::EndTurn);
+            settle(&mut cx);
+            assert_eq!(take_sent().len(), expected);
+        }
+    }
+
+    #[gpui::test]
     async fn test_requests_can_be_answered_remotely(cx: &mut TestAppContext) {
         use crate::remote_access::{self, Action, Answer};
 

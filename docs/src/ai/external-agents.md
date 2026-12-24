@@ -259,6 +259,8 @@ The microphone button records a message, and moving bars show that it hears you.
 
 You can also attach photos and files, up to 32 MB each. On a computer, paste them or drop them onto the page. Photos are scaled down before they are sent. Agents that don't accept images get a link to the file, which Zed saves in your computer's temporary folder.
 
+The bell button turns on notifications for the device you are using. It then hears when a thread finishes, needs you, or stops because of a problem, even while the page is closed. On an iPhone or iPad, first choose **Share > Add to Home Screen** and open the page from there, where it asks for the access code again. A notification shows the title of the thread and what happened, but none of its messages. It is encrypted and travels through the push service of the browser, such as Apple's or Google's, so it also arrives without a connection to your computer. Opening the thread needs that connection. A device gets no notification about a thread that it is showing.
+
 Without a connection, the page still shows the threads you opened recently, which it keeps on the device. Messages you send wait there and go out once the page is open and connected again. Answers to permission requests never wait: they need a connection.
 
 ## Debugging {#debugging-agents}
