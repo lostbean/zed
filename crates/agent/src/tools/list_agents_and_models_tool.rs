@@ -22,6 +22,10 @@ use crate::{AgentTool, AvailableAgents, ThreadEnvironment, ToolCallEventStream, 
 /// again after a few seconds if you need them. Once it is `false`, calling again
 /// soon returns the same values.
 ///
+/// An entry with `pool_agents` is a pool of accounts of one provider. Pass its `id` as the
+/// `agent` of `create_thread` to let it pick the account with the most room left. The
+/// `usage` of its accounts is in their own entries.
+///
 /// Call this before either tool if you need to pick a specific agent or a
 /// non-default model (for example, to use a cheaper model for bulk work). If
 /// you're happy with the user's current defaults, you don't need to call this.

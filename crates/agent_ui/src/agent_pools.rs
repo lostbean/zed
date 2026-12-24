@@ -1,10 +1,11 @@
-use std::cmp::Ordering;
+use std::{cell::RefCell, cmp::Ordering, rc::Rc, time::Duration};
 
 use acp_thread::ProtocolErrorInfo;
 use agent_client_protocol::v2::schema as acp_v2;
 use chrono::{DateTime, Local, TimeDelta, Utc};
-use collections::{IndexMap, IndexSet};
-use gpui::{App, Entity, SharedString};
+use collections::{HashMap, IndexMap, IndexSet};
+use futures::StreamExt as _;
+use gpui::{App, Entity, FutureExt as _, Global, SharedString};
 use project::{AgentId, Project};
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, Settings};
@@ -12,12 +13,16 @@ use settings::{RegisterSetting, Settings};
 use crate::{
     Agent,
     account_usage::{self, AccountKey, AccountUsageStore, Allowance},
+    conversation_view::ConversationView,
     thread_family::ThreadFamilies,
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 
 /// Without this, an account whose reset is minutes away would win with almost nothing left.
 const MIN_TIME_UNTIL_RESET: TimeDelta = TimeDelta::hours(6);
+
+/// A thread that never starts must not lower its account's score forever.
+const MAX_TIME_TO_FIRST_TURN: Duration = Duration::from_secs(60);
 
 /// Accounts of one provider that share new threads between them, by the name of the pool.
 #[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
@@ -74,7 +79,7 @@ impl AgentChoice {
 }
 
 /// The pool that a thread was started from, if it can still be used.
-fn pool_of_thread(
+pub(crate) fn pool_of_thread(
     thread_id: ThreadId,
     project: &Entity<Project>,
     cx: &App,
@@ -117,17 +122,23 @@ pub(crate) fn accounts(pool: &str, project: &Entity<Project>, cx: &App) -> Vec<A
 pub(crate) enum PickReason {
     /// The user selected the pool.
     Selected,
+    /// The thread that created this one was started from the pool.
+    Parent,
+    /// An agent named the pool when it created the thread.
+    Named,
 }
 
 impl PickReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Selected => "selected",
+            Self::Parent => "parent",
+            Self::Named => "named",
         }
     }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        [Self::Selected]
+        [Self::Selected, Self::Parent, Self::Named]
             .into_iter()
             .find(|reason| reason.as_str() == text)
     }
@@ -355,6 +366,89 @@ pub(crate) fn account_name(account: &AgentId, project: &Entity<Project>, cx: &Ap
     agents
         .agent_display_name(account)
         .unwrap_or_else(|| account.0.clone())
+}
+
+/// Counts a thread that is about to start as running, so that picks made until then see it.
+pub(crate) struct Place {
+    account: AccountKey,
+    places: ReservedPlaces,
+}
+
+#[derive(Clone, Default)]
+struct ReservedPlaces(Rc<RefCell<HashMap<AccountKey, usize>>>);
+
+impl Global for ReservedPlaces {}
+
+impl Place {
+    pub(crate) fn reserve(account: AccountKey, cx: &mut App) -> Self {
+        let places = cx.default_global::<ReservedPlaces>().clone();
+        *places.0.borrow_mut().entry(account.clone()).or_default() += 1;
+        Self { account, places }
+    }
+
+    pub(crate) fn count(account: &AccountKey, cx: &App) -> usize {
+        cx.try_global::<ReservedPlaces>()
+            .and_then(|places| places.0.borrow().get(account).copied())
+            .unwrap_or_default()
+    }
+
+    /// Keeps the place until the thread counts as running itself, or won't start.
+    pub(crate) fn hold_until_first_turn(self, thread: &Entity<ConversationView>, cx: &mut App) {
+        let (sender, mut changes) = futures::channel::mpsc::unbounded();
+        let subscription = cx.observe(thread, move |_, _| {
+            sender.unbounded_send(()).ok();
+        });
+        let thread = thread.downgrade();
+        cx.spawn(async move |cx| {
+            let started = async {
+                while thread
+                    .read_with(cx, |thread, cx| thread.is_waiting_for_first_turn(cx))
+                    .unwrap_or(false)
+                {
+                    // This ends when the thread is closed.
+                    if changes.next().await.is_none() {
+                        break;
+                    }
+                }
+            };
+            let executor = cx.background_executor().clone();
+            if started
+                .with_timeout(MAX_TIME_TO_FIRST_TURN, &executor)
+                .await
+                .is_err()
+            {
+                log::warn!("A thread from a pool didn't start its first turn in time");
+            }
+            drop(subscription);
+            drop(self);
+        })
+        .detach();
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut places = self.places.0.borrow_mut();
+        if let Some(count) = places.get_mut(&self.account) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+/// What a thread that an agent creates will run on.
+pub(crate) struct ChosenAgent {
+    pub agent: Agent,
+    pub name: SharedString,
+    pub pick: Option<(PoolPick, Place)>,
+}
+
+impl ChosenAgent {
+    pub(crate) fn describe(&self) -> String {
+        match &self.pick {
+            Some((pick, _)) => format!("{} (from {})", self.name, pick.pool),
+            None => self.name.to_string(),
+        }
+    }
 }
 
 /// The name of a pool in the new-thread menu, with how many of its accounts can be used.

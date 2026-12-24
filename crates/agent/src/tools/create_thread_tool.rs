@@ -36,7 +36,11 @@ use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStr
 /// - If you don't know what agents or models are available, call `list_agents_and_models`.
 /// - For bulk / lightweight work (e.g., spawning many parallel threads), prefer a
 ///   cheaper / faster model over the default.
-/// - Leave `agent` and `model` unset to use the user's current defaults.
+/// - Leave `agent` unset to use what this thread uses: the pool that it was started
+///   from, or else its agent. Leave `model` unset to use the user's default.
+/// - `agent` also accepts the name of a pool. A pool shares the work between several
+///   accounts of one provider, and picks the account with the most room left. Prefer
+///   the pool over one of its agents, unless the user asks for that agent.
 ///
 /// ### Worktree support
 /// Set `use_new_worktree` to true to spawn the sibling inside a brand-new
@@ -70,7 +74,8 @@ pub struct CreateThreadToolInput {
     /// the current conversation's history.
     pub prompt: String,
 
-    /// Optional agent ID to use. Omit to use the user's currently selected agent.
+    /// Optional agent ID or pool name to use. Omit to use the pool that this thread was
+    /// started from, or else this thread's agent.
     /// Call `list_agents_and_models` if you need to see what's available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -108,6 +113,9 @@ pub enum CreateThreadToolOutput {
         thread_id: Option<String>,
         title: String,
         agent_id: String,
+        /// The pool that picked the agent, if one did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<String>,
         /// A non-fatal heads-up about the created thread (e.g., the project's
@@ -195,6 +203,7 @@ impl AgentTool for CreateThreadTool {
                     thread_id: Some(info.thread_id),
                     title: info.title.to_string(),
                     agent_id: info.agent_id,
+                    pool: info.pool,
                     model: info.model,
                     warning: info.warning,
                 }),
@@ -203,5 +212,24 @@ impl AgentTool for CreateThreadTool {
                 }),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn output_names_the_pool_only_if_there_is_one() {
+        for output in [
+            json!({ "title": "Child", "agent_id": "claude" }),
+            json!({ "title": "Child", "agent_id": "claude", "pool": "Claude Pool" }),
+        ] {
+            let parsed: CreateThreadToolOutput =
+                serde_json::from_value(output.clone()).expect("output");
+            assert!(matches!(parsed, CreateThreadToolOutput::Success { .. }));
+            assert_eq!(serde_json::to_value(parsed).expect("json"), output);
+        }
     }
 }

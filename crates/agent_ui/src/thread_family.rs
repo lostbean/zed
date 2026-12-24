@@ -19,6 +19,7 @@ use crate::{
     Agent, DEFAULT_THREAD_TITLE,
     account_usage::AccountKey,
     agent_panel::{AgentPanel, AgentPanelSiblingHost},
+    agent_pools::Place,
     conversation_view::{ConversationView, ThreadView},
     message_editor::SessionCapabilities,
     thread_metadata_store::{ThreadCreator, ThreadId, ThreadMetadataStore},
@@ -113,12 +114,12 @@ impl ThreadFamilies {
         }
     }
 
-    /// How many open threads are using the account right now, in any window.
+    /// How many threads are using the account right now, in any window, or will in a moment.
     pub(crate) fn running_threads(account: &AccountKey, cx: &App) -> usize {
         let Some(families) = cx.try_global::<Self>() else {
             return 0;
         };
-        families
+        let running = families
             .members
             .values()
             .filter(|member| {
@@ -130,7 +131,18 @@ impl ThreadFamilies {
                         )
                     })
             })
-            .count()
+            .count();
+        running + Place::count(account, cx)
+    }
+
+    /// What a thread that `caller` creates should follow.
+    pub(crate) fn thread_and_agent(
+        caller: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<(ThreadId, Agent)> {
+        let thread_id = Self::thread_for_session(caller, cx)?;
+        let member = cx.try_global::<Self>()?.members.get(&thread_id)?;
+        Some((thread_id, member.agent.clone()))
     }
 
     pub(crate) fn set_creator(
