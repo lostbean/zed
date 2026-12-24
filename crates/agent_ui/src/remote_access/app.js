@@ -14,6 +14,8 @@ const THREADS_KEY = "zed-threads";
 const CONVERSATION_KEY = "zed-conversation2-";
 const OLD_CONVERSATION_KEY = "zed-conversation-";
 const MAX_SAVED_CONVERSATIONS = 20;
+const CONVERSATION_DELAY = 1500;
+const FEED_DELAY = 4000;
 const TIMEOUT = 15000;
 // Zed answers only once the message reached the agent, which may have to start first.
 const SEND_TIMEOUT = 45000;
@@ -65,7 +67,9 @@ let nextSendAt = 0;
 let progress = null;
 let feedScroll = 0;
 let lastRendered = "";
+let lastRenderedFeed = "";
 let refreshTimer;
+let threadsLoadedAt = 0;
 // Answers that arrive after the user has moved on are dropped by comparing this.
 let visit = 0;
 let refreshCount = 0;
@@ -140,9 +144,10 @@ const unsentNotes = () => notes.map((note) => [note.thread, Boolean(note.error)]
 function renderFeed() {
   const projects = [...new Set(threads.map((thread) => thread.project).filter(Boolean))].sort();
   if (!projects.includes(project)) project = null;
-  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox(), unsentNotes()]);
-  if (state === lastRendered) return;
-  lastRendered = state;
+  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox(), unsentNotes(), threadId()]);
+  if (state === lastRenderedFeed) return;
+  lastRenderedFeed = state;
+  const focused = byId("feed").contains(document.activeElement) && document.activeElement.dataset.id;
 
   byId("projects").hidden = projects.length < 2;
   byId("projects").replaceChildren(
@@ -152,6 +157,7 @@ function renderFeed() {
       button.onclick = () => {
         project = name;
         scrollTo(0, 0);
+        byId("threads").scrollTop = 0;
         renderFeed();
       };
       return button;
@@ -162,6 +168,8 @@ function renderFeed() {
     .filter((thread) => !project || thread.project === project)
     .map((thread) => {
       const post = element("button", "post");
+      post.dataset.id = thread.id;
+      if (thread.id === threadId()) post.setAttribute("aria-current", "true");
       const meta = post.appendChild(element("div", "meta"));
       if (thread.project) meta.append(element("b", "", thread.project));
       meta.append(element("span", "", thread.agent), element("span", "", age(thread.updated_at)));
@@ -178,13 +186,14 @@ function renderFeed() {
       if (recording) post.append(element("p", `status ${recording[1] ? "failed" : ""}`, recording[1] ? "Recording not turned into text" : "Recording waiting to send"));
       post.disabled = !thread.can_open;
       post.onclick = () => {
-        feedScroll = scrollY;
+        if (!threadId()) feedScroll = scrollY;
         location.hash = thread.id;
       };
       return post;
     });
   if (!posts.length) posts.push(element("p", "empty", "No threads yet. Start one in Zed and it will show up here."));
   byId("feed").replaceChildren(...posts);
+  if (focused) posts.find((post) => post.dataset.id === focused)?.focus({ preventScroll: true });
 }
 
 // Its content is only loaded once it is opened, to keep the updates small.
@@ -556,7 +565,7 @@ const outbox = () => read(OUTBOX_KEY, []);
 function updateOutbox(change) {
   const isSaved = save(OUTBOX_KEY, change(outbox()));
   if (threadId()) renderConversation();
-  else renderFeed();
+  if (!byId("threads").hidden) renderFeed();
   return isSaved;
 }
 
@@ -646,6 +655,13 @@ function mergeConversation(id, reply) {
   for (const key of savedConversations().slice(MAX_SAVED_CONVERSATIONS)) localStorage.removeItem(key);
 }
 
+function mergeThreads(reply) {
+  threads = reply.threads;
+  threadsSavedAt = threadsLoadedAt = Date.now();
+  save(THREADS_KEY, { threads, savedAt: threadsSavedAt });
+  renderFeed();
+}
+
 async function refresh() {
   clearTimeout(refreshTimer);
   if (document.hidden || !localStorage.getItem(CODE_KEY)) return;
@@ -666,15 +682,17 @@ async function refresh() {
         const details = isRunning && node.querySelector("details[open]");
         if (details) details.load();
       }
+      if (isWide.matches && Date.now() - threadsLoadedAt >= FEED_DELAY) {
+        const reply = await request("/threads");
+        if (isOutdated()) return;
+        mergeThreads(reply);
+      }
     } else {
       const reply = await request("/threads");
       if (isOutdated()) return;
       setConnected(true);
-      threads = reply.threads;
-      threadsSavedAt = Date.now();
-      save(THREADS_KEY, { threads, savedAt: threadsSavedAt });
       notice("");
-      renderFeed();
+      mergeThreads(reply);
     }
     if (Date.now() >= nextSendAt && outbox().some((message) => !message.error)) flush();
     sendNotes();
@@ -695,7 +713,7 @@ async function refresh() {
     }
   }
   clearTimeout(refreshTimer);
-  const delay = id ? 1500 : 4000;
+  const delay = id ? CONVERSATION_DELAY : FEED_DELAY;
   refreshTimer = setTimeout(refresh, Math.min(delay * 2 ** Math.min(failures, 5), failures ? MAX_RETRY_DELAY : delay));
 }
 
@@ -714,36 +732,39 @@ function show() {
     else discardRecording();
   }
   visit++;
-  lastRendered = "";
+  lastRendered = lastRenderedFeed = "";
   shownEntries.clear();
   const isPaired = Boolean(localStorage.getItem(CODE_KEY));
   const id = threadId();
   byId("pair").hidden = isPaired;
-  byId("feed").hidden = !isPaired || Boolean(id);
-  byId("projects").hidden = true;
-  byId("conversation").hidden = byId("reply").hidden = byId("back").hidden = !isPaired || !id;
+  document.body.classList.toggle("is-paired", isPaired);
+  byId("threads").hidden = !isPaired || (Boolean(id) && !isWide.matches);
+  byId("nothing-open").hidden = !isPaired || Boolean(id) || !isWide.matches;
+  byId("conversation").hidden = byId("reply").hidden = !isPaired || !id;
+  byId("back").hidden = !isPaired || !id || isWide.matches;
   byId("stop").hidden = true;
   byId("more").hidden = !isPaired || !id;
   byId("overview").textContent = "Details";
   closeDetails();
   byId("title").className = id ? "title" : "";
-  byId("title").textContent = (id && threads.find((thread) => thread.id === id)?.title) || "Threads";
+  byId("title").textContent = (id && threads.find((thread) => thread.id === id)?.title) || (isPaired && isWide.matches ? "" : "Threads");
   notice("");
   conversation = null;
   renderRequests([]);
   if (!isPaired) return;
+  if (threads.length) renderFeed();
+  else byId("feed").replaceChildren(element("p", "empty", "Loading…"));
   if (id) {
+    // First, because it changes the width of the conversation.
+    if (isRoomy.matches && read(DETAILS_KEY, true)) openDetails();
     conversation = loadConversation(id);
     if (conversation.thread) renderConversation();
     else byId("conversation").replaceChildren(element("p", "empty", "Opening…"));
     byId("message").value = drafts[id] ?? "";
     renderAttachments();
     renderNotes();
-  } else if (threads.length) {
-    renderFeed();
-    scrollTo(0, feedScroll);
   } else {
-    byId("feed").replaceChildren(element("p", "empty", "Loading…"));
+    scrollTo(0, feedScroll);
   }
   refresh();
 }
@@ -814,13 +835,47 @@ byId("discard").onclick = () => {
   if (!isLong || confirm("Discard this recording?")) discardRecording();
 };
 
-byId("more").onclick = openDetails;
-byId("close-details").onclick = closeDetails;
+byId("more").onclick = toggleDetails;
+byId("close-details").onclick = toggleDetails;
 byId("details").onclose = () => clearTimeout(controlsTimer);
 byId("details").onclick = (event) => {
   // Only the area around the sheet belongs to the dialog itself.
-  if (event.target === byId("details")) closeDetails();
+  if (event.target === byId("details") && !isRoomy.matches) closeDetails();
 };
+
+byId("message").onkeydown = (event) => {
+  if (event.key === "Escape") byId("message").blur();
+  // An on-screen keyboard has no other way to start a new line.
+  const hasKeyboard = matchMedia("(hover: hover) and (pointer: fine)").matches;
+  const isSend = event.metaKey || event.ctrlKey || (hasKeyboard && !event.shiftKey && !event.altKey);
+  if (event.key !== "Enter" || event.isComposing || !isSend) return;
+  event.preventDefault();
+  byId("compose").requestSubmit();
+};
+
+function openNeighbor(step) {
+  const posts = [...byId("feed").querySelectorAll(".post:enabled")];
+  const position = posts.findIndex((post) => post.dataset.id === threadId());
+  const post = position < 0 ? posts[0] : posts[position + step];
+  if (!post) return;
+  location.hash = post.dataset.id;
+  post.scrollIntoView({ block: "nearest" });
+}
+
+const SHORTCUTS = {
+  j: () => openNeighbor(1),
+  k: () => openNeighbor(-1),
+  "/": () => byId("message").focus(),
+  d: () => toggleDetails(),
+};
+addEventListener("keydown", (event) => {
+  if (!isWide.matches || !localStorage.getItem(CODE_KEY) || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target.closest?.("input, select, textarea") || document.querySelector("dialog:modal")) return;
+  if (!Object.hasOwn(SHORTCUTS, event.key) || (!threadId() && "/d".includes(event.key))) return;
+  event.preventDefault();
+  SHORTCUTS[event.key]();
+});
+for (const width of [isWide, isRoomy]) width.addEventListener("change", show);
 
 byId("back").onclick = () => {
   location.hash = "";

@@ -9,6 +9,11 @@ const SETTING_TIMEOUT = 45000;
 const CHECK_LABELS = { running: "Checks running", passed: "Checks passed", failed: "Checks failed" };
 const PLAN_LABELS = { done: "Done", running: "In progress", pending: "To do", stopped: "Cancelled" };
 
+const DETAILS_KEY = "zed-details";
+// Wide enough for the threads beside the conversation, and for the details as well.
+const isWide = matchMedia("(min-width: 64rem)");
+const isRoomy = matchMedia("(min-width: 80rem)");
+
 let controlsTimer;
 let isChangingSetting = false;
 let settingProblem = "";
@@ -242,11 +247,26 @@ function openDetails() {
   controlsProblem("");
   byId("controls-loading").hidden = false;
   byId("controls-loading").textContent = "Loading…";
-  byId("details").showModal();
+  if (isRoomy.matches) {
+    const focused = document.activeElement;
+    document.body.classList.add("has-details");
+    byId("details").show();
+    // Opening it takes the focus, but nobody asked to go there.
+    if (focused && focused !== document.body) focused.focus({ preventScroll: true });
+    else document.activeElement?.blur();
+  } else byId("details").showModal();
   loadControls();
 }
 
 function closeDetails() {
   clearTimeout(controlsTimer);
+  document.body.classList.remove("has-details");
   if (byId("details").open) byId("details").close();
+}
+
+function toggleDetails() {
+  const isOpen = byId("details").open;
+  if (isRoomy.matches) save(DETAILS_KEY, !isOpen);
+  if (isOpen) closeDetails();
+  else openDetails();
 }
