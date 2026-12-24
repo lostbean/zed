@@ -216,7 +216,7 @@ async function loadControls() {
   const count = ++controlsCount;
   const isOutdated = () => count !== controlsCount || id !== threadId() || !byId("details").open;
   let isLoaded = false;
-  if (!document.hidden && !isChangingSetting) {
+  if (!document.hidden && !isChangingSetting && !isOpening) {
     try {
       const reply = await request(`/threads/${id}/controls`);
       if (isOutdated()) return false;

@@ -5,9 +5,11 @@
 mod content;
 pub(crate) mod controls;
 mod new_thread;
+mod projects;
 mod requests;
 mod uploads;
 
+pub(crate) use new_thread::ProjectTarget;
 pub(crate) use requests::Answer;
 pub(crate) use uploads::Attachment;
 use uploads::File;
@@ -31,6 +33,7 @@ use settings::{Settings as _, SettingsStore};
 use std::{
     hash::{DefaultHasher, Hash as _, Hasher as _},
     io::Read as _,
+    path::PathBuf,
     sync::Arc,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -204,8 +207,10 @@ pub(crate) enum Action {
     },
     /// The projects and agents that a new thread can use.
     ListNewThreadChoices,
+    /// The folders in a folder, or in the user's home folder.
+    ListFolders(Option<PathBuf>),
     StartThread {
-        project: String,
+        project: ProjectTarget,
         agent: String,
     },
     WithdrawQueuedMessage {
@@ -369,7 +374,7 @@ fn route(request: &mut Request, access_code: &str) -> Route {
         (Method::Post, ["api", "threads"]) => {
             #[derive(Deserialize)]
             struct Body {
-                project: String,
+                project: ProjectTarget,
                 agent: String,
             }
             match read_body::<Body>(request) {
@@ -381,6 +386,11 @@ fn route(request: &mut Request, access_code: &str) -> Route {
             }
         }
         (Method::Get, ["api", "new-thread"]) => Route::Call(Action::ListNewThreadChoices),
+        (Method::Get, ["api", "folders"]) => Route::Call(Action::ListFolders(
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "path")
+                .map(|(_, path)| PathBuf::from(path.into_owned())),
+        )),
         (Method::Post, ["api", "threads", id, "queued", message_id, "withdraw"]) => {
             Route::Call(Action::WithdrawQueuedMessage {
                 thread_id: id.to_string(),
@@ -602,9 +612,17 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             Ok(serde_json::json!({ "threads": threads }))
         }
         Action::ReadThread { thread_id, known } => {
-            let conversation =
-                cx.update(|cx| read_thread(find_thread(&thread_id, cx)?, &known, cx))?;
-            Ok(serde_json::to_value(conversation)?)
+            cx.update(|cx| {
+                let thread_id = find_thread(&thread_id, cx)?;
+                if let Some(opening) = projects::open_thread(thread_id, cx)? {
+                    if let Some(Err(error)) = opening.peek() {
+                        bail!("{error}");
+                    }
+                    // This can take longer than the page waits for an answer.
+                    return Ok(serde_json::json!({ "is_opening": true }));
+                }
+                Ok(serde_json::to_value(read_thread(thread_id, &known, cx)?)?)
+            })
         }
         Action::SendMessage {
             thread_id,
@@ -639,11 +657,14 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             Ok(serde_json::json!({}))
         }
         Action::ListNewThreadChoices => {
-            let projects = cx.update(|cx| new_thread::choices(cx));
+            let projects = new_thread::choices(cx).await?;
             Ok(serde_json::json!({ "projects": projects }))
         }
+        Action::ListFolders(path) => Ok(serde_json::to_value(
+            projects::list_folders(path, cx).await?,
+        )?),
         Action::StartThread { project, agent } => {
-            let thread_id = new_thread::start(&project, &agent, cx).await?;
+            let thread_id = new_thread::start(project, &agent, cx).await?;
             Ok(serde_json::json!({ "thread": thread_id.to_key_string() }))
         }
         Action::WithdrawQueuedMessage {
@@ -792,9 +813,13 @@ fn send_message_once(
     files: Vec<File>,
     cx: &mut App,
 ) -> Sending {
-    let send = find_openable_thread(&thread_id, cx).map(|thread_id| {
+    let send = find_thread(&thread_id, cx).and_then(|thread_id| {
+        let opening = projects::open_thread(thread_id, cx)?;
         let files = uploads::save(files, cx);
-        cx.spawn(async move |cx| {
+        Ok(cx.spawn(async move |cx| {
+            if let Some(opening) = opening {
+                opening.await.map_err(|error| anyhow!("{error}"))?;
+            }
             let files = files.await?;
             let ids = files.iter().map(|file| file.id.clone()).collect::<Vec<_>>();
             cx.update(|cx| {
@@ -807,7 +832,7 @@ fn send_message_once(
             .await?;
             cx.update(|cx| uploads::forget(&ids, cx));
             anyhow::Ok(())
-        })
+        }))
     });
     let sending = cx
         .spawn({
@@ -850,7 +875,7 @@ struct ThreadSummary {
     status: ManagedThreadStatus,
     updated_at: DateTime<Utc>,
     preview: Option<String>,
-    /// False when no open window has the thread's project.
+    /// False when only the user can open the thread's project.
     can_open: bool,
 }
 
@@ -907,13 +932,7 @@ fn summarize(metadata: &ThreadMetadata, cx: &App) -> ThreadSummary {
             .display_title(metadata)
             .to_string(),
         agent: metadata.agent_id.to_string(),
-        project: metadata
-            .main_worktree_paths()
-            .paths()
-            .iter()
-            .filter_map(|path| Some(path.file_name()?.to_string_lossy()))
-            .collect::<Vec<_>>()
-            .join(", "),
+        project: projects::name(metadata.main_worktree_paths().paths()),
         status: match view {
             Some(view) if !view.pending_requests(cx).is_empty() => {
                 ManagedThreadStatus::WaitingForInput
@@ -925,7 +944,9 @@ fn summarize(metadata: &ThreadMetadata, cx: &App) -> ThreadSummary {
         preview: view
             .and_then(|view| view.last_agent_response(cx))
             .map(|response| truncate_and_trailoff(response.trim(), MAX_PREVIEW_CHARS)),
-        can_open: view.is_some() || ThreadFamilies::can_open(metadata.thread_id, cx),
+        can_open: view.is_some()
+            || ThreadFamilies::can_open(metadata.thread_id, cx)
+            || projects::can_open(metadata),
     }
 }
 
@@ -944,21 +965,11 @@ fn find_open_view(thread_id: &str, cx: &App) -> Result<(ThreadId, Entity<Convers
     Ok((thread_id, view))
 }
 
-fn find_openable_thread(thread_id: &str, cx: &App) -> Result<ThreadId> {
-    let thread_id = find_thread(thread_id, cx)?;
-    if thread_family::open_view(thread_id, cx).is_none() && !ThreadFamilies::can_open(thread_id, cx)
-    {
-        bail!("Open this thread's project in Zed on your computer first.");
-    }
-    Ok(thread_id)
-}
-
 fn read_thread(
     thread_id: ThreadId,
     known: &HashMap<usize, String>,
     cx: &mut App,
 ) -> Result<Conversation> {
-    let thread_id = find_openable_thread(&thread_id.to_key_string(), cx)?;
     let view = thread_family::open_or_reopen(thread_id, cx)?;
     let store = ThreadMetadataStore::global(cx).read(cx);
     let metadata = store
