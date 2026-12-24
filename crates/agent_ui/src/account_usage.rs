@@ -573,7 +573,10 @@ impl AccountUsageDb {
         now: DateTime<Utc>,
     ) -> impl Future<Output = ()> {
         self.write(move |connection| {
-            let account = (key.agent_id.0.to_string(), remote_identity_text(&key));
+            let account = (
+                key.agent_id.0.to_string(),
+                remote_identity_text(key.remote.as_ref()),
+            );
             for week in weeks {
                 Self::save_week(connection, &account, login.as_ref(), &week, now).log_err();
             }
@@ -695,8 +698,9 @@ impl AccountUsageDb {
     }
 }
 
-fn remote_identity_text(key: &AccountKey) -> String {
-    match &key.remote {
+/// Tells hosts apart in saved data. Empty for this computer.
+pub(crate) fn remote_identity_text(remote: Option<&RemoteConnectionIdentity>) -> String {
+    match remote {
         None => String::new(),
         Some(RemoteConnectionIdentity::Ssh {
             host,

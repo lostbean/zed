@@ -1,14 +1,20 @@
-use std::{cell::RefCell, cmp::Ordering, rc::Rc, time::Duration};
+use std::{cell::RefCell, cmp::Ordering, rc::Rc, sync::Arc, time::Duration};
 
 use acp_thread::ProtocolErrorInfo;
 use agent_client_protocol::v2::schema as acp_v2;
+use anyhow::Result;
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use collections::{HashMap, IndexMap, IndexSet};
-use futures::StreamExt as _;
+use fs::Fs;
+use futures::{StreamExt as _, channel::oneshot};
 use gpui::{App, Entity, FutureExt as _, Global, SharedString};
+use itertools::Itertools as _;
 use project::{AgentId, Project};
 use serde::{Deserialize, Serialize};
-use settings::{RegisterSetting, Settings};
+use settings::{
+    ProjectAgentContent, RegisterSetting, Settings, update_settings_file_with_completion,
+};
+use util::path_list::PathList;
 
 use crate::{
     Agent,
@@ -28,6 +34,14 @@ const MAX_TIME_TO_FIRST_TURN: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, Default, PartialEq, RegisterSetting)]
 pub(crate) struct AgentPoolsSettings {
     pools: IndexMap<SharedString, IndexSet<AgentId>>,
+    project_agents: Vec<ProjectAgent>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ProjectAgent {
+    paths: PathList,
+    host: String,
+    agent: SharedString,
 }
 
 impl Settings for AgentPoolsSettings {
@@ -55,8 +69,26 @@ impl Settings for AgentPoolsSettings {
         pools.sort_by_cached_key(|(name, _)| name.to_lowercase());
         Self {
             pools: pools.into_iter().collect(),
+            project_agents: content
+                .project_agents
+                .iter()
+                .flatten()
+                .filter_map(|entry| {
+                    let (paths, host) = project_of_entry(entry)?;
+                    Some(ProjectAgent {
+                        paths,
+                        host,
+                        agent: entry.agent.clone()?.into(),
+                    })
+                })
+                .collect(),
         }
     }
+}
+
+fn project_of_entry(entry: &ProjectAgentContent) -> Option<(PathList, String)> {
+    let paths = PathList::new(entry.paths.as_ref()?);
+    Some((paths, entry.host.clone().unwrap_or_default()))
 }
 
 /// What a new thread was started from.
@@ -76,6 +108,116 @@ impl AgentChoice {
     ) -> Self {
         pool_of_thread(thread_id, project, cx).map_or(Self::Agent(agent), Self::Pool)
     }
+
+    /// The agent or pool with this name, if the project can use it.
+    pub(crate) fn named(name: &str, project: &Entity<Project>, cx: &App) -> Option<Self> {
+        if name == agent::ZED_AGENT_ID.as_ref() {
+            return Some(Self::Agent(Agent::NativeAgent));
+        }
+        let agents = project.read(cx).agent_server_store().read(cx);
+        if let Some(id) = agents.external_agents().find(|id| id.0.as_ref() == name) {
+            return Some(Self::Agent(Agent::Custom { id: id.clone() }));
+        }
+        (!accounts(name, project, cx).is_empty()).then(|| Self::Pool(name.to_string().into()))
+    }
+
+    /// Every agent and pool that new threads in the project can start from.
+    pub(crate) fn all(project: &Entity<Project>, cx: &App) -> Vec<Self> {
+        let pools = pool_names(project, cx)
+            .into_iter()
+            .filter(|pool| !accounts(pool, project, cx).is_empty())
+            .map(Self::Pool);
+        let agents = project.read(cx).agent_server_store().read(cx);
+        let external = agents
+            .external_agents()
+            .cloned()
+            .sorted_by_cached_key(|id| account_name(id, project, cx).to_lowercase())
+            .map(|id| Self::Agent(Agent::Custom { id }));
+        std::iter::once(Self::Agent(Agent::NativeAgent))
+            .chain(pools)
+            .chain(external)
+            .collect()
+    }
+
+    pub(crate) fn label(&self, project: &Entity<Project>, cx: &App) -> SharedString {
+        match self {
+            Self::Agent(agent) => account_name(&agent.id(), project, cx),
+            Self::Pool(pool) => pool.clone(),
+        }
+    }
+
+    fn setting(&self) -> String {
+        match self {
+            Self::Agent(agent) => agent.id().0.to_string(),
+            Self::Pool(pool) => pool.to_string(),
+        }
+    }
+}
+
+/// What new threads in the project start from. `None` when nothing was chosen for it, or when the
+/// chosen agent or pool can't be used.
+pub(crate) fn project_default(project: &Entity<Project>, cx: &App) -> Option<AgentChoice> {
+    if project.read(cx).is_via_collab() {
+        return None;
+    }
+    let settings = AgentPoolsSettings::get_global(cx);
+    if settings.project_agents.is_empty() {
+        return None;
+    }
+    let (paths, host) = project_identity(project, cx);
+    let entry = settings
+        .project_agents
+        .iter()
+        .find(|entry| entry.paths == paths && entry.host == host)?;
+    AgentChoice::named(&entry.agent, project, cx)
+}
+
+/// Whether the project can have a default, which takes an agent to choose besides Zed's own.
+pub(crate) fn can_have_default(project: &Entity<Project>, cx: &App) -> bool {
+    let project = project.read(cx);
+    let agents = project.agent_server_store().read(cx);
+    !project.is_via_collab() && agents.external_agents().next().is_some()
+}
+
+/// All worktrees of a repository count as one project.
+fn project_identity(project: &Entity<Project>, cx: &App) -> (PathList, String) {
+    let project = project.read(cx);
+    let host = project.remote_connection_identity(cx);
+    (
+        project.project_group_key(cx).path_list().clone(),
+        account_usage::remote_identity_text(host.as_ref()),
+    )
+}
+
+pub(crate) fn save_project_default(
+    choice: &AgentChoice,
+    project: &Entity<Project>,
+    fs: Arc<dyn Fs>,
+    cx: &App,
+) -> oneshot::Receiver<Result<()>> {
+    let identity = project_identity(project, cx);
+    let agent = choice.setting();
+    update_settings_file_with_completion(fs, cx, move |content, _| {
+        let entries = content.project_agents.get_or_insert_default();
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| project_of_entry(entry).as_ref() == Some(&identity))
+        {
+            entry.agent = Some(agent);
+            return;
+        }
+        let (paths, host) = identity;
+        entries.push(ProjectAgentContent {
+            paths: Some(
+                paths
+                    .ordered_paths()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+            ),
+            host: (!host.is_empty()).then_some(host),
+            agent: Some(agent),
+        });
+    })
 }
 
 /// The pool that a thread was started from, if it can still be used.
@@ -122,6 +264,8 @@ pub(crate) fn accounts(pool: &str, project: &Entity<Project>, cx: &App) -> Vec<A
 pub(crate) enum PickReason {
     /// The user selected the pool.
     Selected,
+    /// The pool is the project's default.
+    ProjectDefault,
     /// The thread that created this one was started from the pool.
     Parent,
     /// An agent named the pool when it created the thread.
@@ -132,15 +276,21 @@ impl PickReason {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Selected => "selected",
+            Self::ProjectDefault => "project_default",
             Self::Parent => "parent",
             Self::Named => "named",
         }
     }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        [Self::Selected, Self::Parent, Self::Named]
-            .into_iter()
-            .find(|reason| reason.as_str() == text)
+        [
+            Self::Selected,
+            Self::ProjectDefault,
+            Self::Parent,
+            Self::Named,
+        ]
+        .into_iter()
+        .find(|reason| reason.as_str() == text)
     }
 }
 
