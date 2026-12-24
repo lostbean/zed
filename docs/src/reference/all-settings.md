@@ -7195,6 +7195,47 @@ The [MCP documentation](../ai/mcp.md#as-custom-servers) covers authentication an
 Stdio and HTTP servers can override this with their own `timeout`.
 Timeouts are capped at `600` seconds.
 
+## Agent Pools {#agent-pools}
+
+- Description: Pools of [external agents](../ai/external-agents.md#agent-pools), by name. Each agent should be signed in to another account of the same provider. A thread started from a pool uses the agent with the most weekly allowance left per day until its reset.
+- Setting: `agent_pools`
+- Default: `{}`
+
+The agents are named as in [`agent_servers`](#agent-servers). A pool can't have the name of an agent.
+
+```json [settings]
+{
+  "agent_pools": {
+    "Claude Pool": {
+      "agents": ["claude-personal", "claude-work"]
+    }
+  }
+}
+```
+
+## Project Agents {#project-agents}
+
+- Description: The agent or [agent pool](#agent-pools) that new threads start from, by project.
+- Setting: `project_agents`
+- Default: `[]`
+
+Zed adds an entry when you [choose an agent for a project](../ai/external-agents.md#project-default).
+
+```json [settings]
+{
+  "project_agents": [
+    {
+      "paths": ["/home/user/code/zed"],
+      "agent": "Claude Pool"
+    }
+  ]
+}
+```
+
+- `paths`: The folders of the project, in any order. For Git worktrees, the folder of the main one.
+- `agent`: The name of an external agent or an agent pool, or `Zed Agent`.
+- `host`: The host of a remote project, in the form that Zed saves. Leave it out for local projects.
+
 ## Agent Servers {#agent-servers}
 
 - Description: [External agents](../ai/external-agents.md) available in the Agent Panel, keyed by agent ID.

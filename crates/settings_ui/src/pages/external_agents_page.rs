@@ -10,16 +10,17 @@ use gpui::{
 use itertools::Itertools as _;
 use project::agent_server_store::{AgentId, AgentServerStore, ExternalAgentSource};
 use settings::{
-    AgentConfigOptionValue, CustomAgentServerSettings, SettingsStore, update_settings_file,
+    AgentConfigOptionValue, CustomAgentServerSettings, SettingsContent, SettingsStore,
+    update_settings_file,
 };
 use ui::{
-    AiSettingItem, AiSettingItemSource, AiSettingItemStatus, ContextMenu, ContextMenuEntry,
-    Divider, PopoverMenu, Tooltip, prelude::*,
+    AiSettingItem, AiSettingItemSource, AiSettingItemStatus, Checkbox, ContextMenu,
+    ContextMenuEntry, Divider, PopoverMenu, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, Workspace, create_and_open_local_file};
 
-use crate::SettingsWindow;
+use crate::{AgentPoolForm, AgentPoolFormAgent, SettingsWindow};
 
 pub(crate) fn render_external_agents_page(
     settings_window: &SettingsWindow,
@@ -55,6 +56,7 @@ pub(crate) fn render_external_agents_page(
                 .color(Color::Muted),
         )
         .child(agent_list)
+        .children(render_pool_section(agent_server_store.as_ref(), cx))
         .into_any_element()
 }
 
@@ -278,6 +280,7 @@ pub(crate) fn render_add_agent_popover(
         .anchor(gpui::Anchor::TopRight)
         .menu(move |window, cx| {
             let settings_window = settings_window.clone();
+            let pool_settings_window = settings_window.clone();
             Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
                 menu.entry("Install from Registry", None, move |_window, cx| {
                     if let Some(original_window) = original_window {
@@ -294,6 +297,13 @@ pub(crate) fn render_add_agent_popover(
                     settings_window
                         .update(cx, |this, cx| {
                             open_custom_agent_form(this, None, window, cx);
+                        })
+                        .log_err();
+                })
+                .entry("Add Agent Pool", None, move |window, cx| {
+                    pool_settings_window
+                        .update(cx, |this, cx| {
+                            open_pool_form(this, None, window, cx);
                         })
                         .log_err();
                 })
@@ -662,9 +672,32 @@ fn render_form_actions(
     form: &CustomAgentForm,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
-) -> impl IntoElement {
-    let cancel_handle = form.cancel_focus_handle.clone().tab_index(0).tab_stop(true);
-    let save_handle = form.save_focus_handle.clone().tab_index(0).tab_stop(true);
+) -> impl IntoElement + use<> {
+    render_cancel_and_save(
+        "custom-agent-form",
+        &form.cancel_focus_handle,
+        &form.save_focus_handle,
+        |this, window, cx| {
+            this.custom_agent_form = None;
+            this.pop_sub_page(window, cx);
+        },
+        save_custom_agent_form,
+        window,
+        cx,
+    )
+}
+
+fn render_cancel_and_save(
+    id: &str,
+    cancel_handle: &FocusHandle,
+    save_handle: &FocusHandle,
+    cancel: fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>),
+    save: fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>),
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement + use<> {
+    let cancel_handle = cancel_handle.clone().tab_index(0).tab_stop(true);
+    let save_handle = save_handle.clone().tab_index(0).tab_stop(true);
     let cancel_border = focus_ring_color(&cancel_handle, window, cx);
     let save_border = focus_ring_color(&save_handle, window, cx);
 
@@ -679,12 +712,11 @@ fn render_form_actions(
                 .border_1()
                 .border_color(cancel_border)
                 .child(
-                    Button::new("custom-agent-form-cancel", "Cancel")
+                    Button::new(format!("{id}-cancel"), "Cancel")
                         .style(ButtonStyle::Subtle)
                         .track_focus(&cancel_handle)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.custom_agent_form = None;
-                            this.pop_sub_page(window, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cancel(this, window, cx);
                         })),
                 ),
         )
@@ -694,11 +726,11 @@ fn render_form_actions(
                 .border_1()
                 .border_color(save_border)
                 .child(
-                    Button::new("custom-agent-form-save", "Save")
+                    Button::new(format!("{id}-save"), "Save")
                         .style(ButtonStyle::Filled)
                         .track_focus(&save_handle)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            save_custom_agent_form(this, window, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            save(this, window, cx);
                         })),
                 ),
         )
@@ -868,6 +900,365 @@ fn collect_kv(
     Ok(map)
 }
 
+// === Agent pools ===
+
+/// The pools in the user's settings, each with its agents, sorted by name.
+fn configured_pools(cx: &App) -> Vec<(String, Vec<String>)> {
+    SettingsStore::global(cx)
+        .get_content_for_file(settings::SettingsFile::User)
+        .and_then(|content| content.agent_pools.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|(name, pool)| (name.clone(), pool.agents.clone().unwrap_or_default()))
+        .sorted_unstable_by_key(|(name, _)| name.to_lowercase())
+        .collect()
+}
+
+fn agent_label(id: &str, store: Option<&Entity<AgentServerStore>>, cx: &App) -> SharedString {
+    store
+        .and_then(|store| {
+            store
+                .read(cx)
+                .agent_display_name(&AgentId(id.to_string().into()))
+        })
+        .unwrap_or_else(|| id.to_string().into())
+}
+
+/// The external agents of the active project, or those in the settings without one.
+fn known_agents(store: Option<&Entity<AgentServerStore>>, cx: &App) -> Vec<String> {
+    if let Some(store) = store {
+        let agents = collect_agents(store, cx);
+        return agents
+            .into_iter()
+            .map(|(id, ..)| id.0.to_string())
+            .collect();
+    }
+    SettingsStore::global(cx)
+        .get_content_for_file(settings::SettingsFile::User)
+        .and_then(|content| content.agent_servers.as_ref())
+        .into_iter()
+        .flat_map(|agents| agents.keys().cloned())
+        .sorted_unstable_by_key(|id| id.to_lowercase())
+        .collect()
+}
+
+fn render_pool_section(
+    store: Option<&Entity<AgentServerStore>>,
+    cx: &mut Context<SettingsWindow>,
+) -> Option<AnyElement> {
+    let pools = configured_pools(cx);
+    if pools.is_empty() {
+        return None;
+    }
+    let rows = pools
+        .into_iter()
+        .map(|(name, agents)| {
+            let agents = agents
+                .iter()
+                .map(|id| agent_label(id, store, cx))
+                .join(", ");
+            render_pool(name, agents, cx).into_any_element()
+        })
+        .collect::<Vec<_>>();
+    Some(
+        v_flex()
+            .w_full()
+            .pt_6()
+            .child(Label::new("Agent Pools"))
+            .child(
+                Label::new(
+                    "Each new thread runs on the account with the most weekly allowance left \
+                     per day.",
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .pt_2()
+                    .gap_1()
+                    .children(itertools::intersperse_with(rows, || {
+                        Divider::horizontal().into_any_element()
+                    })),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_pool(
+    name: String,
+    agents: String,
+    cx: &mut Context<SettingsWindow>,
+) -> impl IntoElement + use<> {
+    let edit_button = IconButton::new(format!("configure-pool-{name}"), IconName::Settings)
+        .icon_color(Color::Muted)
+        .icon_size(IconSize::Small)
+        .size(ButtonSize::Medium)
+        .tab_index(0isize)
+        .tooltip(Tooltip::text("Configure Agent Pool"))
+        .on_click(cx.listener({
+            let name = name.clone();
+            move |this, _, window, cx| open_pool_form(this, Some(name.clone()), window, cx)
+        }));
+    let remove_button = IconButton::new(format!("remove-pool-{name}"), IconName::Trash)
+        .icon_color(Color::Muted)
+        .icon_size(IconSize::Small)
+        .size(ButtonSize::Medium)
+        .tab_index(0isize)
+        .tooltip(Tooltip::text("Remove Agent Pool"))
+        .on_click({
+            let name = name.clone();
+            move |_, _, cx| remove_pool(name.clone(), cx)
+        });
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .justify_between()
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::Split)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new(name))
+                .child(
+                    Label::new(agents)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .child(edit_button)
+                .child(remove_button),
+        )
+}
+
+fn remove_pool(name: String, cx: &mut App) {
+    let fs = <dyn fs::Fs>::global(cx);
+    update_settings_file(fs, cx, move |settings, _| {
+        if let Some(pools) = settings.agent_pools.as_mut() {
+            pools.remove(&name);
+        }
+    });
+}
+
+fn open_pool_form(
+    settings_window: &mut SettingsWindow,
+    original_name: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    let store = get_agent_server_store(settings_window, cx);
+    let selected = configured_pools(cx)
+        .into_iter()
+        .find(|(name, _)| Some(name) == original_name.as_ref())
+        .map(|(_, agents)| agents)
+        .unwrap_or_default();
+    // Agents of the pool come first and in its order. They may belong to another project, so they
+    // are listed even if this one doesn't have them.
+    let agents = selected
+        .iter()
+        .cloned()
+        .chain(known_agents(store.as_ref(), cx))
+        .unique()
+        .map(|id| AgentPoolFormAgent {
+            label: agent_label(&id, store.as_ref(), cx),
+            is_selected: selected.contains(&id),
+            id,
+        })
+        .collect();
+    let title = if original_name.is_some() {
+        "Configure Agent Pool"
+    } else {
+        "Add Agent Pool"
+    };
+    settings_window.agent_pool_form = Some(AgentPoolForm {
+        name: new_input("Claude Pool", original_name.as_deref(), window, cx),
+        original_name,
+        agents,
+        cancel_focus_handle: cx.focus_handle(),
+        save_focus_handle: cx.focus_handle(),
+        error: None,
+    });
+    settings_window.push_dynamic_sub_page(
+        title,
+        "Agent Configuration",
+        Some("agent_pools"),
+        false,
+        render_pool_form_page,
+        window,
+        cx,
+    );
+}
+
+fn render_pool_form_page(
+    settings_window: &SettingsWindow,
+    scroll_handle: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let Some(form) = settings_window.agent_pool_form.as_ref() else {
+        return div().into_any_element();
+    };
+    let agents = v_flex()
+        .min_w_64()
+        .gap_1()
+        .children(form.agents.iter().enumerate().map(|(index, agent)| {
+            Checkbox::new(("agent-pool-agent", index), agent.is_selected.into())
+                .label(agent.label.clone())
+                .on_click(cx.listener(move |this, state: &ToggleState, _, cx| {
+                    if let Some(agent) = this
+                        .agent_pool_form
+                        .as_mut()
+                        .and_then(|form| form.agents.get_mut(index))
+                    {
+                        agent.is_selected = state.selected();
+                    }
+                    cx.notify();
+                }))
+        }))
+        .when(form.agents.is_empty(), |this| {
+            this.child(
+                Label::new("No external agents added yet.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+        })
+        .into_any_element();
+
+    v_flex()
+        .id("agent-pool-form-page")
+        .size_full()
+        .pt_2p5()
+        .px_8()
+        .pb_16()
+        .gap_4()
+        .track_scroll(scroll_handle)
+        .overflow_y_scroll()
+        .child(crate::render_settings_item_layout(
+            settings_window,
+            "Pool Name",
+            "Required. The name shown in the new-thread menu.",
+            input_box(&form.name, cx).into_any_element(),
+            None,
+            None,
+            None,
+            false,
+            cx,
+        ))
+        .child(crate::render_settings_item_layout(
+            settings_window,
+            "Agents",
+            "Required. Choose agents that are signed in to different accounts of one provider. \
+             Zed doesn't check this.",
+            agents,
+            None,
+            None,
+            None,
+            false,
+            cx,
+        ))
+        .children(form.error.clone().map(render_form_error))
+        .child(render_cancel_and_save(
+            "agent-pool-form",
+            &form.cancel_focus_handle,
+            &form.save_focus_handle,
+            |this, window, cx| {
+                this.agent_pool_form = None;
+                this.pop_sub_page(window, cx);
+            },
+            save_pool_form,
+            window,
+            cx,
+        ))
+        .into_any_element()
+}
+
+fn save_pool_form(
+    settings_window: &mut SettingsWindow,
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) {
+    let store = get_agent_server_store(settings_window, cx);
+    let Some(form) = settings_window.agent_pool_form.as_mut() else {
+        return;
+    };
+    let name = form.name.read(cx).text(cx).trim().to_string();
+    let original_name = form.original_name.clone();
+    let agents = form
+        .agents
+        .iter()
+        .filter(|agent| agent.is_selected)
+        .map(|agent| agent.id.clone())
+        .collect::<Vec<_>>();
+    let mut agent_names = known_agents(store.as_ref(), cx);
+    // The active project can be on another host, while the names in the settings count everywhere.
+    agent_names.extend(known_agents(None, cx));
+    let pool_names = configured_pools(cx).into_iter().map(|(name, _)| name);
+    let other_pools = pool_names
+        .filter(|name| Some(name) != original_name.as_ref())
+        .collect::<Vec<_>>();
+    if let Err(error) = check_pool(&name, &agents, &agent_names, &other_pools) {
+        form.error = Some(error);
+        cx.notify();
+        return;
+    }
+
+    let fs = <dyn fs::Fs>::global(cx);
+    update_settings_file(fs, cx, move |settings, _| {
+        write_pool(settings, original_name.as_deref(), name, agents);
+    });
+    settings_window.agent_pool_form = None;
+    settings_window.pop_sub_page(window, cx);
+}
+
+fn check_pool(
+    name: &str,
+    agents: &[String],
+    agent_names: &[String],
+    other_pools: &[String],
+) -> Result<(), SharedString> {
+    if name.is_empty() {
+        return Err("Pool name is required.".into());
+    }
+    if name == agent::ZED_AGENT_ID.as_ref() || agent_names.iter().any(|agent| agent == name) {
+        return Err(format!("An agent named \"{name}\" already exists.").into());
+    }
+    if other_pools.iter().any(|pool| pool == name) {
+        return Err(format!("A pool named \"{name}\" already exists.").into());
+    }
+    if agents.is_empty() {
+        return Err("Choose at least one agent.".into());
+    }
+    Ok(())
+}
+
+/// Projects whose default is the pool follow it to its new name.
+fn write_pool(
+    settings: &mut SettingsContent,
+    original_name: Option<&str>,
+    name: String,
+    agents: Vec<String>,
+) {
+    let pools = settings.agent_pools.get_or_insert_default();
+    if let Some(original_name) = original_name.filter(|original| *original != name) {
+        pools.remove(original_name);
+        for entry in settings.project_agents.iter_mut().flatten() {
+            if entry.agent.as_deref() == Some(original_name) {
+                entry.agent = Some(name.clone());
+            }
+        }
+    }
+    pools.entry(name).or_default().agents = Some(agents);
+}
+
 // === Open settings.json at the agent's position ===
 //
 // Retained for an upcoming "Edit in settings.json" affordance that jumps the
@@ -1031,6 +1422,9 @@ fn find_text_in_buffer(
 
 #[cfg(test)]
 mod tests {
+    use fs::Fs as _;
+    use gpui::UpdateGlobal as _;
+
     use super::*;
 
     fn values() -> CustomAgentFormValues {
@@ -1043,6 +1437,183 @@ mod tests {
             default_mode: None,
             default_config_options: HashMap::default(),
             favorite_config_option_values: HashMap::default(),
+        }
+    }
+
+    const POOL_SETTINGS: &str = r#"{
+  // The theme I like
+  "theme": "One Dark",
+  "agent_servers": {
+    // My own account
+    "first": { "type": "custom", "command": "a", "args": [] },
+    "second": { "type": "custom", "command": "b", "args": [] }
+  },
+  "agent_pools": {
+    // For small tasks
+    "Small": { "agents": ["second"] },
+    "Claude Pool": { "agents": ["remote", "second"] }
+  },
+  "project_agents": [
+    { "paths": ["/a"], "agent": "Claude Pool" },
+    { "paths": ["/b"], "agent": "first" }
+  ]
+}"#;
+
+    async fn open_page(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<SettingsWindow>,
+        std::sync::Arc<fs::FakeFs>,
+        &mut gpui::VisualTestContext,
+    ) {
+        let app_state = cx.update(|cx| {
+            crate::test::register_settings(cx);
+            let app_state = workspace::AppState::test(cx);
+            workspace::AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+        let fs = app_state.fs.as_fake();
+        let path = paths::settings_file();
+        fs.create_dir(path.parent().expect("folder"))
+            .await
+            .expect("folder");
+        fs.insert_file(path, POOL_SETTINGS.as_bytes().to_vec())
+            .await;
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(app_state.fs.clone(), cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(POOL_SETTINGS, cx)
+                    .expect("settings");
+            });
+        });
+        let (settings_window, cx) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
+        cx.run_until_parked();
+        (settings_window, fs, cx)
+    }
+
+    /// Opens the form, changes it, presses save, and returns the settings file afterwards.
+    async fn save_pool(
+        (settings_window, fs): (&Entity<SettingsWindow>, &fs::FakeFs),
+        original: Option<&str>,
+        name: &str,
+        selected: &[(&str, bool)],
+        cx: &mut gpui::VisualTestContext,
+    ) -> String {
+        settings_window.update_in(cx, |this, window, cx| {
+            open_pool_form(this, original.map(str::to_string), window, cx);
+        });
+        cx.run_until_parked();
+        settings_window.update_in(cx, |this, window, cx| {
+            let form = this.agent_pool_form.as_mut().expect("form");
+            for (id, is_selected) in selected {
+                let agent = form.agents.iter_mut().find(|agent| agent.id == *id);
+                agent.expect("agent").is_selected = *is_selected;
+            }
+            let editor = form.name.clone();
+            editor.update(cx, |editor, cx| editor.set_text(name, window, cx));
+            save_pool_form(this, window, cx);
+        });
+        cx.run_until_parked();
+        read_settings(fs).await
+    }
+
+    async fn read_settings(fs: &fs::FakeFs) -> String {
+        fs.load(paths::settings_file()).await.expect("settings")
+    }
+
+    #[gpui::test]
+    async fn adds_edits_renames_and_removes_a_pool(cx: &mut gpui::TestAppContext) {
+        let (settings_window, fs, cx) = open_page(cx).await;
+        let page = (&settings_window, fs.as_ref());
+
+        let text = save_pool(page, None, " New ", &[("second", true)], cx).await;
+        assert!(text.contains("New"));
+        cx.read(|cx| {
+            let pools = configured_pools(cx);
+            assert!(pools.contains(&("New".into(), vec!["second".into()])));
+        });
+        settings_window.read_with(cx, |this, _| assert!(this.agent_pool_form.is_none()));
+
+        // The project on screen lacks "remote", which stays. Agents that are added come last.
+        save_pool(
+            page,
+            Some("Claude Pool"),
+            "Claude Pool",
+            &[("first", true)],
+            cx,
+        )
+        .await;
+        cx.read(|cx| {
+            let agents = vec!["remote".into(), "second".into(), "first".into()];
+            assert!(configured_pools(cx).contains(&("Claude Pool".into(), agents)));
+        });
+
+        let text = save_pool(page, Some("Claude Pool"), "Work", &[("second", false)], cx).await;
+        cx.read(|cx| {
+            let pools = configured_pools(cx);
+            assert!(pools.contains(&("Work".into(), vec!["remote".into(), "first".into()])));
+            assert!(!pools.iter().any(|(name, _)| name == "Claude Pool"));
+            let content = SettingsStore::global(cx)
+                .get_content_for_file(settings::SettingsFile::User)
+                .expect("settings");
+            let defaults = content.project_agents.iter().flatten();
+            let defaults = defaults.map(|entry| entry.agent.as_deref());
+            assert_eq!(defaults.collect::<Vec<_>>(), [Some("Work"), Some("first")]);
+        });
+        for comment in ["The theme I like", "My own account", "For small tasks"] {
+            assert!(text.contains(comment), "lost {comment:?} in {text}");
+        }
+
+        cx.update(|_, cx| remove_pool("Work".into(), cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let names = configured_pools(cx).into_iter().map(|(name, _)| name);
+            assert_eq!(names.collect::<Vec<_>>(), ["New", "Small"]);
+        });
+    }
+
+    #[gpui::test]
+    async fn refused_pools_change_nothing(cx: &mut gpui::TestAppContext) {
+        let (settings_window, fs, cx) = open_page(cx).await;
+        let page = (&settings_window, fs.as_ref());
+        let first: &[_] = &[("first", true)];
+        for (original, name, selected, expected) in [
+            (None, "  ", first, "Pool name is required."),
+            (
+                None,
+                "first",
+                first,
+                "An agent named \"first\" already exists.",
+            ),
+            (
+                None,
+                "Zed Agent",
+                first,
+                "An agent named \"Zed Agent\" already exists.",
+            ),
+            (
+                None,
+                "Small",
+                first,
+                "A pool named \"Small\" already exists.",
+            ),
+            (
+                Some("Claude Pool"),
+                "Small",
+                first,
+                "A pool named \"Small\" already exists.",
+            ),
+            (None, "New", &[], "Choose at least one agent."),
+        ] {
+            let text = save_pool(page, original, name, selected, cx).await;
+            assert_eq!(text, POOL_SETTINGS);
+            settings_window.update_in(cx, |this, window, cx| {
+                let form = this.agent_pool_form.take().expect("form stays open");
+                assert_eq!(form.error.as_deref(), Some(expected));
+                this.pop_sub_page(window, cx);
+            });
         }
     }
 

@@ -1056,11 +1056,29 @@ pub struct SettingsWindow {
     pub(crate) mcp_add_server_focus_handle: FocusHandle,
     /// State for the active "add/edit custom external agent" form sub-page, if open.
     pub(crate) custom_agent_form: Option<CustomAgentForm>,
+    /// State for the active "add/edit agent pool" form sub-page, if open.
+    pub(crate) agent_pool_form: Option<AgentPoolForm>,
     /// Stable focus handle for the external agents "Add Agent" button, so it can
     /// show a focus ring when the page auto-focuses it on open (which happens via
     /// mouse, where `focus_visible` styling would otherwise be suppressed).
     pub(crate) external_agent_add_focus_handle: FocusHandle,
     skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
+}
+
+pub(crate) struct AgentPoolForm {
+    /// `Some` when editing an existing pool.
+    pub(crate) original_name: Option<String>,
+    pub(crate) name: Entity<Editor>,
+    pub(crate) agents: Vec<AgentPoolFormAgent>,
+    pub(crate) cancel_focus_handle: FocusHandle,
+    pub(crate) save_focus_handle: FocusHandle,
+    pub(crate) error: Option<SharedString>,
+}
+
+pub(crate) struct AgentPoolFormAgent {
+    pub(crate) id: String,
+    pub(crate) label: SharedString,
+    pub(crate) is_selected: bool,
 }
 
 struct SearchDocument {
@@ -2088,6 +2106,7 @@ impl SettingsWindow {
             mcp_server_form: None,
             mcp_add_server_focus_handle: cx.focus_handle(),
             custom_agent_form: None,
+            agent_pool_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
         };
@@ -5520,6 +5539,7 @@ pub mod test {
                 mcp_server_form: None,
                 mcp_add_server_focus_handle: cx.focus_handle(),
                 custom_agent_form: None,
+                agent_pool_form: None,
                 external_agent_add_focus_handle: cx.focus_handle(),
                 skill_creator_page: None,
             }
@@ -5660,6 +5680,7 @@ pub mod test {
             mcp_server_form: None,
             mcp_add_server_focus_handle: cx.focus_handle(),
             custom_agent_form: None,
+            agent_pool_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
             skill_creator_page: None,
         };
