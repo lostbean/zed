@@ -268,6 +268,11 @@ pub struct AgentSettingsContent {
     ///
     /// Default: false
     pub external_agent_thread_tools: Option<bool>,
+    /// Whether to serve a page on this machine, at port 7842, for controlling agent threads from
+    /// another device.
+    ///
+    /// Default: false
+    pub remote_access: Option<bool>,
     /// Settings for the threads sidebar.
     pub threads_sidebar: Option<ThreadsSidebarSettingsContent>,
     /// Default fixed width in pixels when the agent panel is docked to the left or right and

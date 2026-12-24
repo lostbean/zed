@@ -408,7 +408,7 @@ fn describe(thread_id: ThreadId, caller: ThreadId, cx: &App) -> Result<ManagedTh
     })
 }
 
-fn open_view(thread_id: ThreadId, cx: &App) -> Option<Entity<ConversationView>> {
+pub(crate) fn open_view(thread_id: ThreadId, cx: &App) -> Option<Entity<ConversationView>> {
     cx.try_global::<ThreadFamilies>()?
         .members
         .get(&thread_id)?
@@ -482,7 +482,10 @@ fn recent_part(mut conversation: String) -> String {
 }
 
 /// Loads a closed thread in the background, without changing what the user is looking at.
-fn open_or_reopen(thread_id: ThreadId, cx: &mut App) -> Result<Entity<ConversationView>> {
+pub(crate) fn open_or_reopen(
+    thread_id: ThreadId,
+    cx: &mut App,
+) -> Result<Entity<ConversationView>> {
     if let Some(view) = open_view(thread_id, cx) {
         return Ok(view);
     }
@@ -559,6 +562,26 @@ pub(crate) fn send_message_to_thread(
                 });
             }
             anyhow::Ok(())
+        })?
+    })
+}
+
+/// Sends a message as the user, unlike [`send_message_to_thread`], where an agent does.
+pub(crate) fn send_user_message(
+    thread_id: ThreadId,
+    text: String,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    let view = match open_or_reopen(thread_id, cx) {
+        Ok(view) => view,
+        Err(error) => return Task::ready(Err(error)),
+    };
+    cx.spawn(async move |cx| {
+        let (thread_view, window) = wait_for_connection(thread_id, view, cx).await?;
+        window.update(cx, |_, window, cx| {
+            thread_view.update(cx, |thread_view, cx| {
+                thread_view.receive_message(vec![text_block(text)], window, cx)
+            })
         })?
     })
 }

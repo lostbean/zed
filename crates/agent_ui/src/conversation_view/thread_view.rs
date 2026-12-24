@@ -65,7 +65,7 @@ use super::*;
 
 /// How a parent's view names a subagent. An ACP parent's own title for the subagent
 /// describes it in that view, so it wins over the subagent's title for itself.
-pub(super) fn subagent_label(thread: &AcpThread) -> SharedString {
+pub(crate) fn subagent_label(thread: &AcpThread) -> SharedString {
     thread
         .subagent_association()
         .and_then(|association| association.title.clone())
@@ -3120,6 +3120,22 @@ impl ThreadView {
         Ok(())
     }
 
+    pub(crate) fn queued_message_texts(&self) -> Vec<String> {
+        self.message_queue
+            .iter()
+            .map(|entry| {
+                entry
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
     pub fn add_to_queue(
         &mut self,
         content: Vec<acp_v2::ContentBlock>,
@@ -4686,7 +4702,7 @@ impl ThreadView {
             .collect()
     }
 
-    fn permission_tool_call<'a>(
+    pub(super) fn permission_tool_call<'a>(
         thread: &'a AcpThread,
         request: &acp_v2::RequestPermissionRequest,
     ) -> Option<(usize, &'a ToolCall)> {
@@ -11435,7 +11451,7 @@ impl ThreadView {
     /// the user hasn't acknowledged yet. While true, the prompt's allow buttons
     /// stay disabled so the user can't grant access to a lookalike target
     /// without first ticking the acknowledgement checkbox.
-    fn sandbox_confusables_block_allow(&self, tool_call: &ToolCall, cx: &App) -> bool {
+    pub(crate) fn sandbox_confusables_block_allow(&self, tool_call: &ToolCall, cx: &App) -> bool {
         if !Self::confusable_warning_enabled(cx) {
             return false;
         }

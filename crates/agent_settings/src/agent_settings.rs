@@ -221,6 +221,7 @@ pub struct AgentSettings {
     pub flexible: bool,
     pub max_idle_retained_threads: usize,
     pub external_agent_thread_tools: bool,
+    pub remote_access: bool,
     pub threads_sidebar: ThreadsSidebarSettings,
     pub default_width: Pixels,
     pub default_height: Pixels,
@@ -777,6 +778,7 @@ impl Settings for AgentSettings {
             dock: agent.dock.unwrap(),
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
             external_agent_thread_tools: agent.external_agent_thread_tools.unwrap(),
+            remote_access: agent.remote_access.unwrap(),
             threads_sidebar: ThreadsSidebarSettings {
                 auto_open: threads_sidebar.auto_open.unwrap(),
                 position: threads_sidebar.position.unwrap(),
