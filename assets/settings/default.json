@@ -1205,6 +1205,9 @@
     // Whether external agents can create and work with other agent threads, through an MCP
     // server that Zed runs on this machine. Applies to threads opened after it is changed.
     "external_agent_thread_tools": false,
+    // Whether to serve a page on this machine, at port 7842, for controlling agent threads from
+    // another device.
+    "remote_access": false,
     // Settings for the sidebar holding the agent panel and the list of agent threads.
     "threads_sidebar": {
       // Where to position the Threads Sidebar. Can be 'left' or 'right'.

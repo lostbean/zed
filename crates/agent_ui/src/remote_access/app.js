@@ -1,0 +1,674 @@
+"use strict";
+
+const CODE_KEY = "zed-access-code";
+const STATUS_LABELS = {
+  starting: "Starting",
+  running: "Working",
+  waiting_for_input: "Needs you",
+  failed: "Failed",
+};
+const OUTBOX_KEY = "zed-outbox";
+const DRAFTS_KEY = "zed-drafts";
+const THREADS_KEY = "zed-threads";
+const CONVERSATION_KEY = "zed-conversation-";
+const MAX_SAVED_CONVERSATIONS = 20;
+const TIMEOUT = 15000;
+// Zed answers only once the message reached the agent, which may have to start first.
+const SEND_TIMEOUT = 45000;
+const MAX_RETRY_DELAY = 30000;
+const TOOL_LABELS = { running: "Running", waiting: "Needs you", failed: "Failed", stopped: "Stopped" };
+
+const byId = (id) => document.getElementById(id);
+
+function read(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem(key)) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function savedConversations() {
+  return Object.keys(localStorage)
+    .filter((key) => key.startsWith(CONVERSATION_KEY))
+    .map((key) => ({ key, savedAt: read(key, {}).savedAt ?? 0 }))
+    .sort((first, second) => second.savedAt - first.savedAt)
+    .map(({ key }) => key);
+}
+
+// Makes room by dropping the oldest saved conversations, which Zed still has.
+function save(key, value) {
+  for (;;) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+      return true;
+    } catch {
+      const oldest = savedConversations().at(-1);
+      if (!oldest) return false;
+      localStorage.removeItem(oldest);
+    }
+  }
+}
+
+const drafts = read(DRAFTS_KEY, {});
+let project = null;
+let { threads = [], savedAt: threadsSavedAt = 0 } = read(THREADS_KEY, {});
+let conversation = null;
+let isConnected = false;
+let failures = 0;
+let isFlushing = false;
+let failedSends = 0;
+let nextSendAt = 0;
+let feedScroll = 0;
+let lastRendered = "";
+let refreshTimer;
+// Answers that arrive after the user has moved on are dropped by comparing this.
+let visit = 0;
+let refreshCount = 0;
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+class RequestError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request(path, body, timeout = TIMEOUT) {
+  let response;
+  let reply;
+  try {
+    response = await fetch(`/api/threads${path}`, {
+      method: body ? "POST" : "GET",
+      headers: { Authorization: `Bearer ${localStorage.getItem(CODE_KEY)}` },
+      body: body && JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+    reply = await response.json().catch((error) => {
+      if (response.ok) throw error;
+      return {};
+    });
+  } catch {
+    throw new RequestError("Can’t reach Zed.", 0);
+  }
+  if (!response.ok) {
+    // Tailscale answers in Zed's place when Zed isn't running.
+    const isUnreachable = response.status >= 500;
+    throw new RequestError(reply.error ?? "Can’t reach Zed.", isUnreachable ? 0 : response.status);
+  }
+  return reply;
+}
+
+const threadId = () => location.hash.slice(1);
+
+function notice(text, kind = "") {
+  byId("notice").hidden = !text;
+  byId("notice").className = `notice ${kind}`;
+  if (byId("notice").textContent !== text) byId("notice").textContent = text;
+}
+
+function setConnected(connected) {
+  if (connected) failures = 0;
+  else failures++;
+  if (connected === isConnected) return;
+  isConnected = connected;
+  for (const control of document.querySelectorAll("[data-live]")) control.disabled = !connected;
+}
+
+function showOffline(savedAt) {
+  const saved = savedAt ? ` This was loaded ${age(savedAt) === "now" ? "just now" : `${age(savedAt)} ago`}.` : "";
+  notice(`Can’t reach Zed. Trying again.${saved}`, "offline");
+}
+
+function age(date) {
+  const minutes = Math.max(0, Math.floor((Date.now() - new Date(date)) / 60000));
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / 1440)}d`;
+}
+
+// Builds nodes instead of HTML, so that nothing an agent writes can become markup.
+function appendInline(parent, text) {
+  const pattern = /`([^`\n]+)`|\*\*([^\n]+?)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
+  let end = 0;
+  for (const match of text.matchAll(pattern)) {
+    parent.append(text.slice(end, match.index));
+    end = match.index + match[0].length;
+    if (match[1] !== undefined) {
+      parent.append(element("code", "", match[1]));
+    } else if (match[2] !== undefined) {
+      appendInline(parent.appendChild(element("strong")), match[2]);
+    } else if (/^https?:\/\//.test(match[4])) {
+      const link = element("a", "", match[3]);
+      link.href = match[4];
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      parent.append(link);
+    } else {
+      parent.append(match[3]);
+    }
+  }
+  parent.append(text.slice(end));
+}
+
+function appendMarkdown(parent, markdown) {
+  let paragraph = [];
+  let list = null;
+  const endParagraph = () => {
+    if (paragraph.length) appendInline(parent.appendChild(element("p")), paragraph.join("\n"));
+    paragraph = [];
+  };
+  const lines = markdown.split("\n");
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    const fence = line.match(/^\s*(`{3,}|~{3,})/);
+    const heading = line.match(/^#{1,6}\s+(.*)/);
+    const item = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)/);
+    if (fence) {
+      endParagraph();
+      list = null;
+      const code = [];
+      while (++index < lines.length && !lines[index].trim().startsWith(fence[1])) code.push(lines[index]);
+      parent.appendChild(element("pre")).append(element("code", "", code.join("\n")));
+    } else if (heading) {
+      endParagraph();
+      list = null;
+      appendInline(parent.appendChild(element("h3")), heading[1]);
+    } else if (item) {
+      endParagraph();
+      const tag = item[1] ? "OL" : "UL";
+      if (list?.tagName !== tag) {
+        list = parent.appendChild(element(tag));
+        if (item[1]) list.start = Number(item[1]);
+      }
+      appendInline(list.appendChild(element("li")), item[2]);
+    } else if (!line.trim()) {
+      endParagraph();
+    } else {
+      list = null;
+      paragraph.push(line);
+    }
+  }
+  endParagraph();
+}
+
+function renderFeed() {
+  const projects = [...new Set(threads.map((thread) => thread.project).filter(Boolean))].sort();
+  if (!projects.includes(project)) project = null;
+  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox()]);
+  if (state === lastRendered) return;
+  lastRendered = state;
+
+  byId("projects").hidden = projects.length < 2;
+  byId("projects").replaceChildren(
+    ...[null, ...projects].map((name) => {
+      const button = element("button", "", name ?? "All");
+      button.setAttribute("aria-pressed", String(name === project));
+      button.onclick = () => {
+        project = name;
+        scrollTo(0, 0);
+        renderFeed();
+      };
+      return button;
+    }),
+  );
+
+  const posts = threads
+    .filter((thread) => !project || thread.project === project)
+    .map((thread) => {
+      const post = element("button", "post");
+      const meta = post.appendChild(element("div", "meta"));
+      if (thread.project) meta.append(element("b", "", thread.project));
+      meta.append(element("span", "", thread.agent), element("span", "", age(thread.updated_at)));
+      post.append(element("h2", "", thread.title));
+      if (thread.preview) post.append(element("p", "preview", thread.preview.replace(/[`*#]/g, "")));
+      const status = thread.can_open ? STATUS_LABELS[thread.status] : "Open its project in Zed to read this";
+      if (status) post.append(element("p", `status ${thread.can_open ? thread.status : ""}`, status));
+      const unsent = outbox().filter((message) => message.thread === thread.id);
+      if (unsent.length) {
+        const failed = unsent.some((message) => message.error);
+        post.append(element("p", `status ${failed ? "failed" : ""}`, failed ? "Message not sent" : "Message waiting to send"));
+      }
+      post.disabled = !thread.can_open;
+      post.onclick = () => {
+        feedScroll = scrollY;
+        location.hash = thread.id;
+      };
+      return post;
+    });
+  if (!posts.length) posts.push(element("p", "empty", "No threads yet. Start one in Zed and it will show up here."));
+  byId("feed").replaceChildren(...posts);
+}
+
+function renderEntry(entry) {
+  const node = element("div", `entry ${entry.kind}`);
+  if (entry.kind === "tool") {
+    node.append(element("span", "", entry.text.replace(/`/g, "")));
+    if (TOOL_LABELS[entry.status]) node.append(element("span", entry.status, TOOL_LABELS[entry.status]));
+  } else {
+    appendMarkdown(node, entry.text);
+  }
+  return node;
+}
+
+function renderUnsent(message) {
+  const node = element("div", "entry user unsent");
+  node.append(element("p", "", message.text));
+  const state = node.appendChild(element("div", "delivery"));
+  if (message.error) {
+    state.append(element("span", "failed", message.error));
+    const retry = element("button", "", "Try again");
+    retry.onclick = () => {
+      updateOutbox((messages) => messages.map((other) => (other.id === message.id ? { ...other, error: null } : other)));
+      flush();
+    };
+    state.append(retry);
+  } else {
+    state.append(element("span", "", failures ? "Waiting for a connection" : "Sending"));
+  }
+  if (message.error || failures) {
+    const remove = element("button", "", "Delete");
+    remove.onclick = () => {
+      const warning = "Zed may have received this message already. Delete it here anyway?";
+      if (message.wasTried && !message.error && !confirm(warning)) return;
+      updateOutbox((messages) => messages.filter((other) => other.id !== message.id));
+    };
+    state.append(remove);
+  }
+  return node;
+}
+
+function renderConversation() {
+  if (!conversation?.thread) return;
+  const { thread, order, entries: known, queued, requests } = conversation;
+  byId("title").textContent = thread.title;
+  byId("stop").hidden = thread.status !== "running" && thread.status !== "waiting_for_input";
+  if (failures) showOffline(conversation.savedAt);
+  else if (thread.error) notice(thread.error, "error");
+  else notice("");
+  renderRequests(requests);
+
+  const unsent = outbox().filter((message) => message.thread === thread.id);
+  const state = JSON.stringify([order.map((index) => known[index].hash), thread.status, queued, unsent, failures > 0]);
+  if (state === lastRendered) return;
+  const isFirst = !lastRendered;
+  const page = document.documentElement;
+  const isAtEnd = page.scrollHeight - innerHeight - scrollY < 80;
+  lastRendered = state;
+
+  const nodes = order.map((index) => renderEntry(known[index].entry));
+  if (thread.has_earlier_entries) nodes.unshift(element("p", "empty", "Earlier messages are in Zed."));
+  if (!nodes.length && !unsent.length) nodes.push(element("p", "empty", thread.status === "idle" ? "No messages yet." : "Opening…"));
+  else if (thread.status === "running") nodes.push(element("p", "status running", "Working"));
+  for (const text of queued) {
+    const node = element("div", "entry user unsent");
+    node.append(element("p", "", text), element("div", "delivery", "In Zed, waiting for the agent to finish"));
+    nodes.push(node);
+  }
+  nodes.push(...unsent.map(renderUnsent));
+  byId("conversation").replaceChildren(...nodes);
+  if (isFirst || isAtEnd) scrollTo(0, page.scrollHeight);
+}
+
+function liveButton(className, label) {
+  const button = element("button", className, label);
+  button.type = "button";
+  button.dataset.live = "";
+  button.disabled = !isConnected;
+  return button;
+}
+
+function renderField(field) {
+  const group = element("fieldset", "field");
+  group.append(element("legend", "", field.is_required ? field.title : `${field.title} (optional)`));
+  if (field.description) group.append(element("p", "", field.description));
+  let value;
+  if (field.input === "select" || field.input === "multi_select") {
+    const isMultiple = field.input === "multi_select";
+    const chosen = isMultiple ? field.default : [field.default];
+    const inputs = field.options.map((option) => {
+      const label = group.appendChild(element("label", "choice"));
+      const input = label.appendChild(element("input"));
+      input.type = isMultiple ? "checkbox" : "radio";
+      input.name = field.name;
+      input.value = option.value;
+      input.checked = chosen.includes(option.value);
+      const text = label.appendChild(element("span", "", option.label));
+      if (option.description) text.append(element("small", "", option.description));
+      return input;
+    });
+    const checked = () => inputs.filter((input) => input.checked).map((input) => input.value);
+    value = () => (isMultiple ? checked() : (checked()[0] ?? null));
+  } else if (field.input === "boolean") {
+    const label = group.appendChild(element("label", "choice"));
+    const input = label.appendChild(element("input"));
+    input.type = "checkbox";
+    input.checked = field.default;
+    label.append(element("span", "", "Yes"));
+    value = () => input.checked;
+  } else {
+    const input = group.appendChild(element(field.input === "text" ? "textarea" : "input"));
+    if (field.input === "number") input.inputMode = "decimal";
+    else input.rows = 1;
+    input.setAttribute("aria-label", field.title);
+    input.value = field.default ?? "";
+    value = () => input.value;
+  }
+  return { group, value };
+}
+
+function renderRequest(asked) {
+  const card = element("form", "request");
+  card.dataset.id = asked.id;
+  if (asked.source) card.append(element("p", "source", asked.source));
+  appendMarkdown(card.appendChild(element("div", "entry question")), asked.title);
+  if (asked.description) appendMarkdown(card.appendChild(element("div", "entry")), asked.description);
+  if (asked.access.length) {
+    const list = card.appendChild(element("ul", "access"));
+    for (const line of asked.access) list.append(element("li", "", line));
+  }
+  if (asked.detail) appendMarkdown(card.appendChild(element("div", "entry detail")), asked.detail);
+  if (asked.input) card.appendChild(element("pre", "detail")).append(element("code", "", asked.input));
+  if (asked.warning) card.append(element("p", "warning", asked.warning));
+  const problem = card.appendChild(element("p", "problem"));
+  problem.setAttribute("role", "alert");
+  problem.hidden = true;
+
+  const id = threadId();
+  // Never kept for later: by then, the user may no longer mean it.
+  const answer = async (body) => {
+    problem.hidden = true;
+    const buttons = [...card.querySelectorAll("button")];
+    for (const button of buttons) button.disabled = true;
+    try {
+      await request(`/${id}/requests/${asked.id}`, body);
+    } catch (error) {
+      problem.textContent = error.status
+        ? error.message
+        : "Zed didn’t answer, so this may not have arrived. If it’s still here once you’re connected, choose again.";
+      problem.hidden = false;
+      if (!error.status) setConnected(false);
+      for (const button of buttons) button.disabled = !isConnected;
+    }
+    if (threadId() === id) refresh();
+  };
+
+  const actions = card.appendChild(element("div", "actions"));
+  if (asked.kind === "permission") {
+    const button = (option) => {
+      const node = liveButton(option.effect === "allow" && !option.is_lasting ? "primary" : "secondary", option.label);
+      node.onclick = () => answer({ action: "choose", option: option.id });
+      return node;
+    };
+    actions.append(...asked.options.filter((option) => !option.is_lasting).map(button));
+    const lasting = asked.options.filter((option) => option.is_lasting);
+    if (lasting.length) {
+      const more = card.appendChild(element("details"));
+      more.append(element("summary", "", "Remember my answer"));
+      more.appendChild(element("div", "actions")).append(...lasting.map(button));
+    }
+  } else {
+    let values = () => ({});
+    if (asked.kind === "link") {
+      const link = element("a", "", asked.url);
+      if (/^https?:\/\//.test(asked.url)) link.href = asked.url;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      actions.before(link);
+    } else {
+      const fields = asked.fields.map((field) => ({ name: field.name, ...renderField(field) }));
+      actions.before(...fields.map((field) => field.group));
+      values = () => Object.fromEntries(fields.map((field) => [field.name, field.value()]));
+    }
+    const submit = liveButton("primary", asked.kind === "link" ? "Done" : "Answer");
+    submit.type = "submit";
+    const decline = liveButton("secondary", "Decline");
+    decline.onclick = () => answer({ action: "decline" });
+    actions.append(submit, decline);
+    card.onsubmit = (event) => {
+      event.preventDefault();
+      answer({ action: "submit", values: values() });
+    };
+  }
+  return card;
+}
+
+// Keeps the cards that are still needed, because the user may be filling one in.
+function renderRequests(requests) {
+  const area = byId("requests");
+  area.hidden = !requests.length;
+  const cards = new Map([...area.children].map((card) => [card.dataset.id, card]));
+  let isNew = false;
+  const content = requests.map((asked) => {
+    const state = JSON.stringify(asked);
+    let card = cards.get(asked.id);
+    if (card?.state !== state) {
+      isNew ||= !card;
+      card = renderRequest(asked);
+      card.state = state;
+    }
+    return card;
+  });
+  if (content.length === area.children.length && content.every((card, index) => card === area.children[index])) return;
+  area.replaceChildren(...content);
+  if (isNew) content.at(-1).scrollIntoView({ block: "end" });
+}
+
+const outbox = () => read(OUTBOX_KEY, []);
+
+function updateOutbox(change) {
+  const isSaved = save(OUTBOX_KEY, change(outbox()));
+  if (threadId()) renderConversation();
+  else renderFeed();
+  return isSaved;
+}
+
+// Sends the waiting messages in order. The ID keeps Zed from taking a message twice when only
+// its answer got lost.
+async function flush() {
+  if (isFlushing || !localStorage.getItem(CODE_KEY)) return;
+  isFlushing = true;
+  try {
+    for (;;) {
+      const messages = outbox();
+      const blocked = new Set(messages.filter((message) => message.error).map((message) => message.thread));
+      const message = messages.find((message) => !blocked.has(message.thread));
+      if (!message) break;
+      const change = (fields) =>
+        updateOutbox((all) => all.map((other) => (other.id === message.id ? { ...other, ...fields } : other)));
+      if (!message.wasTried) change({ wasTried: true });
+      try {
+        await request(`/${message.thread}/messages`, { id: message.id, text: message.text }, SEND_TIMEOUT);
+        setConnected(true);
+        failedSends = 0;
+        updateOutbox((all) => all.filter((other) => other.id !== message.id));
+      } catch (error) {
+        if (error.status === 401) break;
+        if (!error.status) {
+          setConnected(false);
+          nextSendAt = Date.now() + Math.min(2000 * 2 ** failedSends++, MAX_RETRY_DELAY);
+          break;
+        }
+        change({ error: error.message });
+      }
+    }
+  } finally {
+    isFlushing = false;
+  }
+  if (threadId()) renderConversation();
+  refresh();
+}
+
+function loadConversation(id) {
+  const saved = read(CONVERSATION_KEY + id, null);
+  return saved?.order ? saved : { thread: null, order: [], entries: {}, queued: [], requests: [], savedAt: 0 };
+}
+
+function mergeConversation(id, reply) {
+  const { order, changed, queued, requests, ...thread } = reply;
+  const known = { ...conversation.entries };
+  for (const { index, hash, entry } of changed) known[index] = { hash, entry };
+  const isUnchanged =
+    !changed.length && JSON.stringify([order, queued, requests, thread]) ===
+      JSON.stringify([conversation.order, conversation.queued, conversation.requests, conversation.thread]);
+  conversation = {
+    thread,
+    order,
+    entries: Object.fromEntries(order.map((index) => [index, known[index]])),
+    queued,
+    requests,
+    savedAt: Date.now(),
+  };
+  if (isUnchanged) return;
+  save(CONVERSATION_KEY + id, conversation);
+  for (const key of savedConversations().slice(MAX_SAVED_CONVERSATIONS)) localStorage.removeItem(key);
+}
+
+async function refresh() {
+  clearTimeout(refreshTimer);
+  if (document.hidden || !localStorage.getItem(CODE_KEY)) return;
+  const currentVisit = visit;
+  const currentRefresh = ++refreshCount;
+  const isOutdated = () => currentVisit !== visit || currentRefresh !== refreshCount;
+  const id = threadId();
+  try {
+    if (id) {
+      const known = conversation.order.map((index) => `${index}-${conversation.entries[index].hash}`);
+      const reply = await request(`/${id}${known.length ? `?known=${known.join(",")}` : ""}`);
+      if (isOutdated()) return;
+      setConnected(true);
+      mergeConversation(id, reply);
+      renderConversation();
+    } else {
+      const reply = await request("");
+      if (isOutdated()) return;
+      setConnected(true);
+      threads = reply.threads;
+      threadsSavedAt = Date.now();
+      save(THREADS_KEY, { threads, savedAt: threadsSavedAt });
+      notice("");
+      renderFeed();
+    }
+    if (Date.now() >= nextSendAt && outbox().some((message) => !message.error)) flush();
+  } catch (error) {
+    if (isOutdated()) return;
+    if (error.status === 401) {
+      disconnect();
+      notice(error.message, "error");
+      return;
+    }
+    if (error.status) {
+      setConnected(true);
+      notice(error.message, "error");
+    } else {
+      setConnected(false);
+      if (id && conversation.thread) renderConversation();
+      else showOffline(id ? 0 : threadsSavedAt);
+    }
+  }
+  clearTimeout(refreshTimer);
+  const delay = id ? 1500 : 4000;
+  refreshTimer = setTimeout(refresh, Math.min(delay * 2 ** Math.min(failures, 5), failures ? MAX_RETRY_DELAY : delay));
+}
+
+// Keeps unsent messages, but not what this device may no longer read.
+function disconnect() {
+  localStorage.removeItem(CODE_KEY);
+  localStorage.removeItem(THREADS_KEY);
+  for (const key of savedConversations()) localStorage.removeItem(key);
+  threads = [];
+  show();
+}
+
+function show() {
+  visit++;
+  lastRendered = "";
+  const isPaired = Boolean(localStorage.getItem(CODE_KEY));
+  const id = threadId();
+  byId("pair").hidden = isPaired;
+  byId("feed").hidden = !isPaired || Boolean(id);
+  byId("projects").hidden = true;
+  byId("conversation").hidden = byId("reply").hidden = byId("back").hidden = !isPaired || !id;
+  byId("stop").hidden = true;
+  byId("title").className = id ? "title" : "";
+  byId("title").textContent = (id && threads.find((thread) => thread.id === id)?.title) || "Threads";
+  notice("");
+  conversation = null;
+  renderRequests([]);
+  if (!isPaired) return;
+  if (id) {
+    conversation = loadConversation(id);
+    if (conversation.thread) renderConversation();
+    else byId("conversation").replaceChildren(element("p", "empty", "Opening…"));
+    byId("message").value = drafts[id] ?? "";
+    byId("send").disabled = !byId("message").value.trim();
+  } else if (threads.length) {
+    renderFeed();
+    scrollTo(0, feedScroll);
+  } else {
+    byId("feed").replaceChildren(element("p", "empty", "Loading…"));
+  }
+  refresh();
+}
+
+byId("pair").querySelector("form").onsubmit = (event) => {
+  event.preventDefault();
+  localStorage.setItem(CODE_KEY, byId("code").value.trim());
+  byId("code").value = "";
+  show();
+};
+
+byId("message").oninput = () => {
+  const text = byId("message").value;
+  if (text) drafts[threadId()] = text;
+  else delete drafts[threadId()];
+  save(DRAFTS_KEY, drafts);
+  byId("send").disabled = !text.trim();
+};
+
+byId("reply").querySelector("form").onsubmit = (event) => {
+  event.preventDefault();
+  const id = threadId();
+  const text = byId("message").value;
+  if (!text.trim()) return;
+  const message = { id: crypto.randomUUID(), thread: id, text, error: null, wasTried: false };
+  if (!updateOutbox((messages) => [...messages, message])) {
+    alert("This device has no room to keep the message until it is sent. Your text is still in the box.");
+    return;
+  }
+  delete drafts[id];
+  save(DRAFTS_KEY, drafts);
+  byId("message").value = "";
+  byId("send").disabled = true;
+  scrollTo(0, document.documentElement.scrollHeight);
+  flush();
+};
+
+byId("stop").onclick = async () => {
+  byId("stop").disabled = true;
+  try {
+    await request(`/${threadId()}/stop`, {});
+  } catch (error) {
+    alert(error.message);
+  }
+  byId("stop").disabled = !isConnected;
+  refresh();
+};
+
+byId("back").onclick = () => {
+  location.hash = "";
+};
+addEventListener("hashchange", show);
+document.addEventListener("visibilitychange", refresh);
+addEventListener("online", refresh);
+navigator.serviceWorker?.register("/service-worker.js").catch((error) => {
+  console.warn("The page won’t open offline.", error);
+});
+show();

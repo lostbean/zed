@@ -225,6 +225,30 @@ Zed asks before an external agent creates, messages, or stops a thread. To chang
 
 With this setting on, you can also [reference any thread](./agent-panel.md#referencing-threads) in a message to an external agent.
 
+## Controlling Threads from Another Device {#remote-access}
+
+Zed can serve a small page for controlling agent threads from a phone or another computer. You can read, message, and stop threads there, and answer their permission requests and questions. It is off by default. To turn it on, add this to your settings:
+
+```json [settings]
+{
+  "agent": {
+    "remote_access": true
+  }
+}
+```
+
+Zed only listens on your computer, at port 7842. To reach it from another device, install [Tailscale](https://tailscale.com) on both, then run this on your computer:
+
+```sh
+tailscale serve --bg 7842
+```
+
+Open the `https://` address it prints on the other device, then run {#action agent::CopyRemoteAccessCode} from the Command Palette and paste the code into the page. Anyone with the code and access to your Tailscale network can message your agents and approve what they ask for, so keep it private.
+
+Your computer has to be awake with Zed running. You can only open threads from projects that are open in Zed.
+
+Without a connection, the page still shows the threads you opened recently, which it keeps on the device. Messages you send wait there and go out once the page is open and connected again. Answers to permission requests never wait: they need a connection.
+
 ## Debugging {#debugging-agents}
 
 Use {#action dev::OpenAcpLogs} from the Command Palette to inspect messages between Zed and an External Agent.

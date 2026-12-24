@@ -13,7 +13,7 @@ use ui::{
     prelude::*,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize)]
 struct ElicitationOption {
     value: String,
     label: SharedString,
@@ -252,7 +252,124 @@ impl ElicitationFormState {
     }
 }
 
+/// A question of a form, for showing it outside of Zed.
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct FormField {
+    name: String,
+    title: SharedString,
+    description: Option<SharedString>,
+    is_required: bool,
+    #[serde(flatten)]
+    input: FormInput,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "input", rename_all = "snake_case")]
+enum FormInput {
+    Text {
+        default: Option<String>,
+    },
+    Number {
+        default: Option<String>,
+    },
+    Boolean {
+        default: bool,
+    },
+    Select {
+        options: Vec<ElicitationOption>,
+        default: Option<String>,
+    },
+    MultiSelect {
+        options: Vec<ElicitationOption>,
+        default: Vec<String>,
+    },
+}
+
+pub(crate) fn form_fields(schema: &acp::ElicitationSchema) -> Vec<FormField> {
+    let required = schema.required.as_deref().unwrap_or_default();
+    schema
+        .properties
+        .iter()
+        .filter_map(|(name, property)| {
+            let input = match property {
+                acp::ElicitationPropertySchema::String(schema) => {
+                    let options = single_select_options(schema);
+                    if options.is_empty() {
+                        FormInput::Text {
+                            default: schema.default.clone(),
+                        }
+                    } else {
+                        FormInput::Select {
+                            default: single_select_default_value(schema, &options),
+                            options,
+                        }
+                    }
+                }
+                acp::ElicitationPropertySchema::Number(schema) => FormInput::Number {
+                    default: schema.default.map(|default| default.to_string()),
+                },
+                acp::ElicitationPropertySchema::Integer(schema) => FormInput::Number {
+                    default: schema.default.map(|default| default.to_string()),
+                },
+                acp::ElicitationPropertySchema::Boolean(schema) => FormInput::Boolean {
+                    default: schema.default.unwrap_or(false),
+                },
+                acp::ElicitationPropertySchema::Array(schema) => FormInput::MultiSelect {
+                    options: multi_select_options(schema),
+                    default: multi_select_default_value(schema).unwrap_or_default(),
+                },
+                _ => return None,
+            };
+            Some(FormField {
+                name: name.clone(),
+                title: property_title(name, property),
+                description: property_description(property),
+                is_required: required.contains(name),
+                input,
+            })
+        })
+        .collect()
+}
+
 impl ElicitationFormSubmission {
+    pub(crate) fn from_values(
+        schema: &acp::ElicitationSchema,
+        values: &serde_json::Map<String, serde_json::Value>,
+        v1_string_patterns: BTreeMap<String, String>,
+    ) -> Self {
+        let fields = form_fields(schema)
+            .into_iter()
+            .map(|field| {
+                let value = values.get(&field.name);
+                let text = value.and_then(|value| value.as_str()).map(str::to_string);
+                let value = match field.input {
+                    FormInput::Text { .. } | FormInput::Number { .. } => {
+                        ElicitationFieldValue::Text(text.unwrap_or_default())
+                    }
+                    FormInput::Boolean { .. } => ElicitationFieldValue::Boolean(
+                        value.and_then(|value| value.as_bool()).unwrap_or(false),
+                    ),
+                    FormInput::Select { .. } => ElicitationFieldValue::SingleSelect {
+                        value: text.filter(|value| !value.is_empty()),
+                    },
+                    FormInput::MultiSelect { .. } => ElicitationFieldValue::MultiSelect(
+                        value
+                            .and_then(|value| value.as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|value| value.as_str().map(str::to_string))
+                            .collect(),
+                    ),
+                };
+                (field.name, value)
+            })
+            .collect();
+        Self {
+            fields,
+            v1_string_patterns: Arc::new(v1_string_patterns),
+        }
+    }
+
     pub(crate) fn validate(
         &self,
         schema: &acp::ElicitationSchema,

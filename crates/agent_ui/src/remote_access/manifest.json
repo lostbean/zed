@@ -1,0 +1,8 @@
+{
+  "name": "Zed Threads",
+  "short_name": "Threads",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0e1113",
+  "theme_color": "#0e1113"
+}

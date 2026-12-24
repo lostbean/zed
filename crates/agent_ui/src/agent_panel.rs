@@ -15446,6 +15446,273 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_threads_can_be_controlled_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action};
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_agent_id("Test".into());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let session_id = active_session_id(&panel, &cx);
+        TestAppContext::update(&mut cx, |cx| {
+            connection.send_update(
+                session_id.clone(),
+                acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("Answer".into())),
+                cx,
+            )
+        });
+        connection.end_turn(session_id.clone(), acp::StopReason::EndTurn);
+        cx.run_until_parked();
+        let id = active_thread_id(&panel, &cx).to_key_string();
+        async fn call(action: Action, cx: &mut VisualTestContext) -> Result<serde_json::Value> {
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await
+        }
+
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        let threads = list["threads"].as_array().expect("threads");
+        assert_eq!(threads.len(), 1, "{list}");
+        assert_eq!(threads[0]["id"], json!(id));
+        assert_eq!(threads[0]["project"], json!("project"));
+        assert_eq!(threads[0]["status"], json!("idle"));
+        assert_eq!(threads[0]["preview"], json!("Answer"));
+
+        let send = |message_id: &str| Action::SendMessage {
+            thread_id: id.clone(),
+            message_id: message_id.into(),
+            text: "From afar".into(),
+        };
+        let read = |known: HashMap<usize, String>| Action::ReadThread {
+            thread_id: id.clone(),
+            known,
+        };
+        for _ in 0..2 {
+            call(send("first"), &mut cx).await.expect("send");
+            cx.run_until_parked();
+        }
+        let thread = call(read(HashMap::default()), &mut cx).await.expect("read");
+        assert_eq!(thread["status"], json!("running"));
+        assert_eq!(thread["order"], json!([0, 1, 2]));
+        assert_eq!(thread["queued"], json!([]), "sent again, but received once");
+        let changed = thread["changed"].as_array().expect("changed");
+        assert_eq!(
+            changed[1]["entry"],
+            json!({ "kind": "agent", "text": "Answer" })
+        );
+        assert_eq!(
+            changed[2]["entry"],
+            json!({ "kind": "user", "text": "From afar" })
+        );
+
+        let hash = |index: usize| changed[index]["hash"].as_str().expect("hash").to_string();
+        let known = HashMap::from_iter([(0, hash(0)), (1, "old".into()), (2, hash(2))]);
+        call(send("second"), &mut cx).await.expect("send");
+        cx.run_until_parked();
+        let thread = call(read(known), &mut cx).await.expect("read");
+        assert_eq!(thread["order"], json!([0, 1, 2]));
+        assert_eq!(thread["changed"], json!([changed[1]]));
+        assert_eq!(thread["queued"], json!(["From afar"]));
+
+        call(Action::StopThread(id.clone()), &mut cx)
+            .await
+            .expect("stop");
+        cx.run_until_parked();
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        assert_eq!(list["threads"][0]["status"], json!("idle"));
+
+        let unknown = Action::ReadThread {
+            thread_id: "unknown".into(),
+            known: HashMap::default(),
+        };
+        assert!(call(unknown, &mut cx).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_requests_can_be_answered_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action, Answer};
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new().with_agent_id("Test".into());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let id = active_thread_id(&panel, &cx).to_key_string();
+        let thread = panel.read_with(&cx, |panel, cx| {
+            let view = panel.active_conversation_view().expect("view").read(cx);
+            view.root_thread(cx).expect("thread")
+        });
+        async fn call(action: Action, cx: &mut VisualTestContext) -> Result<serde_json::Value> {
+            let result = cx
+                .spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await;
+            cx.run_until_parked();
+            result
+        }
+        async fn requests(id: &str, cx: &mut VisualTestContext) -> Vec<serde_json::Value> {
+            let read = Action::ReadThread {
+                thread_id: id.into(),
+                known: HashMap::default(),
+            };
+            let mut thread = call(read, cx).await.expect("read");
+            match thread["requests"].take() {
+                serde_json::Value::Array(requests) => requests,
+                requests => panic!("{requests}"),
+            }
+        }
+        let answer = |request: &serde_json::Value, answer: Answer| Action::AnswerRequest {
+            thread_id: id.clone(),
+            request_id: request["id"].as_str().expect("id").into(),
+            answer,
+        };
+        let choose = |option: &str| Answer::Choose {
+            option: option.into(),
+        };
+
+        let outcome = thread.update(&mut cx, |thread, cx| {
+            thread
+                .request_tool_call_authorization(
+                    acp::ToolCall::new("call", "Delete the folder")
+                        .raw_input(json!({ "path": "/tmp/folder" }))
+                        .into(),
+                    acp_thread::PermissionOptions::Flat(vec![
+                        acp_v2::PermissionOption::new(
+                            "yes",
+                            "Allow",
+                            acp_v2::PermissionOptionKind::AllowOnce,
+                        ),
+                        acp_v2::PermissionOption::new(
+                            "always",
+                            "Always allow",
+                            acp_v2::PermissionOptionKind::AllowAlways,
+                        ),
+                        acp_v2::PermissionOption::new(
+                            "no",
+                            "Reject",
+                            acp_v2::PermissionOptionKind::RejectOnce,
+                        ),
+                    ]),
+                    acp_thread::AuthorizationKind::PermissionGrant,
+                    cx,
+                )
+                .expect("request")
+        });
+        cx.run_until_parked();
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        assert_eq!(list["threads"][0]["status"], json!("waiting_for_input"));
+        let pending = requests(&id, &mut cx).await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["title"], json!("Delete the folder"));
+        assert!(
+            pending[0]["input"]
+                .as_str()
+                .is_some_and(|input| input.contains("/tmp/folder")),
+            "{pending:?}"
+        );
+        assert_eq!(
+            pending[0]["options"],
+            json!([
+                { "id": "0", "label": "Allow", "effect": "allow", "is_lasting": false },
+                { "id": "1", "label": "Always allow", "effect": "allow", "is_lasting": true },
+                { "id": "2", "label": "Reject", "effect": "deny", "is_lasting": false },
+            ])
+        );
+        for invalid in [choose("3"), Answer::Decline] {
+            assert!(call(answer(&pending[0], invalid), &mut cx).await.is_err());
+        }
+        call(answer(&pending[0], choose("2")), &mut cx)
+            .await
+            .expect("answer");
+        let acp_thread::RequestPermissionOutcome::Selected(selected) = outcome.await else {
+            panic!("the choice should reach the agent");
+        };
+        assert_eq!(selected.option_id.0.as_ref(), "no");
+        assert!(requests(&id, &mut cx).await.is_empty());
+        assert!(
+            call(answer(&pending[0], choose("0")), &mut cx)
+                .await
+                .is_err(),
+            "a late answer must not count for anything else"
+        );
+
+        let (_, outcome) = thread.update(&mut cx, |thread, cx| {
+            let request = serde_json::from_value(json!({
+                "sessionId": thread.session_id().0.to_string(),
+                "title": "Run tests?",
+                "subject": { "type": "command", "command": "cargo test", "cwd": "/project" },
+                "options": [{ "optionId": "once", "name": "This time", "kind": "allow_once" }],
+            }))
+            .expect("valid request");
+            thread.request_permission(request, cx).expect("request")
+        });
+        cx.run_until_parked();
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        assert_eq!(list["threads"][0]["status"], json!("waiting_for_input"));
+        let pending = requests(&id, &mut cx).await;
+        assert_eq!(
+            pending[0]["access"],
+            json!(["Run: cargo test", "In: /project"])
+        );
+        assert_eq!(pending[0]["options"][1]["label"], json!("Cancel"));
+        call(answer(&pending[0], choose("0")), &mut cx)
+            .await
+            .expect("answer");
+        let acp_v2::RequestPermissionOutcome::Selected(selected) = outcome.await else {
+            panic!("the choice should reach the agent");
+        };
+        assert_eq!(selected.option_id.0.as_ref(), "once");
+
+        let response = thread.update(&mut cx, |thread, cx| {
+            let request: acp_v2::CreateElicitationRequest = serde_json::from_value(json!({
+                "sessionId": thread.session_id().0.to_string(),
+                "message": "Which color?",
+                "mode": "form",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "color": { "type": "string", "enum": ["red", "blue"] },
+                        "count": { "type": "integer", "minimum": 1 },
+                    },
+                    "required": ["color"],
+                },
+            }))
+            .expect("valid question");
+            thread.request_elicitation(request, cx).expect("question")
+        });
+        cx.run_until_parked();
+        let pending = requests(&id, &mut cx).await;
+        assert_eq!(pending[0]["kind"], json!("question"));
+        assert_eq!(pending[0]["fields"][0]["input"], json!("select"));
+        assert_eq!(pending[0]["fields"][0]["is_required"], json!(true));
+        let submit = |values: serde_json::Value| Answer::Submit {
+            values: values.as_object().expect("values").clone(),
+        };
+        for invalid in [
+            json!({}),
+            json!({ "color": "green" }),
+            json!({ "color": "red", "count": "0" }),
+        ] {
+            assert!(
+                call(answer(&pending[0], submit(invalid)), &mut cx)
+                    .await
+                    .is_err()
+            );
+        }
+        let valid = json!({ "color": "blue", "count": "2" });
+        call(answer(&pending[0], submit(valid)), &mut cx)
+            .await
+            .expect("answer");
+        let acp_v2::ElicitationAction::Accept(accepted) = response.await.action else {
+            panic!("the answer should reach the agent");
+        };
+        assert_eq!(
+            json!(accepted.content),
+            json!({ "color": "blue", "count": 2 })
+        );
+        assert!(requests(&id, &mut cx).await.is_empty());
+    }
+
+    #[gpui::test]
     async fn test_threads_access_the_threads_the_user_linked_to(cx: &mut TestAppContext) {
         use agent::{ManagedThreadStatus, SiblingThreadHost as _};
 

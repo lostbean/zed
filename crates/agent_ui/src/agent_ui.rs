@@ -20,6 +20,7 @@ mod model_search;
 mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
+mod remote_access;
 mod system_notifications;
 pub mod terminal_thread_metadata_store;
 #[cfg(any(test, feature = "test-support"))]
@@ -289,6 +290,8 @@ pub(crate) fn agent_sidebar_side(cx: &App) -> &'static str {
 actions!(
     agent,
     [
+        /// Copies the code that lets another device control your agent threads.
+        CopyRemoteAccessCode,
         /// Toggles the menu to create new agent threads.
         ToggleNewThreadMenu,
         /// Toggles the options menu for agent settings and preferences.
@@ -689,6 +692,7 @@ pub fn init(
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     thread_pull_requests::init(cx);
+    remote_access::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
@@ -1199,6 +1203,7 @@ mod tests {
             auto_generate_thread_titles: true,
             max_idle_retained_threads: 5,
             external_agent_thread_tools: false,
+            remote_access: false,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 auto_open: true,
                 default_width: px(300.),

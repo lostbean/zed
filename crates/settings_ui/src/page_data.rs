@@ -9712,6 +9712,29 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "Remote Access",
+                description: "Whether to serve a page on this machine, at port 7842, for controlling agent threads from another device.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.remote_access"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent
+                            .as_ref()?
+                            .remote_access
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .remote_access = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Show Turn Stats",
                 description: "Whether to show turn statistics like elapsed time during generation and final turn duration.",
                 field: Box::new(SettingField {

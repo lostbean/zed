@@ -112,7 +112,7 @@ pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
 mod thread_search_bar;
-mod thread_view;
+pub(crate) mod thread_view;
 pub use message_queue::*;
 pub use thread_view::*;
 
@@ -309,6 +309,46 @@ impl ProfileProvider for Entity<agent::Thread> {
 
     fn profile_downgraded(&self, cx: &App) -> bool {
         self.read(cx).profile_was_downgraded()
+    }
+}
+
+/// Something that a thread or one of its subagents waits for the user to answer.
+pub(crate) enum PendingRequest {
+    Permission {
+        thread: Entity<AcpThread>,
+        id: PermissionRequestId,
+    },
+    Question {
+        thread: Entity<AcpThread>,
+        id: ElicitationEntryId,
+    },
+}
+
+impl PendingRequest {
+    pub(crate) fn id(&self) -> String {
+        match self {
+            Self::Permission { id, .. } => id.to_string(),
+            Self::Question { id, .. } => id.0.to_string(),
+        }
+    }
+
+    pub(crate) fn thread(&self) -> &Entity<AcpThread> {
+        match self {
+            Self::Permission { thread, .. } | Self::Question { thread, .. } => thread,
+        }
+    }
+
+    pub(crate) fn tool_call<'a>(&self, cx: &'a App) -> Option<&'a acp_thread::ToolCall> {
+        let Self::Permission { thread, id } = self else {
+            return None;
+        };
+        let thread = thread.read(cx);
+        let request = thread.permission_request(*id)?;
+        let (_, call) = match request.generic_request() {
+            Some(request) => ThreadView::permission_tool_call(thread, request)?,
+            None => thread.tool_call(request.legacy_tool_call_id()?)?,
+        };
+        Some(call)
     }
 }
 
@@ -673,7 +713,7 @@ impl Conversation {
         cx.notify();
     }
 
-    fn select_permission_option(
+    pub(crate) fn select_permission_option(
         &mut self,
         session_id: &acp_v2::SessionId,
         request_id: PermissionRequestId,
@@ -689,7 +729,7 @@ impl Conversation {
         cx.notify();
     }
 
-    fn cancel_permission_request(
+    pub(crate) fn cancel_permission_request(
         &mut self,
         session_id: &acp_v2::SessionId,
         request_id: PermissionRequestId,
@@ -922,6 +962,38 @@ impl ConversationView {
                 .is_some()
                 || !conversation.elicitation_requests.is_empty()
         })
+    }
+
+    pub(crate) fn conversation(&self) -> Option<&Entity<Conversation>> {
+        Some(&self.as_connected()?.conversation)
+    }
+
+    pub(crate) fn pending_requests(&self, cx: &App) -> Vec<PendingRequest> {
+        let Some(conversation) = self.conversation() else {
+            return Vec::new();
+        };
+        let conversation = conversation.read(cx);
+        let permissions = conversation
+            .permission_requests
+            .iter()
+            .filter_map(|(session_id, ids)| Some((conversation.threads.get(session_id)?, ids)))
+            .flat_map(|(thread, ids)| {
+                ids.iter().map(|id| PendingRequest::Permission {
+                    thread: thread.clone(),
+                    id: *id,
+                })
+            });
+        let questions = conversation
+            .elicitation_requests
+            .iter()
+            .filter_map(|(session_id, ids)| Some((conversation.threads.get(session_id)?, ids)))
+            .flat_map(|(thread, ids)| {
+                ids.iter().map(|id| PendingRequest::Question {
+                    thread: thread.clone(),
+                    id: id.clone(),
+                })
+            });
+        permissions.chain(questions).collect()
     }
 
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {

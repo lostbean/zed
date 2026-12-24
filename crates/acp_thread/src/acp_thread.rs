@@ -1285,6 +1285,12 @@ pub struct ToolCall {
 #[serde(transparent)]
 pub struct PermissionRequestId(Uuid);
 
+impl Display for PermissionRequestId {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 #[derive(Debug)]
 pub struct PermissionRequest {
     pub id: PermissionRequestId,
