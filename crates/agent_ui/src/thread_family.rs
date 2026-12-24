@@ -500,6 +500,16 @@ pub(crate) fn open_or_reopen(
     let (panel, window) = ThreadFamilies::panel_for(thread_id, cx).context(
         "The thread is closed, and no open window has its project. Ask the user to open it.",
     )?;
+    reopen_in(thread_id, &panel, window, cx)
+}
+
+/// Loads a closed thread in the background in the given panel.
+pub(crate) fn reopen_in(
+    thread_id: ThreadId,
+    panel: &Entity<AgentPanel>,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) -> Result<Entity<ConversationView>> {
     let (agent, title) =
         agent_and_title(thread_id, cx).context("The thread is no longer tracked")?;
     window.update(cx, |_, window, cx| {

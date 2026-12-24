@@ -15677,7 +15677,7 @@ mod tests {
         assert_eq!(project["selected_agent"], json!("stub"));
         assert!(!project["name"].as_str().expect("name").is_empty());
         let start = |agent: &str| Action::StartThread {
-            project: project["id"].as_str().expect("id").into(),
+            project: serde_json::from_value(project["target"].clone()).expect("target"),
             agent: agent.into(),
         };
         let first = call(start("stub"), &mut cx).await.expect("start");
@@ -15882,6 +15882,147 @@ mod tests {
     }
 
     #[cfg(feature = "audio")]
+    #[gpui::test]
+    async fn test_closed_projects_can_be_opened_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action, ProjectTarget};
+
+        init_test(cx);
+        let app_state = cx.update(|cx| {
+            let app_state = workspace::AppState::test(cx);
+            workspace::AppState::set_global(app_state.clone(), cx);
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            app_state
+        });
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            "/code",
+            json!({ "one": { "a.txt": "" }, "two": { "b.txt": "" }, ".hidden": {}, "c.txt": "" }),
+        )
+        .await;
+        let project = Project::test(app_state.fs.clone(), [Path::new("/code/one")], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let shown = window
+            .read_with(cx, |window, _| window.workspace().clone())
+            .expect("window");
+        cx.run_until_parked();
+        async fn call(action: Action, cx: &mut TestAppContext) -> Result<serde_json::Value> {
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await
+        }
+        let start = |folder: &str| Action::StartThread {
+            project: ProjectTarget::Folders(vec![folder.into()]),
+            agent: "stub".into(),
+        };
+        let workspaces = |cx: &mut TestAppContext| {
+            window
+                .read_with(cx, |window, _| {
+                    assert_eq!(window.workspace(), &shown, "the shown project stays");
+                    window.workspaces().cloned().collect::<Vec<_>>()
+                })
+                .expect("window")
+        };
+
+        let folders = call(Action::ListFolders(Some("/code".into())), cx)
+            .await
+            .expect("folders");
+        assert_eq!(
+            folders,
+            json!({
+                "path": "/code",
+                "parent": "/",
+                "folders": [
+                    { "name": "one", "path": "/code/one" },
+                    { "name": "two", "path": "/code/two" },
+                ],
+            })
+        );
+        assert!(call(start("/code/missing"), cx).await.is_err());
+        assert!(call(start("/code/c.txt"), cx).await.is_err());
+
+        let (first, again) = futures::join!(
+            cx.spawn({
+                let action = start("/code/two");
+                async move |mut cx| remote_access::handle(action, &mut cx).await
+            }),
+            cx.spawn({
+                let action = start("/code/two");
+                async move |mut cx| remote_access::handle(action, &mut cx).await
+            }),
+        );
+        let first = first.expect("start");
+        assert_eq!(first, again.expect("start"), "it is only opened once");
+        assert_eq!(workspaces(cx).len(), 2);
+        let thread_id = first["thread"].as_str().expect("thread").to_string();
+        let send = |id: &str| Action::SendMessage {
+            thread_id: thread_id.clone(),
+            message_id: id.into(),
+            text: id.into(),
+            attachments: Vec::new(),
+        };
+        call(send("First"), cx).await.expect("send");
+        cx.run_until_parked();
+
+        let close = |cx: &mut TestAppContext| {
+            let opened = workspaces(cx)
+                .into_iter()
+                .find(|workspace| workspace != &shown)
+                .expect("opened");
+            window
+                .update(cx, |window, view, cx| {
+                    window.remove([opened], workspace::RemovalIntent::KeepProject, view, cx)
+                })
+                .expect("window")
+                .detach();
+            cx.run_until_parked();
+            cx.update(crate::thread_family::ThreadFamilies::forget_open_threads);
+            assert_eq!(workspaces(cx).len(), 1);
+        };
+        let read = || Action::ReadThread {
+            thread_id: thread_id.clone(),
+            known: HashMap::default(),
+        };
+        close(cx);
+        let list = call(Action::ListThreads, cx).await.expect("list");
+        assert_eq!(list["threads"][0]["status"], json!("closed"));
+        assert_eq!(list["threads"][0]["can_open"], json!(true));
+        let opening = call(read(), cx).await.expect("read");
+        assert_eq!(opening, json!({ "is_opening": true }));
+        assert_eq!(call(read(), cx).await.expect("read"), opening);
+        let mut thread = opening;
+        for _ in 0..200 {
+            if thread["is_opening"].is_null() {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
+            thread = call(read(), cx).await.expect("read");
+        }
+        assert_eq!(thread["id"], json!(thread_id), "{thread}");
+        assert_eq!(workspaces(cx).len(), 2);
+
+        close(cx);
+        let error = call(send("Second"), cx).await.expect_err("send");
+        assert!(
+            error.to_string().contains("Resuming sessions"),
+            "the message has to get as far as the stub agent, which can't resume: {error}"
+        );
+        assert_eq!(workspaces(cx).len(), 2);
+
+        close(cx);
+        fs.remove_dir(
+            Path::new("/code/two"),
+            fs::RemoveOptions {
+                recursive: true,
+                ignore_if_not_exists: false,
+            },
+        )
+        .await
+        .expect("remove");
+        let error = call(send("Third"), cx).await.expect_err("missing");
+        assert!(error.to_string().contains("/code/two"), "{error}");
+    }
+
     #[gpui::test]
     async fn test_remote_recordings_are_transcribed(cx: &mut TestAppContext) {
         use crate::remote_access::{self, Action};

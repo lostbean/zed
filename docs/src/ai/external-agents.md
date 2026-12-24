@@ -247,13 +247,13 @@ Open the `https://` address it prints on the other device, then run {#action age
 
 Thinking and the details of tool calls, such as edits and command output, load when you open them. Your computer draws Mermaid diagrams for the page. Images that an agent links to are shown when they are in the project.
 
-The plus button starts a thread in one of the projects that are open in Zed, with the agent you choose. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
+The plus button starts a thread with the agent you choose, in a project that is open in Zed, a recent one, or any other folder on your computer. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
 
 Tap the name of a thread to see how full its context window is, what it cost, the agent's plan, and its pull requests. You can also change the model, thinking, effort, and other settings that the agent offers. A change only applies to that thread, unless the agent itself remembers it.
 
 In a wide window, the threads stay beside the conversation, and the details too when there is room. Press `j` or `k` for the next or previous thread, `n` for a new one, `/` to write a message, `Esc` to leave the message box, and `d` to show or hide the details. With a physical keyboard, `Enter` sends and `Shift-Enter` starts a new line.
 
-Your computer has to be awake with Zed running. You can only open threads from projects that are open in Zed.
+Your computer has to be awake with Zed running. When you open a thread or start one in a project that is closed, Zed opens the project beside the others, without changing what your computer shows. A folder that you never opened before starts in [Restricted Mode](../worktree-trust.md) until you trust it on your computer. Projects on [remote servers](../remote-development.md) have to be opened on your computer first.
 
 The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.
 

@@ -60,6 +60,8 @@ let project = null;
 let { threads = [], savedAt: threadsSavedAt = 0 } = read(THREADS_KEY, {});
 let conversation = null;
 let isConnected = false;
+// Whether Zed is still opening the project of the thread.
+let isOpening = false;
 let failures = 0;
 let isFlushing = false;
 let failedSends = 0;
@@ -175,7 +177,7 @@ function renderFeed() {
       meta.append(element("span", "", thread.agent), element("span", "", age(thread.updated_at)));
       post.append(element("h2", "", thread.title));
       if (thread.preview) post.append(element("p", "preview", thread.preview.replace(/[`*#]/g, "")));
-      const status = thread.can_open ? STATUS_LABELS[thread.status] : "Open its project in Zed to read this";
+      const status = thread.can_open ? STATUS_LABELS[thread.status] : "Open its project in Zed on your computer to read this";
       if (status) post.append(element("p", `status ${thread.can_open ? thread.status : ""}`, status));
       const unsent = outbox().filter((message) => message.thread === thread.id);
       if (unsent.length) {
@@ -671,9 +673,18 @@ async function refresh() {
       const reply = await request(`/threads/${id}${known.length ? `?known=${known.join(",")}` : ""}`);
       if (isOutdated()) return;
       setConnected(true);
-      mergeConversation(id, reply);
-      restoreTakenBack(id, conversation.queued);
-      renderConversation();
+      isOpening = Boolean(reply.is_opening);
+      if (isOpening) {
+        // What this device saved of the thread stays readable meanwhile.
+        if (conversation.thread) renderConversation();
+        else byId("conversation").replaceChildren(element("p", "empty", "Opening…"));
+        notice("Opening its project in Zed…");
+        controlsProblem("");
+      } else {
+        mergeConversation(id, reply);
+        restoreTakenBack(id, conversation.queued);
+        renderConversation();
+      }
       // Output keeps coming without changing the entry.
       for (const { node, isRunning } of shownEntries.values()) {
         const details = isRunning && node.querySelector("details[open]");
@@ -703,6 +714,7 @@ async function refresh() {
     if (error.status) {
       setConnected(true);
       notice(error.message, "error");
+      if (id && !conversation.thread) byId("conversation").replaceChildren();
     } else {
       setConnected(false);
       if (id && conversation.thread) renderConversation();
@@ -729,6 +741,7 @@ function show() {
     else discardRecording();
   }
   visit++;
+  isOpening = false;
   lastRendered = lastRenderedFeed = "";
   shownEntries.clear();
   const isPaired = Boolean(localStorage.getItem(CODE_KEY));
@@ -877,7 +890,7 @@ addEventListener("keydown", (event) => {
 for (const width of [isWide, isRoomy]) width.addEventListener("change", show);
 
 for (const button of document.querySelectorAll(".new-thread")) button.onclick = openStarter;
-byId("starter-project").onchange = fillAgents;
+byId("starter-project").onchange = chooseProject;
 byId("starter").querySelector("form").onsubmit = startThread;
 byId("close-starter").onclick = () => byId("starter").close();
 byId("starter").onclick = (event) => {
