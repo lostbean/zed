@@ -68,6 +68,13 @@ impl ThreadFamilies {
         panels.push((panel, window));
     }
 
+    pub(crate) fn panels(cx: &App) -> impl Iterator<Item = (Entity<AgentPanel>, AnyWindowHandle)> {
+        cx.try_global::<Self>()
+            .into_iter()
+            .flat_map(|families| &families.panels)
+            .filter_map(|(panel, window)| Some((panel.upgrade()?, *window)))
+    }
+
     /// Leaves only what is saved, like a restart does.
     #[cfg(test)]
     pub(crate) fn forget_open_threads(cx: &mut App) {
@@ -589,7 +596,7 @@ pub(crate) fn send_user_message(
     })
 }
 
-async fn wait_for_connection(
+pub(crate) async fn wait_for_connection(
     thread_id: ThreadId,
     view: Entity<ConversationView>,
     cx: &mut AsyncApp,

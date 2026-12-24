@@ -4,6 +4,7 @@
 
 mod content;
 pub(crate) mod controls;
+mod new_thread;
 mod requests;
 mod uploads;
 
@@ -13,7 +14,7 @@ use uploads::File;
 
 use crate::{
     CopyRemoteAccessCode,
-    conversation_view::ConversationView,
+    conversation_view::{ConversationView, QueuedMessage},
     thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore},
 };
@@ -52,6 +53,7 @@ const MARKDOWN_SCRIPT: &str = include_str!("remote_access/markdown.js");
 const FILES_SCRIPT: &str = include_str!("remote_access/files.js");
 const VOICE_SCRIPT: &str = include_str!("remote_access/voice.js");
 const CONTROLS_SCRIPT: &str = include_str!("remote_access/controls.js");
+const THREADS_SCRIPT: &str = include_str!("remote_access/threads.js");
 const RECORDER_SCRIPT: &str = include_str!("remote_access/recorder.js");
 const SERVICE_WORKER: &str = include_str!("remote_access/service-worker.js");
 const MANIFEST: &str = include_str!("remote_access/manifest.json");
@@ -200,6 +202,16 @@ pub(crate) enum Action {
         size: usize,
         sample_rate: u32,
     },
+    /// The projects and agents that a new thread can use.
+    ListNewThreadChoices,
+    StartThread {
+        project: String,
+        agent: String,
+    },
+    WithdrawQueuedMessage {
+        thread_id: String,
+        message_id: String,
+    },
     ReadControls(String),
     ChangeSetting {
         thread_id: String,
@@ -327,6 +339,9 @@ fn route(request: &mut Request, access_code: &str) -> Route {
         (Method::Get, "/controls.js") => {
             return Route::Page(CONTROLS_SCRIPT, "text/javascript; charset=utf-8");
         }
+        (Method::Get, "/threads.js") => {
+            return Route::Page(THREADS_SCRIPT, "text/javascript; charset=utf-8");
+        }
         (Method::Get, "/recorder.js") => {
             return Route::Page(RECORDER_SCRIPT, "text/javascript; charset=utf-8");
         }
@@ -351,6 +366,27 @@ fn route(request: &mut Request, access_code: &str) -> Route {
     let segments = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
     match (&method, segments.as_slice()) {
         (Method::Get, ["api", "threads"]) => Route::Call(Action::ListThreads),
+        (Method::Post, ["api", "threads"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                project: String,
+                agent: String,
+            }
+            match read_body::<Body>(request) {
+                Ok(body) => Route::Call(Action::StartThread {
+                    project: body.project,
+                    agent: body.agent,
+                }),
+                Err(error) => error,
+            }
+        }
+        (Method::Get, ["api", "new-thread"]) => Route::Call(Action::ListNewThreadChoices),
+        (Method::Post, ["api", "threads", id, "queued", message_id, "withdraw"]) => {
+            Route::Call(Action::WithdrawQueuedMessage {
+                thread_id: id.to_string(),
+                message_id: message_id.to_string(),
+            })
+        }
         (Method::Get, ["api", "threads", id]) => Route::Call(Action::ReadThread {
             thread_id: id.to_string(),
             known: parse_known(query),
@@ -602,6 +638,28 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             })?;
             Ok(serde_json::json!({}))
         }
+        Action::ListNewThreadChoices => {
+            let projects = cx.update(|cx| new_thread::choices(cx));
+            Ok(serde_json::json!({ "projects": projects }))
+        }
+        Action::StartThread { project, agent } => {
+            let thread_id = new_thread::start(&project, &agent, cx).await?;
+            Ok(serde_json::json!({ "thread": thread_id.to_key_string() }))
+        }
+        Action::WithdrawQueuedMessage {
+            thread_id,
+            message_id,
+        } => {
+            cx.update(|cx| {
+                let (_, view) = find_open_view(&thread_id, cx)?;
+                let was_waiting = view.read(cx).root_thread_view().is_some_and(|view| {
+                    view.update(cx, |view, cx| view.withdraw_queued_message(&message_id, cx))
+                });
+                anyhow::ensure!(was_waiting, "The agent already received this message.");
+                Ok(())
+            })?;
+            Ok(serde_json::json!({}))
+        }
         Action::ReadControls(thread_id) => {
             let (thread_id, view) = cx.update(|cx| find_open_view(&thread_id, cx))?;
             controls::read(thread_id, view, cx).await
@@ -806,7 +864,7 @@ struct Conversation {
     changed: Vec<ChangedEntry>,
     has_earlier_entries: bool,
     /// Messages that wait for the agent to finish.
-    queued: Vec<String>,
+    queued: Vec<QueuedMessage>,
     requests: Vec<requests::Request>,
     error: Option<String>,
     dictation_error: Option<String>,
@@ -923,7 +981,7 @@ fn read_thread(
         .collect();
     let queued = view
         .root_thread_view()
-        .map(|view| view.read(cx).queued_message_texts())
+        .map(|view| view.read(cx).queued_messages())
         .unwrap_or_default();
     Ok(Conversation {
         thread: summarize(metadata, cx),

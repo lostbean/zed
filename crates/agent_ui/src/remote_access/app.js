@@ -10,9 +10,9 @@ const STATUS_LABELS = {
 const OUTBOX_KEY = "zed-outbox";
 const DRAFTS_KEY = "zed-drafts";
 const THREADS_KEY = "zed-threads";
-// Changes with the form of the entries.
-const CONVERSATION_KEY = "zed-conversation2-";
-const OLD_CONVERSATION_KEY = "zed-conversation-";
+// Changes with the form of the conversation.
+const CONVERSATION_KEY = "zed-conversation3-";
+const ALL_CONVERSATIONS_KEY = "zed-conversation";
 const MAX_SAVED_CONVERSATIONS = 20;
 const CONVERSATION_DELAY = 1500;
 const FEED_DELAY = 4000;
@@ -191,7 +191,7 @@ function renderFeed() {
       };
       return post;
     });
-  if (!posts.length) posts.push(element("p", "empty", "No threads yet. Start one in Zed and it will show up here."));
+  if (!posts.length) posts.push(element("p", "empty", "No threads yet. Start one with the plus button."));
   byId("feed").replaceChildren(...posts);
   if (focused) posts.find((post) => post.dataset.id === focused)?.focus({ preventScroll: true });
 }
@@ -406,11 +406,7 @@ function renderConversation() {
   if (thread.has_earlier_entries) nodes.unshift(element("p", "empty", "Earlier messages are in Zed."));
   if (!nodes.length && !unsent.length) nodes.push(element("p", "empty", thread.status === "idle" ? "No messages yet." : "Opening…"));
   else if (thread.status === "running") nodes.push(element("p", "status running", "Working"));
-  for (const text of queued) {
-    const node = element("div", "entry user unsent");
-    node.append(element("p", "", text), element("div", "delivery", "In Zed, waiting for the agent to finish"));
-    nodes.push(node);
-  }
+  nodes.push(...queued.map(renderQueued));
   nodes.push(...unsent.map(renderUnsent));
   replaceNodes(byId("conversation"), nodes);
   if (isFirst || isAtEnd) scrollTo(0, page.scrollHeight);
@@ -676,6 +672,7 @@ async function refresh() {
       if (isOutdated()) return;
       setConnected(true);
       mergeConversation(id, reply);
+      restoreTakenBack(id, conversation.queued);
       renderConversation();
       // Output keeps coming without changing the entry.
       for (const { node, isRunning } of shownEntries.values()) {
@@ -743,6 +740,7 @@ function show() {
   byId("conversation").hidden = byId("reply").hidden = !isPaired || !id;
   byId("back").hidden = !isPaired || !id || isWide.matches;
   byId("stop").hidden = true;
+  byId("new-thread").hidden = !isPaired || Boolean(id) || isWide.matches;
   byId("more").hidden = !isPaired || !id;
   byId("overview").textContent = "Details";
   closeDetails();
@@ -865,6 +863,7 @@ function openNeighbor(step) {
 const SHORTCUTS = {
   j: () => openNeighbor(1),
   k: () => openNeighbor(-1),
+  n: () => openStarter(),
   "/": () => byId("message").focus(),
   d: () => toggleDetails(),
 };
@@ -876,6 +875,14 @@ addEventListener("keydown", (event) => {
   SHORTCUTS[event.key]();
 });
 for (const width of [isWide, isRoomy]) width.addEventListener("change", show);
+
+for (const button of document.querySelectorAll(".new-thread")) button.onclick = openStarter;
+byId("starter-project").onchange = fillAgents;
+byId("starter").querySelector("form").onsubmit = startThread;
+byId("close-starter").onclick = () => byId("starter").close();
+byId("starter").onclick = (event) => {
+  if (event.target === byId("starter")) byId("starter").close();
+};
 
 byId("back").onclick = () => {
   location.hash = "";
@@ -894,7 +901,7 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
   lastRendered = "";
   if (threadId()) renderConversation();
 });
-for (const key of Object.keys(localStorage)) if (key.startsWith(OLD_CONVERSATION_KEY)) localStorage.removeItem(key);
+for (const key of Object.keys(localStorage)) if (key.startsWith(ALL_CONVERSATIONS_KEY) && !key.startsWith(CONVERSATION_KEY)) localStorage.removeItem(key);
 show();
 adoptNotes();
 cleanFiles().catch(console.warn);

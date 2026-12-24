@@ -15520,7 +15520,25 @@ mod tests {
         let thread = call(read(known), &mut cx).await.expect("read");
         assert_eq!(thread["order"], json!([0, 1, 2]));
         assert_eq!(thread["changed"], json!([changed[1]]));
-        assert_eq!(thread["queued"], json!(["From afar"]));
+        let queued = thread["queued"].as_array().expect("queued").clone();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["text"], json!("From afar"));
+        assert_eq!(queued[0]["is_only_text"], json!(true));
+
+        call(send("third"), &mut cx).await.expect("send");
+        cx.run_until_parked();
+        let withdraw = || Action::WithdrawQueuedMessage {
+            thread_id: id.clone(),
+            message_id: queued[0]["id"].as_str().expect("id").to_string(),
+        };
+        call(withdraw(), &mut cx).await.expect("withdraw");
+        let thread = call(read(HashMap::default()), &mut cx).await.expect("read");
+        assert_eq!(thread["queued"].as_array().map(Vec::len), Some(1));
+        assert_ne!(thread["queued"][0]["id"], queued[0]["id"]);
+        assert!(
+            call(withdraw(), &mut cx).await.is_err(),
+            "already withdrawn"
+        );
 
         call(Action::StopThread(id.clone()), &mut cx)
             .await
@@ -15637,6 +15655,66 @@ mod tests {
         assert_eq!(mime_type, "image/svg+xml");
         assert!(String::from_utf8_lossy(&svg).contains("<svg"));
         assert!(draw(diagram("not a diagram"), &mut cx).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_threads_can_be_started_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action};
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let _connection = crate::test_support::set_stub_agent_connection(connection.clone());
+        panel.update(&mut cx, |panel, _| panel.selected_agent = Agent::Stub);
+        async fn call(action: Action, cx: &mut VisualTestContext) -> Result<serde_json::Value> {
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await
+        }
+
+        let choices = call(Action::ListNewThreadChoices, &mut cx)
+            .await
+            .expect("choices");
+        let project = &choices["projects"][0];
+        assert_eq!(project["selected_agent"], json!("stub"));
+        assert!(!project["name"].as_str().expect("name").is_empty());
+        let start = |agent: &str| Action::StartThread {
+            project: project["id"].as_str().expect("id").into(),
+            agent: agent.into(),
+        };
+        let first = call(start("stub"), &mut cx).await.expect("start");
+        let again = call(start("stub"), &mut cx).await.expect("start");
+        assert_eq!(first, again, "an empty thread is used again");
+        assert!(call(start("unknown"), &mut cx).await.is_err());
+
+        let thread_id = first["thread"].as_str().expect("thread").to_string();
+        let read = || Action::ReadThread {
+            thread_id: thread_id.clone(),
+            known: HashMap::default(),
+        };
+        let thread = call(read(), &mut cx).await.expect("read");
+        assert_eq!(thread["order"], json!([]));
+        call(
+            Action::SendMessage {
+                thread_id: thread_id.clone(),
+                message_id: "started".into(),
+                text: "Hello".into(),
+                attachments: Vec::new(),
+            },
+            &mut cx,
+        )
+        .await
+        .expect("send");
+        cx.run_until_parked();
+        let thread = call(read(), &mut cx).await.expect("read");
+        assert_eq!(
+            thread["changed"][0]["entry"]["text"],
+            json!("Hello"),
+            "{thread}"
+        );
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        assert_eq!(list["threads"][0]["id"], json!(thread_id));
+
+        let next = call(start("stub"), &mut cx).await.expect("start");
+        assert_ne!(next, first, "a thread with messages is left alone");
     }
 
     #[gpui::test]

@@ -227,7 +227,7 @@ With this setting on, you can also [reference any thread](./agent-panel.md#refer
 
 ## Controlling Threads from Another Device {#remote-access}
 
-Zed can serve a small page for controlling agent threads from a phone or another computer. You can read, message, and stop threads there, and answer their permission requests and questions. It is off by default. To turn it on, add this to your settings:
+Zed can serve a small page for controlling agent threads from a phone or another computer. You can start, read, message, and stop threads there, and answer their permission requests and questions. It is off by default. To turn it on, add this to your settings:
 
 ```json [settings]
 {
@@ -247,9 +247,11 @@ Open the `https://` address it prints on the other device, then run {#action age
 
 Thinking and the details of tool calls, such as edits and command output, load when you open them. Your computer draws Mermaid diagrams for the page. Images that an agent links to are shown when they are in the project.
 
+The plus button starts a thread in one of the projects that are open in Zed, with the agent you choose. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
+
 Tap the name of a thread to see how full its context window is, what it cost, the agent's plan, and its pull requests. You can also change the model, thinking, effort, and other settings that the agent offers. A change only applies to that thread, unless the agent itself remembers it.
 
-In a wide window, the threads stay beside the conversation, and the details too when there is room. Press `j` or `k` for the next or previous thread, `/` to write a message, `Esc` to leave the message box, and `d` to show or hide the details. With a physical keyboard, `Enter` sends and `Shift-Enter` starts a new line.
+In a wide window, the threads stay beside the conversation, and the details too when there is room. Press `j` or `k` for the next or previous thread, `n` for a new one, `/` to write a message, `Esc` to leave the message box, and `d` to show or hide the details. With a physical keyboard, `Enter` sends and `Shift-Enter` starts a new line.
 
 Your computer has to be awake with Zed running. You can only open threads from projects that are open in Zed.
 

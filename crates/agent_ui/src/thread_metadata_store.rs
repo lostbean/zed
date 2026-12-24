@@ -1665,6 +1665,14 @@ impl ThreadMetadataStore {
         _event: &crate::conversation_view::RootThreadUpdated,
         cx: &mut Context<Self>,
     ) {
+        self.record(&conversation_view, cx);
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        conversation_view: &Entity<crate::ConversationView>,
+        cx: &mut Context<Self>,
+    ) {
         let view = conversation_view.read(cx);
         let thread_id = view.thread_id;
         let Some(thread) = view.root_thread(cx) else {
