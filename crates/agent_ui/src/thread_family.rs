@@ -17,6 +17,7 @@ use workspace::PathList;
 
 use crate::{
     Agent, DEFAULT_THREAD_TITLE,
+    account_usage::AccountKey,
     agent_panel::{AgentPanel, AgentPanelSiblingHost},
     conversation_view::{ConversationView, ThreadView},
     message_editor::SessionCapabilities,
@@ -53,6 +54,7 @@ struct Member {
     /// Kept so that a closed thread can still be identified.
     title: SharedString,
     agent: Agent,
+    account: AccountKey,
     /// Keeps the creator's list of threads current.
     _subscriptions: Vec<Subscription>,
 }
@@ -85,12 +87,14 @@ impl ThreadFamilies {
         view: &Entity<ConversationView>,
         panel: WeakEntity<AgentPanel>,
         window: AnyWindowHandle,
+        project: &Entity<Project>,
         cx: &mut App,
     ) {
         let conversation = view.read(cx);
         let thread_id = conversation.thread_id;
         let title = conversation.title(cx);
         let agent = conversation.agent_key().clone();
+        let account = AccountKey::new(agent.id(), project, cx);
         let members = &mut cx.default_global::<Self>().members;
         members.insert(
             thread_id,
@@ -100,12 +104,33 @@ impl ThreadFamilies {
                 window,
                 title,
                 agent,
+                account,
                 _subscriptions: Vec::new(),
             },
         );
         if creator(thread_id, cx).is_some() {
             Self::observe_for_creator(thread_id, cx);
         }
+    }
+
+    /// How many open threads are using the account right now, in any window.
+    pub(crate) fn running_threads(account: &AccountKey, cx: &App) -> usize {
+        let Some(families) = cx.try_global::<Self>() else {
+            return 0;
+        };
+        families
+            .members
+            .values()
+            .filter(|member| {
+                member.account == *account
+                    && member.view.upgrade().is_some_and(|view| {
+                        matches!(
+                            view.read(cx).managed_status(cx),
+                            ManagedThreadStatus::Running | ManagedThreadStatus::WaitingForInput
+                        )
+                    })
+            })
+            .count()
     }
 
     pub(crate) fn set_creator(

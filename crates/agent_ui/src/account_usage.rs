@@ -203,6 +203,30 @@ impl LimitUsage {
         }
     }
 
+    /// Unlike `percent_left`, this counts a week whose reset has passed as unused, because
+    /// nothing has been read since that says otherwise.
+    fn week_left(&self, now: DateTime<Utc>) -> Option<WeekLeft> {
+        let Some(mut resets_at) = self.resets_at else {
+            return Some(WeekLeft {
+                percent_left: (100. - self.used_percent?).clamp(0., 100.),
+                resets_at: now + WEEK,
+            });
+        };
+        if resets_at > now {
+            return Some(WeekLeft {
+                percent_left: (100. - self.used_percent?).clamp(0., 100.),
+                resets_at,
+            });
+        }
+        while resets_at <= now {
+            resets_at += WEEK;
+        }
+        Some(WeekLeft {
+            percent_left: 100.,
+            resets_at,
+        })
+    }
+
     fn name(&self) -> String {
         self.label
             .clone()
@@ -254,6 +278,27 @@ impl PoolUsage {
             .chain(mark_end)
             .max()
     }
+}
+
+/// What a pool compares between accounts. Only the limits of the plan count, because a limit of
+/// a single model doesn't stop the others.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Allowance {
+    /// `None` when unknown.
+    pub week: Option<WeekLeft>,
+    /// Set while the account is at a limit.
+    pub reached: Option<Reached>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WeekLeft {
+    pub percent_left: f64,
+    pub resets_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Reached {
+    pub usable_at: Option<DateTime<Utc>>,
 }
 
 /// The last known usage of one account.
@@ -393,6 +438,19 @@ impl AccountUsage {
             .iter()
             .find(|limit| limit.window == Some(WEEK))?;
         Some(format!("{}% left this week", weekly.percent_left(now)?))
+    }
+
+    pub(crate) fn allowance(&self, now: DateTime<Utc>) -> Allowance {
+        let Some(plan) = self.plan_pool() else {
+            return Allowance::default();
+        };
+        let weekly = plan.limits.iter().find(|limit| limit.window == Some(WEEK));
+        Allowance {
+            week: weekly.and_then(|limit| limit.week_left(now)),
+            reached: plan.is_reached(now).then(|| Reached {
+                usable_at: plan.latest_reached_reset(now),
+            }),
+        }
     }
 
     fn limits_for_agents(&self, now: DateTime<Utc>) -> Vec<agent::AgentUsageLimit> {
@@ -1334,6 +1392,68 @@ mod tests {
                 "Received 1 d ago"
             ]
         );
+    }
+
+    #[test]
+    fn allowance_counts_only_the_plan() {
+        let friday = time(FRIDAY);
+        let allowance = |usage: &AccountUsage, now| {
+            let allowance = usage.allowance(now);
+            (
+                allowance
+                    .week
+                    .map(|week| (week.percent_left, format_timestamp(week.resets_at))),
+                allowance.reached,
+            )
+        };
+        let next_friday = || format_timestamp(friday + WEEK);
+
+        let used = usage(&[plan(weekly(44., FRIDAY))]);
+        assert_eq!(
+            allowance(&used, now()),
+            (Some((56., FRIDAY.to_string())), None)
+        );
+        // A passed reset without a new reading counts as an unused week.
+        let after = friday + TimeDelta::minutes(1);
+        assert_eq!(allowance(&used, after), (Some((100., next_friday())), None));
+        assert_eq!(
+            allowance(&used, after + WEEK).0,
+            Some((100., format_timestamp(friday + WEEK * 2)))
+        );
+        assert_eq!(
+            AccountUsage::default().allowance(now()),
+            Allowance::default()
+        );
+
+        let five_hour = QuotaMeter::new("five_hour")
+            .window("PT5H".to_string())
+            .used_percent(100.)
+            .resets_at("2026-12-24T15:00:00Z".to_string());
+        let both = usage(&[snapshot(vec![(
+            "plan",
+            vec![weekly(10., FRIDAY), five_hour.clone()],
+        )])]);
+        assert_eq!(
+            allowance(&both, now()).1,
+            Some(Reached {
+                usable_at: Some(time("2026-12-24T15:00:00Z"))
+            })
+        );
+        let both = usage(&[snapshot(vec![(
+            "plan",
+            vec![weekly(100., FRIDAY), five_hour],
+        )])]);
+        assert_eq!(
+            allowance(&both, now()).1,
+            Some(Reached {
+                usable_at: Some(friday)
+            })
+        );
+        let model = usage(&[snapshot(vec![
+            ("plan", vec![weekly(10., FRIDAY)]),
+            ("seven_day_opus", vec![weekly(100., FRIDAY)]),
+        ])]);
+        assert_eq!(allowance(&model, now()).1, None);
     }
 
     #[test]

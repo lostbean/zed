@@ -39,6 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::account_usage::{self, AccountKey, AccountUsageStore};
 use crate::agent_connection_store::AgentConnectionStore;
+use crate::agent_pools::{self, AgentChoice, PickReason, PoolPick};
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
@@ -263,8 +264,16 @@ struct LastCreatedEntryKind {
     entry_kind: AgentPanelEntryKind,
 }
 
+/// The pool that gave the panel its selected agent. It only counts while that agent is selected.
+#[derive(Clone)]
+struct SelectedPool {
+    name: SharedString,
+    account: AgentId,
+}
+
 struct SourcePanelInitialization {
     agent: Agent,
+    selected_pool: Option<SelectedPool>,
     initial_content: Option<AgentInitialContent>,
 }
 
@@ -1267,6 +1276,7 @@ pub struct AgentPanel {
     new_user_onboarding: Entity<AgentPanelOnboarding>,
     new_user_onboarding_upsell_dismissed: AtomicBool,
     selected_agent: Agent,
+    selected_pool: Option<SelectedPool>,
     _thread_view_subscription: Option<Subscription>,
     _active_thread_focus_subscription: Option<Subscription>,
     _base_view_observation: Option<Subscription>,
@@ -1689,6 +1699,7 @@ impl AgentPanel {
             new_user_onboarding: onboarding,
             thread_store,
             selected_agent: Agent::default(),
+            selected_pool: None,
             _thread_view_subscription: None,
             _active_thread_focus_subscription: None,
             new_user_onboarding_upsell_dismissed: AtomicBool::new(OnboardingUpsell::dismissed(cx)),
@@ -1764,6 +1775,73 @@ impl AgentPanel {
         } else {
             self.selected_agent.clone()
         }
+    }
+
+    /// What the next new thread starts from.
+    fn selected_choice(&self, cx: &App) -> AgentChoice {
+        let agent = self.selected_agent(cx);
+        match &self.selected_pool {
+            Some(pool)
+                if pool.account == agent.id()
+                    && !agent_pools::accounts(&pool.name, &self.project, cx).is_empty() =>
+            {
+                AgentChoice::Pool(pool.name.clone())
+            }
+            _ => AgentChoice::Agent(agent),
+        }
+    }
+
+    fn choice_of(&self, conversation_view: &Entity<ConversationView>, cx: &App) -> AgentChoice {
+        let conversation_view = conversation_view.read(cx);
+        AgentChoice::of_thread(
+            conversation_view.thread_id,
+            conversation_view.agent_key().clone(),
+            &self.project,
+            cx,
+        )
+    }
+
+    /// The agent for a new thread, with the pick that chose it when a pool is selected.
+    fn agent_for_new_thread(&mut self, cx: &mut Context<Self>) -> (Agent, Option<PoolPick>) {
+        let pool = match self.selected_choice(cx) {
+            AgentChoice::Agent(agent) => return (agent, None),
+            AgentChoice::Pool(pool) => pool,
+        };
+        let Some(pick) = agent_pools::pick_account(&pool, &self.project, cx) else {
+            return (self.selected_agent(cx), None);
+        };
+        self.selected_pool = Some(SelectedPool {
+            name: pool.clone(),
+            account: pick.account.clone(),
+        });
+        let agent = Agent::from(pick.account.clone());
+        if self.selected_agent != agent {
+            self.selected_agent = agent.clone();
+            self.serialize(cx);
+        }
+        (agent, Some(pick.into_record(pool, PickReason::Selected)))
+    }
+
+    fn save_pool_pick(&self, thread_id: ThreadId, pick: Option<PoolPick>, cx: &mut App) {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.set_pool_pick(thread_id, pick, cx);
+        });
+    }
+
+    /// Makes an empty draft follow the selected choice without rebuilding it. Returns whether
+    /// that worked, which needs the choice to lead to the agent that the draft already has.
+    fn retarget_empty_draft(
+        &mut self,
+        draft: &Entity<ConversationView>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (agent, pick) = self.agent_for_new_thread(cx);
+        let draft = draft.read(cx);
+        if *draft.agent_key() != agent {
+            return false;
+        }
+        self.save_pool_pick(draft.thread_id, pick, cx);
+        true
     }
 
     fn should_restore_agent(&self, agent: &Agent, cx: &App) -> bool {
@@ -1930,7 +2008,7 @@ impl AgentPanel {
         if let Some(draft) = self.draft_thread.clone()
             && self.active_thread_is_draft(cx)
             && !self.active_view_is_new_draft(cx)
-            && *draft.read(cx).agent_key() == self.selected_agent
+            && self.choice_of(&draft, cx) == self.selected_choice(cx)
         {
             self.set_base_view(
                 BaseView::AgentThread {
@@ -1949,7 +2027,9 @@ impl AgentPanel {
                 self.draft_thread = None;
                 self._draft_editor_observation = None;
                 self.insert_retained_thread(draft_id, draft, cx);
-            } else if *draft.read(cx).agent_key() != self.selected_agent {
+            } else if self.choice_of(&draft, cx) != self.selected_choice(cx)
+                && !self.retarget_empty_draft(&draft, cx)
+            {
                 let old_draft_id = draft.read(cx).thread_id;
                 ThreadMetadataStore::global(cx).update(cx, |store, cx| {
                     store.delete(old_draft_id, cx);
@@ -2083,7 +2163,55 @@ impl AgentPanel {
         }
 
         self.selected_agent = action.agent.clone().into();
+        self.selected_pool = None;
         self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+    }
+
+    fn new_pool_thread(&mut self, pool: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_open_project(cx) {
+            return;
+        }
+        let Some(account) = agent_pools::accounts(&pool, &self.project, cx)
+            .into_iter()
+            .next()
+        else {
+            self.show_empty_pool_error(&pool, cx);
+            return;
+        };
+        self.selected_agent = account.clone().into();
+        self.selected_pool = Some(SelectedPool {
+            name: pool,
+            account,
+        });
+        self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+    }
+
+    fn show_empty_pool_error(&self, pool: &str, cx: &mut App) {
+        let message = format!("None of the agents in {pool} are available in this project.");
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            struct EmptyPoolToast;
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_toast(
+                        workspace::Toast::new(
+                            workspace::notifications::NotificationId::unique::<EmptyPoolToast>(),
+                            message,
+                        )
+                        .on_click("Open Settings", |window, cx| {
+                            window.dispatch_action(
+                                Box::new(zed_actions::OpenSettingsAt {
+                                    path: "agent_servers".to_string(),
+                                    target: None,
+                                }),
+                                cx,
+                            );
+                        }),
+                        cx,
+                    );
+                })
+                .log_err();
+        });
     }
 
     fn set_selected_agent_and_persist(&mut self, agent: Agent, cx: &mut Context<Self>) {
@@ -2116,6 +2244,7 @@ impl AgentPanel {
         );
 
         if matches!(self.base_view, BaseView::AgentThread { .. }) && showing_new_draft {
+            self.selected_pool = None;
             self.set_selected_agent_and_persist(agent, cx);
             self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
             cx.notify();
@@ -3118,10 +3247,9 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ConversationView> {
-        let desired_agent = self.selected_agent(cx);
-        if let Some(draft) = &self.draft_thread {
+        if let Some(draft) = self.draft_thread.clone() {
             let draft_entity = draft.entity_id();
-            let agent_matches = *draft.read(cx).agent_key() == desired_agent;
+            let choice_matches = self.choice_of(&draft, cx) == self.selected_choice(cx);
             let has_editor_content = draft.read(cx).root_thread_view().is_some_and(|tv| {
                 !tv.read(cx)
                     .message_editor
@@ -3143,12 +3271,13 @@ impl AgentPanel {
                     if conversation_view.entity_id() == draft_entity
             );
 
-            if agent_matches
+            if choice_matches
                 || has_editor_content
                 || draft.read(cx).has_pending_selections()
                 || !draft_is_active
+                || self.retarget_empty_draft(&draft, cx)
             {
-                return draft.clone();
+                return draft;
             }
 
             // Clean up the old empty draft's metadata so it doesn't
@@ -3162,19 +3291,12 @@ impl AgentPanel {
             self._draft_editor_observation = None;
         }
 
+        let (agent, pick) = self.agent_for_new_thread(cx);
         let thread = self.create_agent_thread_with_server(
-            desired_agent,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            source,
-            window,
-            cx,
+            agent, None, None, None, None, None, None, source, window, cx,
         );
 
+        self.save_pool_pick(thread.conversation_view.read(cx).thread_id, pick, cx);
         self.draft_thread = Some(thread.conversation_view.clone());
         self.observe_draft_editor(&thread.conversation_view, cx);
         thread.conversation_view
@@ -3620,15 +3742,18 @@ impl AgentPanel {
             .filter(|view| view.read(cx).has_user_submitted_prompt(cx))
             .cloned();
         let blocks = thread_family::side_chat_prompt(original.as_ref(), quote, &self.project, cx);
-        let (agent, work_dirs) = match &original {
+        let (agent, pick, work_dirs) = match &original {
             Some(original) => {
                 let original = original.read(cx);
                 let work_dirs = original
                     .root_thread(cx)
                     .and_then(|thread| thread.read(cx).work_dirs().cloned());
-                (original.agent_key().clone(), work_dirs)
+                (original.agent_key().clone(), None, work_dirs)
             }
-            None => (self.selected_agent(cx), None),
+            None => {
+                let (agent, pick) = self.agent_for_new_thread(cx);
+                (agent, pick, None)
+            }
         };
         let conversation_view = self
             .create_agent_thread_with_server(
@@ -3647,6 +3772,7 @@ impl AgentPanel {
                 cx,
             )
             .conversation_view;
+        self.save_pool_pick(conversation_view.read(cx).thread_id, pick, cx);
         if let Some(original) = original {
             let side_chat = conversation_view.read(cx).thread_id;
             let original = original.read(cx).thread_id;
@@ -3699,7 +3825,11 @@ impl AgentPanel {
             return;
         }
 
-        let agent = agent_choice.unwrap_or_else(|| self.selected_agent(cx));
+        let is_new = agent_choice.is_none();
+        let (agent, pick) = match agent_choice {
+            Some(agent) => (agent, None),
+            None => self.agent_for_new_thread(cx),
+        };
         let thread = self.create_agent_thread_with_server(
             agent,
             None,
@@ -3712,6 +3842,9 @@ impl AgentPanel {
             window,
             cx,
         );
+        if is_new {
+            self.save_pool_pick(thread.conversation_view.read(cx).thread_id, pick, cx);
+        }
         self.set_base_view(thread.into(), focus, window, cx);
     }
 
@@ -4495,6 +4628,13 @@ impl AgentPanel {
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             let conversation_view = conversation_view.read(cx);
             let thread_agent = conversation_view.agent_key().clone();
+            self.selected_pool = ThreadMetadataStore::global(cx)
+                .read(cx)
+                .pool_pick(conversation_view.thread_id)
+                .map(|pick| SelectedPool {
+                    name: pick.pool.clone(),
+                    account: pick.account.clone(),
+                });
             if self.selected_agent != thread_agent {
                 self.selected_agent = thread_agent;
                 self.serialize(cx);
@@ -4851,7 +4991,14 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let project = self.project.clone();
 
-        self.set_selected_agent_and_persist(agent.clone(), cx);
+        let is_pool_pick = self
+            .selected_pool
+            .as_ref()
+            .is_some_and(|pool| pool.account == agent.id());
+        // The user chose the pool, not this account, so other projects shouldn't start with it.
+        if !is_pool_pick {
+            self.set_selected_agent_and_persist(agent.clone(), cx);
+        }
 
         let server = server_override
             .unwrap_or_else(|| agent.server(self.fs.clone(), self.thread_store.clone()));
@@ -4886,6 +5033,7 @@ impl AgentPanel {
             &conversation_view,
             cx.weak_entity(),
             window.window_handle(),
+            &self.project,
             cx,
         );
 
@@ -5640,6 +5788,7 @@ impl AgentPanel {
         let source_panel = source_panel.read(cx);
         Some(SourcePanelInitialization {
             agent: source_panel.restorable_agent_selection(cx),
+            selected_pool: source_panel.selected_pool.clone(),
             initial_content: source_panel.active_initial_content(cx),
         })
     }
@@ -5663,15 +5812,18 @@ impl AgentPanel {
         };
 
         let mut initialized = false;
-        if self.selected_agent != initialization.agent {
-            self.selected_agent = initialization.agent.clone();
+        let previous_choice = self.selected_choice(cx);
+        let previous_agent = std::mem::replace(&mut self.selected_agent, initialization.agent);
+        self.selected_pool = initialization.selected_pool;
+        if self.selected_agent != previous_agent || self.selected_choice(cx) != previous_choice {
             self.serialize(cx);
             initialized = true;
         }
 
         if let Some(initial_content) = initialization.initial_content {
+            let (agent, pick) = self.agent_for_new_thread(cx);
             let thread = self.create_agent_thread_with_server(
-                initialization.agent,
+                agent,
                 None,
                 None,
                 None,
@@ -5682,6 +5834,7 @@ impl AgentPanel {
                 window,
                 cx,
             );
+            self.save_pool_pick(thread.conversation_view.read(cx).thread_id, pick, cx);
             self.draft_thread = Some(thread.conversation_view.clone());
             self.observe_draft_editor(&thread.conversation_view, cx);
             self.set_base_view(thread.into(), false, window, cx);
@@ -6282,8 +6435,11 @@ impl AgentPanel {
         let new_thread_menu_builder: Rc<
             dyn Fn(&mut Window, &mut App) -> Option<Entity<ContextMenu>>,
         > = {
-            let selected_agent = self.selected_agent.clone();
-            let is_agent_selected = move |agent: Agent| selected_agent == agent;
+            let selected_choice = self.selected_choice(cx);
+            let is_agent_selected = {
+                let selected_choice = selected_choice.clone();
+                move |agent: Agent| selected_choice == AgentChoice::Agent(agent)
+            };
 
             let workspace = self.workspace.clone();
             let is_via_collab = workspace
@@ -6305,6 +6461,7 @@ impl AgentPanel {
                 let workspace = workspace.clone();
                 let agent_server_store = agent_server_store.clone();
                 let is_agent_selected = is_agent_selected.clone();
+                let selected_choice = selected_choice.clone();
                 let project = project.clone();
                 let menu = ContextMenu::build_persistent(window, cx, move |menu, _window, cx| {
                     let usage_store = AccountUsageStore::try_global(cx);
@@ -6403,6 +6560,50 @@ impl AgentPanel {
                                 })
                                 .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
                                 .collect::<Vec<_>>();
+
+                            let pools = agent_pools::pool_names(&project, cx);
+                            if !pools.is_empty() {
+                                menu = menu.separator().header("Pools");
+                            }
+                            for pool in pools {
+                                let pick = agent_pools::pick_account(&pool, &project, cx);
+                                let details =
+                                    agent_pools::describe_accounts(pick.as_ref(), &project, cx);
+                                let entry = ContextMenuEntry::new(agent_pools::menu_label(
+                                    &pool,
+                                    pick.as_ref(),
+                                ))
+                                .documentation_aside(aside_side, move |_| {
+                                    v_flex()
+                                        .gap_1()
+                                        .children(details.iter().map(|line| {
+                                            Label::new(line.clone()).size(LabelSize::Small)
+                                        }))
+                                        .into_any_element()
+                                })
+                                .when(
+                                    !showing_terminal
+                                        && selected_choice == AgentChoice::Pool(pool.clone()),
+                                    |this| this.action(Box::new(NewThread)),
+                                )
+                                .icon(IconName::Split)
+                                .icon_color(Color::Muted)
+                                .disabled(is_via_collab)
+                                .handler({
+                                    let workspace = workspace.clone();
+                                    move |window, cx| {
+                                        let panel = workspace.upgrade().and_then(|workspace| {
+                                            workspace.read(cx).panel::<AgentPanel>(cx)
+                                        });
+                                        if let Some(panel) = panel {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.new_pool_thread(pool.clone(), window, cx);
+                                            });
+                                        }
+                                    }
+                                });
+                                menu = menu.item(entry);
+                            }
 
                             if !agent_items.is_empty() {
                                 menu = menu.separator().header("External Agents");
@@ -6510,6 +6711,10 @@ impl AgentPanel {
             self.selected_agent.icon()
         };
         let selected_agent_label_for_tooltip = selected_agent_label.clone();
+        let selected_agent_meta = match self.selected_choice(cx) {
+            AgentChoice::Pool(pool) if !showing_terminal => format!("Picked by {pool}").into(),
+            _ => SharedString::from("Selected Agent"),
+        };
 
         let selected_agent = div()
             .id("selected_agent_icon")
@@ -6530,7 +6735,7 @@ impl AgentPanel {
                 Tooltip::with_meta(
                     selected_agent_label_for_tooltip.clone(),
                     None,
-                    "Selected Agent",
+                    selected_agent_meta.clone(),
                     cx,
                 )
             });
@@ -7535,6 +7740,242 @@ mod tests {
         let agents = list(cx);
         let usage = agents[1].usage.as_ref().expect("usage");
         assert_eq!(usage.limits[0].percent_left, Some(55));
+    }
+
+    const FIRST: &str = "claude-acp";
+    const SECOND: &str = "Claude Dash";
+
+    fn custom(id: &str) -> Agent {
+        Agent::Custom {
+            id: AgentId::new(id.to_string()),
+        }
+    }
+
+    fn set_pool(name: &str, agents: Option<&[&str]>, cx: &mut App) {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                let pools = content.agent_pools.get_or_insert_default();
+                match agents {
+                    Some(agents) => pools.insert(
+                        name.to_string(),
+                        settings::AgentPoolContent {
+                            agents: Some(agents.iter().map(|id| id.to_string()).collect()),
+                        },
+                    ),
+                    None => pools.remove(name),
+                };
+            });
+        });
+    }
+
+    /// A panel with a pool of two connected accounts.
+    async fn setup_pool(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AgentPanel>,
+        [StubAgentConnection; 2],
+        VisualTestContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        cx.update(|_, cx| {
+            account_usage::init(cx);
+            install_custom_agent(FIRST, cx);
+            install_custom_agent(SECOND, cx);
+            set_pool("Claude Pool", Some(&[FIRST, SECOND]), cx);
+        });
+        cx.run_until_parked();
+        let connections = [FIRST, SECOND].map(|id| {
+            let connection = StubAgentConnection::new();
+            panel.update(&mut cx, |panel, cx| {
+                panel.connection_store.update(cx, |store, cx| {
+                    let server = Rc::new(StubAgentServer::new(connection.clone()));
+                    store.request_connection(custom(id), server, cx);
+                })
+            });
+            connection
+        });
+        cx.run_until_parked();
+        (panel, connections, cx)
+    }
+
+    /// Reports the used share of a week that ends in three days.
+    fn report_week(
+        panel: &Entity<AgentPanel>,
+        id: &str,
+        used_percent: f64,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|_, cx| {
+            let key = AccountKey::new(AgentId::new(id.to_string()), &panel.read(cx).project, cx);
+            let resets_at = Utc::now() + chrono::TimeDelta::days(3);
+            let weekly = acp_v2::QuotaMeter::new("seven_day")
+                .window("P7D".to_string())
+                .used_percent(used_percent)
+                .resets_at(resets_at.to_rfc3339());
+            let snapshot = acp_v2::QuotaStatusResponse::new(vec![acp_v2::QuotaPool::new(
+                "plan",
+                vec![weekly],
+            )]);
+            AccountUsageStore::try_global(cx)
+                .expect("store")
+                .update(cx, |store, cx| store.report_for_test(key, &snapshot, cx));
+        });
+    }
+
+    fn start_pool_thread(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_pool_thread("Claude Pool".into(), window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn active_agent(panel: &Entity<AgentPanel>, cx: &VisualTestContext) -> Agent {
+        panel.read_with(cx, |panel, cx| {
+            let view = panel.active_conversation_view().expect("active thread");
+            view.read(cx).agent_key().clone()
+        })
+    }
+
+    fn active_pick(panel: &Entity<AgentPanel>, cx: &VisualTestContext) -> Option<PoolPick> {
+        let thread_id = active_thread_id(panel, cx);
+        cx.read(|cx| {
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .pool_pick(thread_id)
+                .cloned()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_pool_thread_uses_the_best_account(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        report_week(&panel, FIRST, 80., cx);
+        report_week(&panel, SECOND, 30., cx);
+        let last_used = cx.update(|_, cx| read_global_last_used_agent(&KeyValueStore::global(cx)));
+
+        start_pool_thread(&panel, cx);
+        let draft = active_thread_id(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        let pick = active_pick(&panel, cx).expect("pick");
+        assert_eq!(
+            (pick.pool.as_ref(), pick.account.0.as_ref()),
+            ("Claude Pool", SECOND)
+        );
+        assert_eq!(pick.candidates.len(), 2);
+        assert_eq!(
+            cx.update(|_, cx| read_global_last_used_agent(&KeyValueStore::global(cx))),
+            last_used,
+            "a pick isn't a choice of the user"
+        );
+
+        // The same agent without the pool, and back.
+        panel.update_in(cx, |panel, window, cx| {
+            let agent = AgentId::new(SECOND);
+            panel.new_external_agent_thread(&NewExternalAgentThread { agent }, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, cx), draft);
+        assert_eq!(active_pick(&panel, cx), None);
+        start_pool_thread(&panel, cx);
+        assert_eq!(active_thread_id(&panel, cx), draft);
+        assert!(active_pick(&panel, cx).is_some());
+
+        // `+` stays with the pool, and picks again for the next draft.
+        crate::test_support::type_draft_prompt(&panel, "parked", cx);
+        report_week(&panel, SECOND, 90., cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_thread(&NewThread, window, cx)
+        });
+        cx.run_until_parked();
+        assert_ne!(active_thread_id(&panel, cx), draft);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+
+        // Without the pool, the thread counts as started from its account.
+        cx.update(|_, cx| set_pool("Claude Pool", None, cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.selected_choice(cx), AgentChoice::Agent(custom(FIRST)));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_pool_accounts_come_from_settings(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let project = panel.read_with(&cx, |panel, _| panel.project.clone());
+        cx.update(|_, cx| {
+            set_pool("Mixed", Some(&["missing", SECOND, FIRST, SECOND]), cx);
+            set_pool("Empty", Some(&["missing"]), cx);
+            set_pool(FIRST, Some(&[SECOND]), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let accounts = |pool| agent_pools::accounts(pool, &project, cx);
+            assert_eq!(
+                accounts("Mixed"),
+                [AgentId::new(SECOND), AgentId::new(FIRST)]
+            );
+            assert_eq!(accounts("Empty"), []);
+            assert_eq!(
+                accounts(FIRST),
+                [],
+                "an agent wins over a pool with its name"
+            );
+            assert_eq!(
+                agent_pools::pool_names(&project, cx),
+                ["Claude Pool", "Empty", "Mixed"]
+            );
+        });
+
+        start_pool_thread(&panel, &mut cx);
+        let before = active_thread_id(&panel, &cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.new_pool_thread("Empty".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), before);
+    }
+
+    #[gpui::test]
+    async fn test_running_threads_count_against_an_account(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        report_week(&panel, FIRST, 40., cx);
+        report_week(&panel, SECOND, 30., cx);
+        start_pool_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        let running = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let project = &panel.read(cx).project;
+                let key = AccountKey::new(AgentId::new(SECOND), project, cx);
+                ThreadFamilies::running_threads(&key, cx)
+            })
+        };
+        assert_eq!(running(cx), 0, "a draft isn't running");
+
+        send_message(&panel, cx);
+        assert_eq!(running(cx), 1);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_thread(&NewThread, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_menu_lists_pools(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        report_week(&panel, FIRST, 100., &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
+        });
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-Claude Pool · 1 of 2 available")
+            .expect("pool entry");
+        cx.simulate_click(entry.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, &cx), custom(SECOND));
     }
 
     #[test]
