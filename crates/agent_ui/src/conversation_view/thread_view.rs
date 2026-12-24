@@ -2690,7 +2690,10 @@ impl ThreadView {
                     }
                     Ok(Some(SubmissionResponse::Accepted(_))) => {}
                     Ok(None) => {}
-                    Err(error) => this.handle_thread_error(error, cx),
+                    Err(error) => {
+                        crate::account_usage::record_turn_error(&this.thread, &error, cx);
+                        this.handle_thread_error(error, cx)
+                    }
                 }
             })?;
             anyhow::Ok(())

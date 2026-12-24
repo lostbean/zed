@@ -37,6 +37,7 @@ use zed_actions::{
 
 use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
+use crate::account_usage::{self, AccountKey, AccountUsageStore};
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::system_notifications::NotificationTag;
@@ -6254,10 +6255,19 @@ impl AgentPanel {
 
             let focus_handle = focus_handle.clone();
             let agent_server_store = agent_server_store;
+            let project = self.project.clone();
 
             Rc::new(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _window, cx| {
-                    menu.context(focus_handle.clone())
+                let focus_handle = focus_handle.clone();
+                let workspace = workspace.clone();
+                let agent_server_store = agent_server_store.clone();
+                let is_agent_selected = is_agent_selected.clone();
+                let project = project.clone();
+                let menu = ContextMenu::build_persistent(window, cx, move |menu, _window, cx| {
+                    let usage_store = AccountUsageStore::try_global(cx);
+                    let aside_side = crate::ui::documentation_aside_side(cx);
+                    menu.keep_open_on_confirm(false)
+                        .context(focus_handle.clone())
                         .item(
                             ContextMenuEntry::new("Zed Agent")
                                 .when(
@@ -6355,7 +6365,17 @@ impl AgentPanel {
                                 menu = menu.separator().header("External Agents");
                             }
                             for item in &agent_items {
-                                let mut entry = ContextMenuEntry::new(item.display_name.clone());
+                                let usage = usage_store.as_ref().and_then(|store| {
+                                    let key = AccountKey::new(item.id.clone(), &project, cx);
+                                    store.read(cx).usage(&key).cloned()
+                                });
+                                let mut entry = ContextMenuEntry::new(account_usage::menu_label(
+                                    item.display_name.clone(),
+                                    usage.as_ref(),
+                                ))
+                                .documentation_aside(aside_side, move |_| {
+                                    account_usage::render_details(usage.as_ref())
+                                });
 
                                 let icon_path =
                                     agent_server_store.agent_icon(&item.id).or_else(|| {
@@ -6422,7 +6442,16 @@ impl AgentPanel {
                                     }
                                 }),
                         )
-                }))
+                });
+                if let Some(usage_store) = AccountUsageStore::try_global(cx) {
+                    menu.update(cx, |_, cx| {
+                        cx.observe_in(&usage_store, window, |menu, _, window, cx| {
+                            menu.rebuild(window, cx);
+                        })
+                        .detach();
+                    });
+                }
+                Some(menu)
             })
         };
 
@@ -7384,6 +7413,47 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_menu_shows_usage_while_open(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            account_usage::init(cx);
+            install_custom_agent("claude", cx);
+        });
+        cx.run_until_parked();
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-claude").is_some());
+
+        cx.update(|_, cx| {
+            let key = AccountKey::new(AgentId::new("claude"), &panel.read(cx).project, cx);
+            let weekly = acp_v2::QuotaMeter::new("seven_day")
+                .window("P7D".to_string())
+                .used_percent(44.2);
+            let snapshot = acp_v2::QuotaStatusResponse::new(vec![acp_v2::QuotaPool::new(
+                "plan",
+                vec![weekly],
+            )]);
+            AccountUsageStore::try_global(cx)
+                .expect("store")
+                .update(cx, |store, cx| store.report_for_test(key, &snapshot, cx));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-claude").is_none());
+        assert!(
+            cx.debug_bounds("MENU_ITEM-claude · 55% left this week")
+                .is_some()
+        );
+
+        let zed_agent = cx.debug_bounds("MENU_ITEM-Zed Agent").expect("Zed Agent");
+        cx.simulate_click(zed_agent.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert!(!panel.read_with(cx, |panel, _| panel.new_thread_menu_handle.is_deployed()));
     }
 
     #[test]
