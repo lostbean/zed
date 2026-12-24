@@ -1,15 +1,21 @@
-use super::ClientContext;
-use agent_client_protocol::{v1::schema as v1, v2::schema as v2};
-use anyhow::Result;
+use super::{ClientContext, map_acp_error};
+use agent_client_protocol::{
+    JsonRpcResponse, PreparedRequest, Protocol, v1::schema as v1, v2::schema as v2,
+};
+use anyhow::{Context as _, Result};
+use collections::HashSet;
+use futures::channel::oneshot;
 use gpui::{App, AsyncApp, Task};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+use util::ResultExt as _;
 
 pub(super) struct ConnectionQuotaStatus {
     snapshots: RefCell<watch::Sender<Option<v2::QuotaStatusResponse>>>,
     generation: Cell<u64>,
+    temporary_session_requests: RefCell<HashSet<v2::RequestId>>,
 }
 
 impl ConnectionQuotaStatus {
@@ -17,7 +23,22 @@ impl ConnectionQuotaStatus {
         Rc::new(Self {
             snapshots: RefCell::new(watch::channel(None).0),
             generation: Cell::new(0),
+            temporary_session_requests: RefCell::new(HashSet::default()),
         })
+    }
+
+    /// Nobody is there to answer what an agent asks while it creates a temporary session.
+    /// Request IDs aren't reused, so they never have to be forgotten.
+    pub(super) fn refuse_questions_from(&self, request_id: v2::RequestId) {
+        self.temporary_session_requests
+            .borrow_mut()
+            .insert(request_id);
+    }
+
+    pub(super) fn refuses_questions_from(&self, request_id: &v2::RequestId) -> bool {
+        self.temporary_session_requests
+            .borrow()
+            .contains(request_id)
     }
 
     pub(super) fn receiver(&self) -> watch::Receiver<Option<v2::QuotaStatusResponse>> {
@@ -50,6 +71,36 @@ impl ConnectionQuotaStatus {
         // The latest value is retained even when nothing is watching.
         self.snapshots.borrow_mut().send(Some(snapshot)).ok();
     }
+}
+
+/// Runs `read` while the session that `request` creates is open.
+pub(super) async fn read_in_temporary_session<Response: JsonRpcResponse + 'static, P: Protocol>(
+    request: PreparedRequest<Response, P>,
+    close: impl FnOnce(Response) + Send + 'static,
+    read: impl FnOnce() -> Task<Result<v2::QuotaStatusResponse>>,
+) -> Result<v2::QuotaStatusResponse> {
+    let (created, creation) = oneshot::channel();
+    let cancellation = request.cancellation_handle();
+    request
+        .on_receiving_result(
+            async move |result: Result<Response, agent_client_protocol::Error>| {
+                // The session closes wherever this guard is dropped, so also when the read was
+                // abandoned before the agent answered.
+                created
+                    .send(result.map(|response| util::defer(move || close(response))))
+                    .ok();
+                Ok(())
+            },
+        )
+        .map_err(map_acp_error)?;
+    let _cancel_when_abandoned = util::defer(move || {
+        cancellation.cancel().log_err();
+    });
+    let _session = creation
+        .await
+        .context("The agent didn't create a temporary session")?
+        .map_err(map_acp_error)?;
+    read().await
 }
 
 pub(super) fn from_v1(pools: Vec<v1::QuotaPool>) -> v2::QuotaStatusResponse {
@@ -274,6 +325,193 @@ done
             if let Some(reports) = &mut reports {
                 assert_eq!(*reports.borrow(), Some(snapshot(60.)));
             }
+        }
+    }
+
+    /// An agent that, like Claude's, only learns its usage while a session is open, and
+    /// otherwise repeats the last values.
+    #[cfg(unix)]
+    const SESSION_BOUND_AGENT: &str = r#"
+used=0
+known='{"pools":[]}'
+open=
+while IFS= read -r request; do
+    printf '%s\n' "$request" >> "$LOG"
+    id=${request#*\"id\":}; id=${id%%[,\}]*}
+    case "$request" in
+        *'"method":"initialize"'*) result=$INIT ;;
+        *'"method":"session/new"'*)
+            if [ "$ASKS" = 1 ]; then
+                printf '{"jsonrpc":"2.0","id":900,"method":"elicitation/create","params":{"requestId":%s,"mode":"form","message":"Continue?","requestedSchema":{"type":"object","properties":{}}}}\n' "$id"
+                IFS= read -r answer
+                printf 'answer %s\n' "$answer" >> "$LOG"
+            fi
+            open=1; used=$((used+10))
+            result='{"sessionId":"temporary"}' ;;
+        *'"method":"quota/status"'*)
+            [ "$open$HANGS" = 11 ] && continue
+            if [ "$open$FAILS" = 11 ]; then
+                printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"offline"}}\n' "$id"
+                continue
+            fi
+            [ -n "$open" ] && known='{"pools":[{"poolId":"plan","meters":[{"meterId":"seven_day","usedPercent":'$used'}]}]}'
+            result=$known ;;
+        *'"method":"session/close"'*) open=; result='{}' ;;
+        *) continue ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn temporary_sessions_are_empty_and_always_closed(cx: &mut TestAppContext) {
+        use crate::acp::{connect, set_acp_beta};
+        use collections::HashMap;
+        use gpui::{FutureExt as _, WeakEntity};
+        use project::{
+            AgentId, Project,
+            agent_server_store::{AgentServerCommand, ResolvedAgentServerCommand},
+        };
+        use serde_json::{Value, json};
+        use std::time::Duration;
+
+        cx.update(|cx| {
+            let mut settings = settings::SettingsStore::test(cx);
+            settings.register_setting::<feature_flags::FeatureFlagsSettings>();
+            cx.set_global(settings);
+            release_channel::init("0.0.0".parse().expect("version"), cx);
+        });
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("project");
+        let project = Project::example([directory.path()], &mut cx.to_async()).await;
+        for (version, behavior, can_close) in [
+            (1, "", true),
+            (2, "", true),
+            (1, "FAILS", true),
+            (2, "FAILS", true),
+            (1, "HANGS", true),
+            (2, "HANGS", true),
+            (1, "ASKS", true),
+            (2, "ASKS", true),
+            (1, "", false),
+        ] {
+            let case = format!("v{version} {behavior} can_close={can_close}");
+            cx.update(|cx| set_acp_beta(version == 2, cx));
+            let init = if version == 1 {
+                let session = if can_close {
+                    json!({"close": {}})
+                } else {
+                    json!({})
+                };
+                json!({"protocolVersion":1,"agentCapabilities":{"quota":{},"sessionCapabilities":session}})
+            } else {
+                json!({"protocolVersion":2,"info":{"name":"test","version":"1"},"capabilities":{"quota":{},"session":{}}})
+            };
+            let log_directory = tempfile::tempdir().expect("log directory");
+            let log = log_directory.path().join("requests");
+            let command = AgentServerCommand {
+                path: "/bin/sh".into(),
+                args: vec!["-c".into(), SESSION_BOUND_AGENT.into()],
+                env: Some(HashMap::from_iter([
+                    ("INIT".into(), init.to_string()),
+                    ("LOG".into(), log.display().to_string()),
+                    (
+                        if behavior.is_empty() {
+                            "NONE"
+                        } else {
+                            behavior
+                        }
+                        .into(),
+                        "1".into(),
+                    ),
+                ])),
+            };
+            let connection = cx
+                .spawn({
+                    let project = project.clone();
+                    async move |mut cx| {
+                        connect(
+                            AgentId::new("temporary-session-test"),
+                            project,
+                            ResolvedAgentServerCommand::without_installation_lease(command),
+                            WeakEntity::new_invalid(),
+                            None,
+                            HashMap::default(),
+                            &mut cx,
+                        )
+                        .await
+                    }
+                })
+                .await
+                .expect("connect");
+            let requests = |method: &str| {
+                std::fs::read_to_string(&log)
+                    .expect("log")
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter(|request| request["method"] == method)
+                    .collect::<Vec<_>>()
+            };
+            let timeout = Duration::from_secs(if behavior == "HANGS" { 1 } else { 5 });
+            let rounds = if behavior.is_empty() && can_close {
+                2
+            } else {
+                1
+            };
+            for round in 1..=rounds {
+                let read = cx.update(|cx| {
+                    connection
+                        .clone()
+                        .read_quota_in_temporary_session(project.clone(), cx)
+                });
+                let result = read.with_timeout(timeout, &cx.executor()).await;
+                match (behavior, can_close) {
+                    ("HANGS", _) => assert!(result.is_err(), "{case}"),
+                    ("FAILS", _) | (_, false) => {
+                        assert!(result.expect("answer").is_err(), "{case}")
+                    }
+                    _ => assert_eq!(
+                        result.expect("answer").expect("quota"),
+                        snapshot(10. * round as f64),
+                        "{case}"
+                    ),
+                }
+                // Between temporary sessions, the agent repeats what it knew.
+                if behavior.is_empty() && can_close {
+                    let repeated = cx.update(|cx| connection.refresh_quota_status(cx)).await;
+                    assert_eq!(repeated.expect("quota"), snapshot(10. * round as f64));
+                }
+                let expected_sessions = if can_close { round } else { 0 };
+                for _ in 0..100 {
+                    cx.run_until_parked();
+                    if requests("session/close").len() == expected_sessions {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(requests("session/close").len(), expected_sessions, "{case}");
+                let created = requests("session/new");
+                assert_eq!(created.len(), expected_sessions, "{case}");
+                for request in &created {
+                    let servers = request["params"].get("mcpServers");
+                    assert!(
+                        servers.is_none_or(|servers| *servers == json!([])),
+                        "{case}"
+                    );
+                }
+                assert!(!connection.has_open_session(), "{case}");
+            }
+            if behavior == "ASKS" {
+                let log = std::fs::read_to_string(&log).expect("log");
+                let answer = log
+                    .lines()
+                    .find_map(|line| line.strip_prefix("answer "))
+                    .expect("answer to the question");
+                let answer: Value = serde_json::from_str(answer).expect("answer");
+                assert!(answer["error"].is_object(), "{case}: {answer}");
+            }
+            connection.shutdown();
         }
     }
 }

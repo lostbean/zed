@@ -4,14 +4,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use acp_thread::{AcpThread, AgentConnection, ProtocolErrorInfo};
+use acp_thread::{AcpThread, AgentConnection, LoadError, ProtocolErrorInfo};
 use agent_client_protocol::v2::schema as acp_v2;
+use anyhow::Result;
 use chrono::{DateTime, Local, TimeDelta, TimeZone, Utc};
 use collections::HashMap;
-use gpui::{App, AppContext as _, Context, Entity, FutureExt as _, Global, SharedString, Task};
+use futures::{FutureExt as _, future::Shared};
+use gpui::{
+    App, AppContext as _, AsyncApp, Context, Entity, FutureExt as _, Global, SharedString, Task,
+    WeakEntity,
+};
 use project::{AgentId, Project};
 use remote::RemoteConnectionIdentity;
 use ui::prelude::*;
+
+use crate::agent_connection_store::AgentConnectedState;
 use util::ResultExt as _;
 
 /// Providers report slightly different reset times for one window.
@@ -422,9 +429,17 @@ impl AccountUsage {
     }
 }
 
+struct ObservedConnection {
+    connection: Weak<dyn AgentConnection>,
+    project: WeakEntity<Project>,
+    /// The agent only knows its usage while a session is open. Without one it repeats the last
+    /// values, and doesn't say so.
+    needs_session: bool,
+}
+
 struct AccountRecord {
     usage: AccountUsage,
-    connections: Vec<Weak<dyn AgentConnection>>,
+    connections: Vec<ObservedConnection>,
     refresh: Option<Task<()>>,
     refresh_again: bool,
     last_attempt: Option<Instant>,
@@ -486,6 +501,7 @@ impl AccountUsageStore {
     pub fn observe_connection(
         &mut self,
         key: AccountKey,
+        project: &Entity<Project>,
         connection: &Rc<dyn AgentConnection>,
         cx: &mut Context<Self>,
     ) {
@@ -499,8 +515,12 @@ impl AccountUsageStore {
             .or_insert_with(AccountRecord::new);
         record
             .connections
-            .retain(|connection| connection.strong_count() > 0);
-        record.connections.push(Rc::downgrade(connection));
+            .retain(|observed| observed.connection.strong_count() > 0);
+        record.connections.push(ObservedConnection {
+            connection: Rc::downgrade(connection),
+            project: project.downgrade(),
+            needs_session: false,
+        });
 
         cx.spawn(async move |this, cx| {
             let mut login_changed = true;
@@ -569,7 +589,7 @@ impl AccountUsageStore {
             if record.refresh.is_some() {
                 record.refresh_again = true;
             } else {
-                self.start_refresh(key, cx);
+                self.refresh_connected_account(key, cx);
             }
         }
         cx.notify();
@@ -587,45 +607,85 @@ impl AccountUsageStore {
         if record.usage.mark_reached(error) {
             cx.notify();
         } else {
-            self.request_refresh(key, cx);
+            self.refresh_connected_account_if_due(key, cx);
         }
     }
 
-    fn request_refresh(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+    /// Reads the usage of every external agent in the project whose last read isn't recent, and
+    /// connects the agents that aren't connected yet.
+    pub fn refresh_project(
+        &mut self,
+        project: &Entity<Project>,
+        connect: impl Fn(AgentId, &mut App) -> Shared<Task<Result<AgentConnectedState, LoadError>>>,
+        cx: &mut Context<Self>,
+    ) {
+        if project.read(cx).is_via_collab() {
+            return;
+        }
+        let agent_server_store = project.read(cx).agent_server_store().clone();
+        let agent_ids = agent_server_store
+            .read(cx)
+            .external_agents()
+            .cloned()
+            .collect::<Vec<_>>();
+        for agent_id in agent_ids {
+            let key = AccountKey::new(agent_id.clone(), project, cx);
+            self.accounts
+                .entry(key.clone())
+                .or_insert_with(AccountRecord::new);
+            if self.is_refresh_due(&key, cx) {
+                let connecting = connect(agent_id, cx);
+                self.start_refresh(&key, project.clone(), connecting, cx);
+            }
+        }
+    }
+
+    fn is_refresh_due(&self, key: &AccountKey, cx: &App) -> bool {
         let now = cx.background_executor().now();
-        let needed = self.accounts.get(key).is_some_and(|record| {
+        self.accounts.get(key).is_some_and(|record| {
             record.refresh.is_none()
                 && record
                     .last_attempt
                     .is_none_or(|attempt| now.duration_since(attempt) > REFRESH_INTERVAL)
-        });
-        if needed {
-            self.start_refresh(key, cx);
+        })
+    }
+
+    fn refresh_connected_account_if_due(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+        if self.is_refresh_due(key, cx) {
+            self.refresh_connected_account(key, cx);
         }
     }
 
-    fn start_refresh(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+    fn refresh_connected_account(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+        let connected = self.accounts.get(key).and_then(|record| {
+            record.connections.iter().rev().find_map(|observed| {
+                Some((observed.project.upgrade()?, observed.connection.upgrade()?))
+            })
+        });
+        if let Some((project, connection)) = connected {
+            let connected = Task::ready(Ok(AgentConnectedState { connection })).shared();
+            self.start_refresh(key, project, connected, cx);
+        }
+    }
+
+    fn start_refresh(
+        &mut self,
+        key: &AccountKey,
+        project: Entity<Project>,
+        connecting: Shared<Task<Result<AgentConnectedState, LoadError>>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(record) = self.accounts.get_mut(key) else {
             return;
         };
-        let Some(connection) = record
-            .connections
-            .iter()
-            .rev()
-            .find_map(|connection| connection.upgrade())
-        else {
-            return;
-        };
-        connection.refresh_auth_status(cx);
-        let read = connection.refresh_quota_status(cx);
         let key = key.clone();
         record.refresh = Some(cx.spawn(async move |this, cx| {
             // The answer arrives through the connection's receiver, in order with notifications.
-            match read
+            let read = Self::read_usage(this.clone(), &key, project, connecting, cx.clone())
                 .with_timeout(REFRESH_TIMEOUT, cx.background_executor())
-                .await
-            {
-                Ok(Ok(_)) => {}
+                .await;
+            match read {
+                Ok(Ok(())) => {}
                 Ok(Err(error)) => {
                     log::warn!("Failed to read the usage of {}: {error:#}", key.agent_id)
                 }
@@ -637,6 +697,56 @@ impl AccountUsageStore {
         cx.notify();
     }
 
+    async fn read_usage(
+        this: WeakEntity<Self>,
+        key: &AccountKey,
+        project: Entity<Project>,
+        connecting: Shared<Task<Result<AgentConnectedState, LoadError>>>,
+        mut cx: AsyncApp,
+    ) -> Result<()> {
+        let cx = &mut cx;
+        let AgentConnectedState { connection } = connecting.await?;
+        if connection.quota_status().is_none() {
+            return Ok(());
+        }
+        cx.update(|cx| connection.refresh_auth_status(cx));
+        let needs_session = this.update(cx, |this, _| {
+            this.observed_connection(key, &connection)
+                .is_some_and(|observed| observed.needs_session)
+        })?;
+        if !needs_session || connection.has_open_session() {
+            let response = cx.update(|cx| connection.refresh_quota_status(cx)).await?;
+            if !response.pools.is_empty() || connection.has_open_session() {
+                return Ok(());
+            }
+            this.update(cx, |this, _| {
+                if let Some(observed) = this.observed_connection(key, &connection) {
+                    observed.needs_session = true;
+                }
+            })?;
+        }
+        cx.update(|cx| connection.read_quota_in_temporary_session(project, cx))
+            .await?;
+        Ok(())
+    }
+
+    fn observed_connection(
+        &mut self,
+        key: &AccountKey,
+        connection: &Rc<dyn AgentConnection>,
+    ) -> Option<&mut ObservedConnection> {
+        self.accounts
+            .get_mut(key)?
+            .connections
+            .iter_mut()
+            .find(|observed| {
+                observed
+                    .connection
+                    .upgrade()
+                    .is_some_and(|observed| Rc::ptr_eq(&observed, connection))
+            })
+    }
+
     fn finish_refresh(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let Some(record) = self.accounts.get_mut(key) else {
@@ -645,7 +755,7 @@ impl AccountUsageStore {
         record.refresh = None;
         record.last_attempt = Some(now);
         if std::mem::take(&mut record.refresh_again) {
-            self.start_refresh(key, cx);
+            self.refresh_connected_account(key, cx);
         }
         cx.notify();
     }
@@ -760,8 +870,11 @@ mod tests {
         AuthAccount, AuthState, AuthStatusResponse, QuotaExceededErrorData, QuotaMeter,
         QuotaMeterStatus, QuotaPool, QuotaPoolId, QuotaPoolState, QuotaStatusResponse,
     };
-    use gpui::TestAppContext;
-    use std::{any::Any, cell::Cell, cell::RefCell};
+    use gpui::{TestAppContext, UpdateGlobal as _};
+    use std::{
+        any::Any,
+        cell::{Cell, RefCell},
+    };
     use util::path_list::PathList;
 
     fn time(timestamp: &str) -> DateTime<Utc> {
@@ -1089,6 +1202,8 @@ mod tests {
         login: Rc<RefCell<watch::Sender<Option<AuthStatusResponse>>>>,
         quota: Rc<RefCell<watch::Sender<Option<QuotaStatusResponse>>>>,
         reads: Rc<Cell<usize>>,
+        temporary_reads: Rc<Cell<usize>>,
+        has_open_session: Rc<Cell<bool>>,
         hangs: Rc<Cell<bool>>,
     }
 
@@ -1099,6 +1214,8 @@ mod tests {
                 login: Rc::new(RefCell::new(watch::channel(None).0)),
                 quota: Rc::new(RefCell::new(watch::channel(None).0)),
                 reads: Rc::default(),
+                temporary_reads: Rc::default(),
+                has_open_session: Rc::default(),
                 hangs: Rc::default(),
             }
         }
@@ -1169,6 +1286,21 @@ mod tests {
             Task::ready(Ok(snapshot))
         }
 
+        fn has_open_session(&self) -> bool {
+            self.has_open_session.get()
+        }
+
+        fn read_quota_in_temporary_session(
+            self: Rc<Self>,
+            _project: Entity<Project>,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<QuotaStatusResponse>> {
+            self.temporary_reads.set(self.temporary_reads.get() + 1);
+            let snapshot = plan(weekly(10. * self.temporary_reads.get() as f64, FRIDAY));
+            self.report(snapshot.clone());
+            Task::ready(Ok(snapshot))
+        }
+
         fn cancel(&self, session_id: &acp_v2::SessionId, cx: &mut App) -> anyhow::Result<()> {
             self.stub.cancel(session_id, cx)
         }
@@ -1185,24 +1317,28 @@ mod tests {
         }
     }
 
+    async fn test_project(cx: &mut TestAppContext) -> Entity<Project> {
+        crate::conversation_view::tests::init_test(cx);
+        cx.update(init);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        Project::test(fs, [std::path::Path::new("/project")], cx).await
+    }
+
     fn observe(
         key: AccountKey,
+        project: &Entity<Project>,
         cx: &mut TestAppContext,
     ) -> (
         Entity<AccountUsageStore>,
         QuotaConnection,
         Rc<dyn AgentConnection>,
     ) {
-        let store = cx.update(|cx| {
-            if AccountUsageStore::try_global(cx).is_none() {
-                init(cx);
-            }
-            AccountUsageStore::try_global(cx).expect("store")
-        });
+        let store = cx.read(AccountUsageStore::try_global).expect("store");
         let agent = QuotaConnection::new();
         let connection: Rc<dyn AgentConnection> = Rc::new(agent.clone());
         store.update(cx, |store, cx| {
-            store.observe_connection(key, &connection, cx)
+            store.observe_connection(key, project, &connection, cx)
         });
         cx.run_until_parked();
         (store, agent, connection)
@@ -1226,9 +1362,10 @@ mod tests {
 
     #[gpui::test]
     async fn projects_share_a_local_account_but_not_a_remote_one(cx: &mut TestAppContext) {
-        let (store, first, _first) = observe(key(None), cx);
-        let (_, second, _second) = observe(key(None), cx);
-        let (_, remote, _remote) = observe(key(Some(1)), cx);
+        let project = test_project(cx).await;
+        let (store, first, _first) = observe(key(None), &project, cx);
+        let (_, second, _second) = observe(key(None), &project, cx);
+        let (_, remote, _remote) = observe(key(Some(1)), &project, cx);
         first.report(plan(weekly(40., FRIDAY)));
         cx.run_until_parked();
         second.report(plan(weekly(45., FRIDAY)));
@@ -1240,7 +1377,8 @@ mod tests {
 
     #[gpui::test]
     async fn another_login_clears_usage_and_reads_once(cx: &mut TestAppContext) {
-        let (store, agent, _connection) = observe(key(None), cx);
+        let project = test_project(cx).await;
+        let (store, agent, _connection) = observe(key(None), &project, cx);
         agent.sign_in("a@example.com");
         agent.report(plan(weekly(40., FRIDAY)));
         cx.run_until_parked();
@@ -1267,7 +1405,8 @@ mod tests {
 
     #[gpui::test]
     async fn an_error_that_names_no_limit_requests_a_read(cx: &mut TestAppContext) {
-        let (store, agent, _connection) = observe(key(None), cx);
+        let project = test_project(cx).await;
+        let (store, agent, _connection) = observe(key(None), &project, cx);
         agent.report(plan(weekly(40., FRIDAY)));
         cx.run_until_parked();
         for expected in [1, 1, 2] {
@@ -1281,5 +1420,108 @@ mod tests {
                     .advance_clock(REFRESH_INTERVAL / 2 + Duration::from_secs(1));
             }
         }
+    }
+
+    fn install_claude(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.agent_servers.get_or_insert_default().insert(
+                        "claude".to_string(),
+                        settings::CustomAgentServerSettings::Custom {
+                            path: "/usr/bin/fake-agent".into(),
+                            args: Vec::new(),
+                            env: Default::default(),
+                            default_mode: None,
+                            default_config_options: Default::default(),
+                            favorite_config_option_values: Default::default(),
+                        },
+                    );
+                });
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn refresh(
+        store: &Entity<AccountUsageStore>,
+        project: &Entity<Project>,
+        connected: Result<Rc<dyn AgentConnection>, LoadError>,
+        cx: &mut TestAppContext,
+    ) -> usize {
+        let connects = Cell::new(0);
+        store.update(cx, |store, cx| {
+            store.refresh_project(
+                project,
+                |_, _| {
+                    connects.set(connects.get() + 1);
+                    let connected = connected.clone();
+                    Task::ready(connected.map(|connection| AgentConnectedState { connection }))
+                        .shared()
+                },
+                cx,
+            )
+        });
+        connects.get()
+    }
+
+    fn pass_refresh_interval(cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(REFRESH_INTERVAL + Duration::from_secs(1));
+    }
+
+    #[gpui::test]
+    async fn an_idle_agent_is_read_in_a_temporary_session(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        let reads = || (agent.reads.get(), agent.temporary_reads.get());
+
+        // A second request shares the running read, and a third one is too soon.
+        assert_eq!(refresh(&store, &project, Ok(connection.clone()), cx), 1);
+        assert_eq!(refresh(&store, &project, Ok(connection.clone()), cx), 0);
+        cx.run_until_parked();
+        assert_eq!(refresh(&store, &project, Ok(connection.clone()), cx), 0);
+        assert_eq!(reads(), (1, 1));
+        assert_eq!(used(&store, &key(None), cx), Some(10.));
+
+        // The agent would now answer the plain call with its old values.
+        pass_refresh_interval(cx);
+        refresh(&store, &project, Ok(connection.clone()), cx);
+        cx.run_until_parked();
+        assert_eq!(reads(), (1, 2));
+        assert_eq!(used(&store, &key(None), cx), Some(20.));
+
+        agent.has_open_session.set(true);
+        pass_refresh_interval(cx);
+        refresh(&store, &project, Ok(connection), cx);
+        cx.run_until_parked();
+        assert_eq!(reads(), (2, 2));
+        let threads = cx.read(crate::thread_metadata_store::ThreadMetadataStore::global);
+        assert!(threads.read_with(cx, |threads, _| threads.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn a_failed_read_keeps_usage_and_is_not_repeated_soon(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        agent.report(plan(weekly(40., FRIDAY)));
+        cx.run_until_parked();
+
+        let offline = || Err(LoadError::Other("offline".into()));
+        assert_eq!(refresh(&store, &project, offline(), cx), 1);
+        cx.run_until_parked();
+        assert_eq!(refresh(&store, &project, offline(), cx), 0);
+        assert_eq!(used(&store, &key(None), cx), Some(40.));
+
+        pass_refresh_interval(cx);
+        agent.hangs.set(true);
+        assert_eq!(refresh(&store, &project, Ok(connection.clone()), cx), 1);
+        cx.run_until_parked();
+        cx.executor().advance_clock(REFRESH_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(refresh(&store, &project, Ok(connection), cx), 0);
+        assert_eq!(used(&store, &key(None), cx), Some(40.));
     }
 }
