@@ -942,8 +942,10 @@ impl AccountUsageStore {
 
     /// Reads the usage of every external agent in the project whose last read isn't recent, and
     /// connects the agents that aren't connected yet.
-    pub fn refresh_project(
+    /// Reads the usage of the given agents that weren't read recently.
+    pub fn refresh_agents(
         &mut self,
+        agent_ids: impl IntoIterator<Item = AgentId>,
         project: &Entity<Project>,
         connect: impl Fn(AgentId, &mut App) -> Shared<Task<Result<AgentConnectedState, LoadError>>>,
         cx: &mut Context<Self>,
@@ -951,12 +953,6 @@ impl AccountUsageStore {
         if project.read(cx).is_via_collab() {
             return;
         }
-        let agent_server_store = project.read(cx).agent_server_store().clone();
-        let agent_ids = agent_server_store
-            .read(cx)
-            .external_agents()
-            .cloned()
-            .collect::<Vec<_>>();
         for agent_id in agent_ids {
             let key = AccountKey::new(agent_id.clone(), project, cx);
             self.accounts
@@ -967,6 +963,12 @@ impl AccountUsageStore {
                 self.start_refresh(&key, project.clone(), connecting, cx);
             }
         }
+    }
+
+    pub(crate) fn is_refreshing(&self, key: &AccountKey) -> bool {
+        self.accounts
+            .get(key)
+            .is_some_and(|record| record.refresh.is_some())
     }
 
     fn is_refresh_due(&self, key: &AccountKey, cx: &App) -> bool {
@@ -1138,7 +1140,7 @@ pub fn render_details(usage: Option<&AccountUsage>) -> AnyElement {
         .into_any_element()
 }
 
-fn format_reset<Zone: TimeZone>(resets_at: DateTime<Utc>, timezone: &Zone) -> String
+pub(crate) fn format_reset<Zone: TimeZone>(resets_at: DateTime<Utc>, timezone: &Zone) -> String
 where
     Zone::Offset: Display,
 {
@@ -1850,7 +1852,10 @@ mod tests {
     ) -> usize {
         let connects = Cell::new(0);
         store.update(cx, |store, cx| {
-            store.refresh_project(
+            let agent_server_store = project.read(cx).agent_server_store().clone();
+            let agent_ids = agent_server_store.read(cx).external_agents().cloned();
+            store.refresh_agents(
+                agent_ids.collect::<Vec<_>>(),
                 project,
                 |_, _| {
                     connects.set(connects.get() + 1);

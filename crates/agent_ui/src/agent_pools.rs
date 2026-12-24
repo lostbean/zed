@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use acp_thread::ProtocolErrorInfo;
+use agent_client_protocol::v2::schema as acp_v2;
+use chrono::{DateTime, Local, TimeDelta, Utc};
 use collections::{IndexMap, IndexSet};
 use gpui::{App, Entity, SharedString};
 use project::{AgentId, Project};
@@ -67,11 +69,19 @@ impl AgentChoice {
         project: &Entity<Project>,
         cx: &App,
     ) -> Self {
-        ThreadMetadataStore::try_global(cx)
-            .and_then(|store| Some(store.read(cx).pool_pick(thread_id)?.pool.clone()))
-            .filter(|pool| !accounts(pool, project, cx).is_empty())
-            .map_or(Self::Agent(agent), Self::Pool)
+        pool_of_thread(thread_id, project, cx).map_or(Self::Agent(agent), Self::Pool)
     }
+}
+
+/// The pool that a thread was started from, if it can still be used.
+fn pool_of_thread(
+    thread_id: ThreadId,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<SharedString> {
+    ThreadMetadataStore::try_global(cx)
+        .and_then(|store| Some(store.read(cx).pool_pick(thread_id)?.pool.clone()))
+        .filter(|pool| !accounts(pool, project, cx).is_empty())
 }
 
 /// The configured pools, including those without any account in this project.
@@ -242,23 +252,109 @@ fn pick(candidates: &[Candidate], now: DateTime<Utc>) -> Option<Pick> {
 /// Picks an account from the usage that is known now. `None` when the pool has no account in this
 /// project.
 pub(crate) fn pick_account(pool: &str, project: &Entity<Project>, cx: &App) -> Option<Pick> {
+    pick_with(pool, project, cx, |account| {
+        ThreadFamilies::running_threads(account, cx)
+    })
+}
+
+fn pick_with(
+    pool: &str,
+    project: &Entity<Project>,
+    cx: &App,
+    running_threads: impl Fn(&AccountKey) -> usize,
+) -> Option<Pick> {
     let now = Utc::now();
-    let usage_store = AccountUsageStore::try_global(cx);
     let candidates = accounts(pool, project, cx)
         .into_iter()
         .map(|account| {
             let key = AccountKey::new(account.clone(), project, cx);
             Candidate {
-                allowance: usage_store
-                    .as_ref()
-                    .and_then(|store| Some(store.read(cx).usage(&key)?.allowance(now)))
-                    .unwrap_or_default(),
-                running: ThreadFamilies::running_threads(&key, cx),
+                allowance: allowance(&key, now, cx),
+                running: running_threads(&key),
                 account,
             }
         })
         .collect::<Vec<_>>();
     pick(&candidates, now)
+}
+
+fn allowance(account: &AccountKey, now: DateTime<Utc>, cx: &App) -> Allowance {
+    AccountUsageStore::try_global(cx)
+        .and_then(|store| Some(store.read(cx).usage(account)?.allowance(now)))
+        .unwrap_or_default()
+}
+
+/// Whether a draft was started from a pool and its account can't be used right now.
+pub(crate) fn is_draft_at_limit(
+    thread_id: ThreadId,
+    account: &AgentId,
+    project: &Entity<Project>,
+    cx: &App,
+) -> bool {
+    let key = AccountKey::new(account.clone(), project, cx);
+    allowance(&key, Utc::now(), cx).reached.is_some()
+        && pool_of_thread(thread_id, project, cx).is_some()
+}
+
+/// What to tell the user about a draft whose pool has no account left to use.
+pub(crate) fn describe_blocked_pool(
+    thread_id: ThreadId,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<SharedString> {
+    let pool = pool_of_thread(thread_id, project, cx)?;
+    // A thread view asks for this while it's drawn, when running threads can't be counted. They
+    // don't matter for a pool without usable accounts.
+    let pick = pick_with(&pool, project, cx, |_| 0)?;
+    let mut message = format!("Every account in {pool} is at its limit.");
+    if let Some(usable_at) = pick.blocked?.usable_at {
+        message.push(' ');
+        message.push_str(&describe_reset(&pick.account, usable_at, project, cx));
+    }
+    Some(message.into())
+}
+
+/// How to go on after a turn that failed because of a usage limit. `None` for other errors, and
+/// for threads that weren't started from a pool.
+pub(crate) fn describe_way_on(
+    thread_id: ThreadId,
+    account: &AgentId,
+    error: &anyhow::Error,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<String> {
+    ProtocolErrorInfo::from_error(error)
+        .filter(|error| error.code == i32::from(acp_v2::ErrorCode::QuotaExceeded))?;
+    let pool = pool_of_thread(thread_id, project, cx)?;
+    let key = AccountKey::new(account.clone(), project, cx);
+    let usable_at = allowance(&key, Utc::now(), cx)
+        .reached
+        .and_then(|reached| reached.usable_at);
+    let mut message = usable_at
+        .map(|usable_at| describe_reset(account, usable_at, project, cx) + " ")
+        .unwrap_or_default();
+    message.push_str(&format!(
+        "To go on now, start a new thread from {pool} and mention this one."
+    ));
+    Some(message)
+}
+
+fn describe_reset(
+    account: &AgentId,
+    usable_at: DateTime<Utc>,
+    project: &Entity<Project>,
+    cx: &App,
+) -> String {
+    let name = account_name(account, project, cx);
+    let usable_at = account_usage::format_reset(usable_at, &Local);
+    format!("{name} is usable again on {usable_at}.")
+}
+
+pub(crate) fn account_name(account: &AgentId, project: &Entity<Project>, cx: &App) -> SharedString {
+    let agents = project.read(cx).agent_server_store().read(cx);
+    agents
+        .agent_display_name(account)
+        .unwrap_or_else(|| account.0.clone())
 }
 
 /// The name of a pool in the new-thread menu, with how many of its accounts can be used.
@@ -280,14 +376,11 @@ pub(crate) fn describe_accounts(
         return vec!["None of its agents are available in this project.".into()];
     };
     let usage_store = AccountUsageStore::try_global(cx);
-    let agents = project.read(cx).agent_server_store().read(cx);
     pick.candidates
         .iter()
         .map(|candidate| {
             let id = AgentId::new(candidate.account.clone());
-            let name = agents
-                .agent_display_name(&id)
-                .unwrap_or_else(|| id.0.clone());
+            let name = account_name(&id, project, cx);
             let key = AccountKey::new(id.clone(), project, cx);
             let usage = usage_store
                 .as_ref()
