@@ -5,11 +5,15 @@
 mod content;
 pub(crate) mod controls;
 mod new_thread;
+mod notifications;
 mod projects;
 mod requests;
 mod uploads;
 
 pub(crate) use new_thread::ProjectTarget;
+#[cfg(test)]
+pub(crate) use notifications::test_device::TestDevice;
+pub(crate) use notifications::{Subscription, note_reading, thread_needs_attention};
 pub(crate) use requests::Answer;
 pub(crate) use uploads::Attachment;
 use uploads::File;
@@ -57,13 +61,18 @@ const FILES_SCRIPT: &str = include_str!("remote_access/files.js");
 const VOICE_SCRIPT: &str = include_str!("remote_access/voice.js");
 const CONTROLS_SCRIPT: &str = include_str!("remote_access/controls.js");
 const THREADS_SCRIPT: &str = include_str!("remote_access/threads.js");
+const NOTIFICATIONS_SCRIPT: &str = include_str!("remote_access/notifications.js");
 const RECORDER_SCRIPT: &str = include_str!("remote_access/recorder.js");
 const SERVICE_WORKER: &str = include_str!("remote_access/service-worker.js");
 const MANIFEST: &str = include_str!("remote_access/manifest.json");
+const SMALL_ICON: &[u8] = include_bytes!("remote_access/icon-192.png");
+const LARGE_ICON: &[u8] = include_bytes!("remote_access/icon-512.png");
+/// Tells which device a request comes from, to not notify it about the thread it shows.
+const DEVICE_HEADER: &str = "Zed-Device";
 /// Agents can write anything into a thread, so the page may only run its own script and
 /// only talk to Zed.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
-    style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; worker-src 'self'; \
+    style-src 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; \
     manifest-src 'self'; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'none'";
 
@@ -116,6 +125,12 @@ fn start(cx: &mut App) -> Result<State> {
             // start.
             cx.spawn(async move |cx| match call.operation {
                 Operation::Act(action) => {
+                    if let (Action::ReadThread { thread_id, .. }, Some(device)) =
+                        (&action, call.device)
+                    {
+                        let thread_id = thread_id.clone();
+                        cx.update(|cx| note_reading(device, thread_id, cx));
+                    }
                     let reply = handle(action, cx).await;
                     cx.background_spawn(async move { respond_json(call.request, reply) })
                         .await
@@ -228,6 +243,16 @@ pub(crate) enum Action {
         thread_id: String,
         index: usize,
     },
+    ReadNotificationKey,
+    Subscribe {
+        device: String,
+        subscription: Subscription,
+        /// Whether the user just turned notifications on.
+        is_new: bool,
+    },
+    Unsubscribe {
+        device: String,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -255,6 +280,7 @@ enum Operation {
 
 struct Call {
     operation: Operation,
+    device: Option<String>,
     request: Request,
 }
 
@@ -308,11 +334,21 @@ fn accept(mut request: Request, access_code: &str, sender: &async_channel::Sende
         Route::Page(content, content_type) => {
             return respond(request, 200, content.into(), content_type);
         }
+        Route::Icon(content) => return respond(request, 200, content.into(), "image/png"),
         Route::Error(status, message) => return respond_error(request, status, message),
         Route::Call(action) => Operation::Act(action),
         Route::Picture(picture) => Operation::Draw(picture),
     };
-    let call = Call { operation, request };
+    let device = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv(DEVICE_HEADER))
+        .map(|header| header.value.to_string());
+    let call = Call {
+        operation,
+        device,
+        request,
+    };
     if sender.send_blocking(call).is_err() {
         log::debug!("Remote access was turned off during a request");
     }
@@ -320,6 +356,7 @@ fn accept(mut request: Request, access_code: &str, sender: &async_channel::Sende
 
 enum Route {
     Page(&'static str, &'static str),
+    Icon(&'static [u8]),
     Call(Action),
     Picture(Picture),
     Error(u16, &'static str),
@@ -347,6 +384,11 @@ fn route(request: &mut Request, access_code: &str) -> Route {
         (Method::Get, "/threads.js") => {
             return Route::Page(THREADS_SCRIPT, "text/javascript; charset=utf-8");
         }
+        (Method::Get, "/notifications.js") => {
+            return Route::Page(NOTIFICATIONS_SCRIPT, "text/javascript; charset=utf-8");
+        }
+        (Method::Get, "/icon-192.png") => return Route::Icon(SMALL_ICON),
+        (Method::Get, "/icon-512.png") => return Route::Icon(LARGE_ICON),
         (Method::Get, "/recorder.js") => {
             return Route::Page(RECORDER_SCRIPT, "text/javascript; charset=utf-8");
         }
@@ -495,6 +537,27 @@ fn route(request: &mut Request, access_code: &str) -> Route {
                 }),
                 Err(error) => error,
             }
+        }
+        (Method::Get, ["api", "notifications"]) => Route::Call(Action::ReadNotificationKey),
+        (Method::Post, ["api", "notifications", device]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                subscription: Subscription,
+                is_new: bool,
+            }
+            match read_body::<Body>(request) {
+                Ok(body) => Route::Call(Action::Subscribe {
+                    device: device.to_string(),
+                    subscription: body.subscription,
+                    is_new: body.is_new,
+                }),
+                Err(error) => error,
+            }
+        }
+        (Method::Post, ["api", "notifications", device, "stop"]) => {
+            Route::Call(Action::Unsubscribe {
+                device: device.to_string(),
+            })
         }
         (Method::Post, ["api", "uploads", id]) => {
             let Some(offset) = query
@@ -699,6 +762,23 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
                 .context("This thread isn't open.")?;
             content::details(view.read(cx), index, cx)
         }),
+        Action::ReadNotificationKey => {
+            let key = cx.update(|cx| notifications::public_key(cx))?;
+            Ok(serde_json::json!({ "key": key }))
+        }
+        Action::Subscribe {
+            device,
+            subscription,
+            is_new,
+        } => {
+            notifications::subscribe(device, subscription, is_new, cx).await?;
+            Ok(serde_json::json!({}))
+        }
+        Action::Unsubscribe { device } => {
+            cx.update(|cx| notifications::unsubscribe(&device, cx))
+                .await?;
+            Ok(serde_json::json!({}))
+        }
         Action::StopThread(thread_id) => {
             cx.update(|cx| {
                 thread_family::open_view(find_thread(&thread_id, cx)?, cx)

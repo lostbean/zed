@@ -96,7 +96,7 @@ async function request(path, body, timeout = TIMEOUT, form = "json") {
   try {
     response = await fetch(`/api${path}`, {
       method: body ? "POST" : "GET",
-      headers: { Authorization: `Bearer ${localStorage.getItem(CODE_KEY)}` },
+      headers: { Authorization: `Bearer ${localStorage.getItem(CODE_KEY)}`, "Zed-Device": deviceId() },
       body: body instanceof ArrayBuffer ? body : body && JSON.stringify(body),
       signal: AbortSignal.timeout(timeout),
     });
@@ -732,6 +732,7 @@ function disconnect() {
   localStorage.removeItem(THREADS_KEY);
   for (const key of savedConversations()) localStorage.removeItem(key);
   threads = [];
+  unsubscribe().catch(console.warn);
   show();
 }
 
@@ -754,6 +755,7 @@ function show() {
   byId("back").hidden = !isPaired || !id || isWide.matches;
   byId("stop").hidden = true;
   byId("new-thread").hidden = !isPaired || Boolean(id) || isWide.matches;
+  byId("open-alerts").hidden = byId("new-thread").hidden;
   byId("more").hidden = !isPaired || !id;
   byId("overview").textContent = "Details";
   closeDetails();
@@ -771,6 +773,7 @@ function show() {
     conversation = loadConversation(id);
     if (conversation.thread) renderConversation();
     else byId("conversation").replaceChildren(element("p", "empty", "Opening…"));
+    clearAlerts(id).catch(console.warn);
     byId("message").value = drafts[id] ?? "";
     renderAttachments();
     renderNotes();
@@ -785,6 +788,7 @@ byId("pair").querySelector("form").onsubmit = (event) => {
   localStorage.setItem(CODE_KEY, byId("code").value.trim());
   byId("code").value = "";
   show();
+  renewAlerts();
 };
 
 byId("message").oninput = () => {
@@ -897,12 +901,29 @@ byId("starter").onclick = (event) => {
   if (event.target === byId("starter")) byId("starter").close();
 };
 
+for (const button of document.querySelectorAll(".open-alerts")) button.onclick = openAlerts;
+byId("change-alerts").onclick = changeAlerts;
+byId("close-alerts").onclick = () => byId("alerts").close();
+byId("alerts").onclick = (event) => {
+  if (event.target === byId("alerts")) byId("alerts").close();
+};
+navigator.serviceWorker?.addEventListener("message", ({ data }) => {
+  if (!data?.open) return;
+  for (const dialog of document.querySelectorAll("dialog:modal")) dialog.close();
+  location.hash = data.open;
+});
+
 byId("back").onclick = () => {
   location.hash = "";
 };
 addEventListener("hashchange", show);
 document.addEventListener("visibilitychange", refresh);
-document.addEventListener("visibilitychange", () => document.hidden || adoptNotes());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  adoptNotes();
+  if (threadId()) clearAlerts(threadId()).catch(console.warn);
+  if (byId("alerts").open && !isChangingAlerts) renderAlerts();
+});
 addEventListener("online", refresh);
 navigator.serviceWorker?.register("/service-worker.js").catch((error) => {
   console.warn("The page won’t open offline.", error);
@@ -917,4 +938,5 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
 for (const key of Object.keys(localStorage)) if (key.startsWith(ALL_CONVERSATIONS_KEY) && !key.startsWith(CONVERSATION_KEY)) localStorage.removeItem(key);
 show();
 adoptNotes();
+renewAlerts();
 cleanFiles().catch(console.warn);

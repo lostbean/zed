@@ -338,6 +338,10 @@ impl PendingRequest {
         }
     }
 
+    pub(crate) fn is_permission(&self) -> bool {
+        matches!(self, Self::Permission { .. })
+    }
+
     pub(crate) fn tool_call<'a>(&self, cx: &'a App) -> Option<&'a acp_thread::ToolCall> {
         let Self::Permission { thread, id } = self else {
             return None;
@@ -2253,6 +2257,21 @@ impl ConversationView {
         };
         if let Some(index) = changed_entry {
             crate::thread_pull_requests::track_entry(self.thread_id, thread, index, cx);
+        }
+        let needs_attention = match event {
+            AcpThreadEvent::ToolAuthorizationRequested(_)
+            | AcpThreadEvent::ElicitationRequested(_) => true,
+            AcpThreadEvent::Stopped { stop_reason, .. } => {
+                !is_subagent && *stop_reason != Some(acp_v2::StopReason::Cancelled)
+            }
+            AcpThreadEvent::Refusal | AcpThreadEvent::Error => !is_subagent,
+            AcpThreadEvent::LoadError(_) => {
+                !is_subagent && thread.read(cx).status() == ThreadStatus::Generating
+            }
+            _ => false,
+        };
+        if needs_attention {
+            crate::remote_access::thread_needs_attention(self.thread_id, cx);
         }
         match event {
             AcpThreadEvent::ActivityConfirmedIdle => {
