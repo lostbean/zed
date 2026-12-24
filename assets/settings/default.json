@@ -3065,6 +3065,9 @@
   "context_servers": {},
   // Configures agent servers available in the agent panel.
   "agent_servers": {},
+  // Pools of external agents, by name. A thread started from a pool uses the
+  // agent with the most weekly allowance left per day until its reset.
+  "agent_pools": {},
   "debugger": {
     "stepping_granularity": "line",
     "save_breakpoints": true,

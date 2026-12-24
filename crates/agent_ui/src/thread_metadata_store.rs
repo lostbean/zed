@@ -30,7 +30,9 @@ use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
 use crate::{
-    DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState,
+    DEFAULT_THREAD_TITLE,
+    agent_connection_store::AgentConnectedState,
+    agent_pools::{PickReason, PoolPick},
     thread_pull_requests::PullRequestRef,
 };
 
@@ -557,6 +559,7 @@ pub struct ThreadMetadataStore {
     /// The threads that the user linked to in each thread, which its agent may read.
     references: HashMap<ThreadId, IndexSet<ThreadId>>,
     pull_requests: HashMap<ThreadId, IndexSet<PullRequestRef>>,
+    pool_picks: HashMap<ThreadId, PoolPick>,
     reload_task: Option<Shared<Task<()>>>,
     is_loaded: bool,
     conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
@@ -755,13 +758,19 @@ impl ThreadMetadataStore {
                 .context("Failed to fetch thread pull requests")
                 .log_err()
                 .unwrap_or_default();
+            let pool_picks = links_db
+                .list_pool_picks()
+                .context("Failed to fetch pool picks")
+                .log_err()
+                .unwrap_or_default();
             let rows = db.list().context("Failed to fetch sidebar metadata")?;
-            anyhow::Ok((rows, creators, references, pull_requests))
+            anyhow::Ok((rows, creators, references, pull_requests, pool_picks))
         });
 
         let reload_task = cx
             .spawn(async move |this, cx| {
-                let Some((rows, creators, references, pull_requests)) = list_task.await.log_err()
+                let Some((rows, creators, references, pull_requests, pool_picks)) =
+                    list_task.await.log_err()
                 else {
                     return;
                 };
@@ -789,6 +798,9 @@ impl ThreadMetadataStore {
                             .entry(thread_id)
                             .or_default()
                             .insert(pull_request);
+                    }
+                    for (thread_id, pick) in pool_picks {
+                        this.pool_picks.entry(thread_id).or_insert(pick);
                     }
                     this.is_loaded = true;
 
@@ -1464,6 +1476,30 @@ impl ThreadMetadataStore {
         self.pull_requests.get(&thread_id).into_iter().flatten()
     }
 
+    /// The pick that gave the thread its account, if it was started from a pool.
+    pub(crate) fn pool_pick(&self, thread_id: ThreadId) -> Option<&PoolPick> {
+        self.pool_picks.get(&thread_id)
+    }
+
+    pub(crate) fn set_pool_pick(
+        &mut self,
+        thread_id: ThreadId,
+        pick: Option<PoolPick>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pool_picks.get(&thread_id) == pick.as_ref() {
+            return;
+        }
+        match pick.clone() {
+            Some(pick) => self.pool_picks.insert(thread_id, pick),
+            None => self.pool_picks.remove(&thread_id),
+        };
+        // The write is queued by the call, which keeps quick changes in order. The future only
+        // tells when it ended.
+        drop(self.links_db.save_pool_pick(thread_id, pick));
+        cx.notify();
+    }
+
     pub fn creator(&self, thread_id: ThreadId) -> Option<&ThreadCreator> {
         self.creators.get(&thread_id)
     }
@@ -1536,6 +1572,7 @@ impl ThreadMetadataStore {
         let mut has_links = self.creators.shift_remove(&thread_id).is_some();
         has_links |= self.references.remove(&thread_id).is_some();
         has_links |= self.pull_requests.remove(&thread_id).is_some();
+        has_links |= self.pool_picks.remove(&thread_id).is_some();
         for references in self.references.values_mut() {
             has_links |= references.shift_remove(&thread_id);
         }
@@ -1635,6 +1672,7 @@ impl ThreadMetadataStore {
             creators: IndexMap::default(),
             references: HashMap::default(),
             pull_requests: HashMap::default(),
+            pool_picks: HashMap::default(),
             reload_task: None,
             is_loaded: false,
             conversation_subscriptions: HashMap::default(),
@@ -1805,6 +1843,16 @@ impl Domain for ThreadLinksDb {
                 PRIMARY KEY (thread_id, url)
             ) STRICT;
         ),
+        sql!(
+            CREATE TABLE thread_pool_picks(
+                thread_id BLOB PRIMARY KEY,
+                pool TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                picked_at INTEGER NOT NULL,
+                candidates TEXT NOT NULL
+            ) STRICT;
+        ),
     ];
 }
 
@@ -1890,9 +1938,70 @@ impl ThreadLinksDb {
             let mut stmt =
                 Statement::prepare(conn, "DELETE FROM thread_pull_requests WHERE thread_id = ?")?;
             stmt.bind(&thread_id, 1)?;
+            stmt.exec()?;
+
+            let mut stmt =
+                Statement::prepare(conn, "DELETE FROM thread_pool_picks WHERE thread_id = ?")?;
+            stmt.bind(&thread_id, 1)?;
             stmt.exec()
         })
         .await
+    }
+
+    fn list_pool_picks(&self) -> anyhow::Result<Vec<(ThreadId, PoolPick)>> {
+        let rows = self.select::<(ThreadId, String, String, String, i64, String)>(
+            "SELECT thread_id, pool, account_id, reason, picked_at, candidates \
+             FROM thread_pool_picks",
+        )?()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(
+                |(thread_id, pool, account, reason, picked_at, candidates)| {
+                    Some((
+                        thread_id,
+                        PoolPick {
+                            pool: pool.into(),
+                            account: AgentId::new(account),
+                            reason: PickReason::parse(&reason)?,
+                            picked_at: DateTime::from_timestamp(picked_at, 0)?,
+                            candidates: serde_json::from_str(&candidates).log_err()?,
+                        },
+                    ))
+                },
+            )
+            .collect())
+    }
+
+    fn save_pool_pick(
+        &self,
+        thread_id: ThreadId,
+        pick: Option<PoolPick>,
+    ) -> impl Future<Output = ()> {
+        self.write(move |conn| {
+            let save = || {
+                let Some(pick) = pick else {
+                    let mut stmt = Statement::prepare(
+                        conn,
+                        "DELETE FROM thread_pool_picks WHERE thread_id = ?",
+                    )?;
+                    stmt.bind(&thread_id, 1)?;
+                    return stmt.exec();
+                };
+                let mut stmt = Statement::prepare(
+                    conn,
+                    "INSERT OR REPLACE INTO thread_pool_picks(thread_id, pool, account_id, \
+                     reason, picked_at, candidates) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                let mut i = stmt.bind(&thread_id, 1)?;
+                i = stmt.bind(&pick.pool.to_string(), i)?;
+                i = stmt.bind(&pick.account.0.to_string(), i)?;
+                i = stmt.bind(&pick.reason.as_str(), i)?;
+                i = stmt.bind(&pick.picked_at.timestamp(), i)?;
+                stmt.bind(&serde_json::to_string(&pick.candidates)?, i)?;
+                stmt.exec()
+            };
+            save().context("Failed to save a pool pick").log_err();
+        })
     }
 
     fn list_pull_requests(&self) -> anyhow::Result<Vec<(ThreadId, PullRequestRef)>> {
@@ -4361,6 +4470,20 @@ mod tests {
             thread_id,
             title: Some("Given title".into()),
         };
+        let pick = |account: &str| PoolPick {
+            pool: "Pool".into(),
+            account: AgentId::new(account.to_string()),
+            reason: PickReason::Selected,
+            picked_at: DateTime::from_timestamp(1_766_500_000, 0).unwrap(),
+            candidates: vec![crate::agent_pools::CandidateScore {
+                account: account.to_string(),
+                percent_left: Some(55.8),
+                resets_at: DateTime::from_timestamp(1_766_700_000, 0),
+                running: 1,
+                score: Some(13.2),
+                at_limit: false,
+            }],
+        };
         store.update(cx, |store, cx| {
             store.save_all(vec![creator.clone(), external.clone()], cx);
             store.set_creator(external.thread_id, created_from(creator.thread_id), cx);
@@ -4370,6 +4493,11 @@ mod tests {
             store.add_reference(creator.thread_id, creator.thread_id, cx);
             store.add_reference(creator.thread_id, deleted, cx);
             store.add_reference(deleted, creator.thread_id, cx);
+            store.set_pool_pick(creator.thread_id, Some(pick("first")), cx);
+            store.set_pool_pick(creator.thread_id, Some(pick("second")), cx);
+            store.set_pool_pick(external.thread_id, Some(pick("first")), cx);
+            store.set_pool_pick(external.thread_id, None, cx);
+            store.set_pool_pick(deleted, Some(pick("first")), cx);
         });
         cx.run_until_parked();
         store.update(cx, |store, cx| store.delete(deleted, cx));
@@ -4378,6 +4506,7 @@ mod tests {
         let reload = store.update(cx, |store, cx| {
             store.creators.clear();
             store.references.clear();
+            store.pool_picks.clear();
             store.reload(cx)
         });
         reload.await;
@@ -4391,6 +4520,9 @@ mod tests {
                 [external.thread_id]
             );
             assert_eq!(store.references(deleted).count(), 0);
+            assert_eq!(store.pool_pick(creator.thread_id), Some(&pick("second")));
+            assert_eq!(store.pool_pick(external.thread_id), None);
+            assert_eq!(store.pool_pick(deleted), None);
             assert_eq!(store.creator(side_chat.thread_id), Some(&side_chat_creator));
             assert_eq!(store.display_title(&external), "Given title");
             assert_eq!(store.display_title(&creator), "Creator");

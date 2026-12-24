@@ -840,6 +840,15 @@ impl std::ops::DerefMut for AllAgentServersSettings {
     }
 }
 
+/// Accounts of one provider that share new threads between them.
+#[with_fallible_options]
+#[derive(Default, PartialEq, Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug)]
+pub struct AgentPoolContent {
+    /// The external agents in the pool, as named in `agent_servers`. Each should be signed in to
+    /// another account of the same provider.
+    pub agents: Option<Vec<String>>,
+}
+
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AgentConfigOptionValue {
