@@ -15715,6 +15715,64 @@ mod tests {
 
         let next = call(start("stub"), &mut cx).await.expect("start");
         assert_ne!(next, first, "a thread with messages is left alone");
+
+        let child_id = next["thread"].as_str().expect("thread").to_string();
+        call(
+            Action::SendMessage {
+                thread_id: child_id.clone(),
+                message_id: "child".into(),
+                text: "Work".into(),
+                attachments: Vec::new(),
+            },
+            &mut cx,
+        )
+        .await
+        .expect("send");
+        cx.run_until_parked();
+        let find = |key: &str, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entries()
+                    .map(|metadata| metadata.thread_id)
+                    .find(|id| id.to_key_string() == key)
+                    .expect("saved")
+            })
+        };
+        let (parent, child) = (find(&thread_id, &mut cx), find(&child_id, &mut cx));
+        cx.update(|_, cx| ThreadFamilies::set_creator(child, parent, Some("Child".into()), cx));
+
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        let creator_in_list = |id: &str| {
+            let threads = list["threads"].as_array().expect("threads");
+            let thread = threads.iter().find(|thread| thread["id"] == json!(id));
+            thread.expect("listed")["creator"].clone()
+        };
+        assert_eq!(creator_in_list(&child_id), json!(thread_id));
+        assert_eq!(creator_in_list(&thread_id), json!(null));
+
+        let shown = call(read(), &mut cx).await.expect("read");
+        assert_eq!(shown["created_from"], json!(null));
+        assert_eq!(shown["sub_threads"][0]["id"], json!(child_id));
+        assert_eq!(shown["sub_threads"][0]["can_open"], json!(true));
+        let read_child = || Action::ReadThread {
+            thread_id: child_id.clone(),
+            known: HashMap::default(),
+        };
+        let shown = call(read_child(), &mut cx).await.expect("read");
+        assert_eq!(shown["created_from"]["id"], json!(thread_id));
+        assert_eq!(shown["created_from"]["can_open"], json!(true));
+        assert_eq!(shown["sub_threads"], json!([]));
+
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(parent, None, cx))
+        });
+        let shown = call(read_child(), &mut cx).await.expect("read");
+        assert_eq!(
+            shown["created_from"]["can_open"],
+            json!(false),
+            "an archived thread can't be read"
+        );
     }
 
     #[gpui::test]

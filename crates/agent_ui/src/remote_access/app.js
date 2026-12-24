@@ -70,6 +70,10 @@ let progress = null;
 let feedScroll = 0;
 let lastRendered = "";
 let lastRenderedFeed = "";
+let lastRenderedFamily = "";
+const SHOWN_SUB_THREADS = 3;
+// The threads whose sub-threads are all shown.
+const shownFamilies = new Set();
 let refreshTimer;
 let threadsLoadedAt = 0;
 // Answers that arrive after the user has moved on are dropped by comparing this.
@@ -143,6 +147,101 @@ function age(date) {
 
 const unsentNotes = () => notes.map((note) => [note.thread, Boolean(note.error)]);
 
+// Each thread followed by those created below it. A family is where its first thread would be,
+// so that one that needs the user isn't hidden behind an older parent.
+function families(listed) {
+  const ids = new Set(listed.map((thread) => thread.id));
+  const rank = new Map(listed.map((thread, index) => [thread.id, index]));
+  const children = Map.groupBy(listed, (thread) => (ids.has(thread.creator) ? thread.creator : null));
+  const collect = (thread, depth) => {
+    const branches = (children.get(thread.id) ?? []).map((child) => collect(child, depth + 1));
+    return [{ thread, depth }, ...inOrder(branches)];
+  };
+  const best = (family) => Math.min(...family.map(({ thread }) => rank.get(thread.id)));
+  const sorted = (branches) => branches.sort((first, second) => best(first) - best(second));
+  const inOrder = (branches) => sorted(branches).flat();
+  return sorted((children.get(null) ?? []).map((thread) => collect(thread, 0)));
+}
+
+function renderPost(thread, depth = 0, familyProject = null) {
+  const post = element("button", depth ? "post nested" : "post");
+  post.dataset.id = thread.id;
+  if (thread.id === threadId()) post.setAttribute("aria-current", "true");
+  const meta = element("div", "meta");
+  if (thread.project && thread.project !== familyProject) meta.append(element("b", "", thread.project));
+  if (thread.is_side_chat) meta.append(element("span", "", "Side chat"));
+  meta.append(element("span", "", thread.agent), element("span", "", age(thread.updated_at)));
+  const title = element("h2", "", thread.title);
+  if (depth) {
+    post.style.setProperty("--depth", depth);
+    post.append(element("span", "visually-hidden", "Sub-thread: "), title, meta);
+  } else {
+    post.append(meta, title);
+    if (thread.preview) post.append(element("p", "preview", thread.preview.replace(/[`*#]/g, "")));
+  }
+  const states = depth ? meta : post;
+  const status = thread.can_open ? STATUS_LABELS[thread.status] : "Open its project in Zed on your computer to read this";
+  if (status) states.append(element("p", `status ${thread.can_open ? thread.status : ""}`, status));
+  const unsent = outbox().filter((message) => message.thread === thread.id);
+  if (unsent.length) {
+    const failed = unsent.some((message) => message.error);
+    states.append(element("p", `status ${failed ? "failed" : ""}`, failed ? "Message not sent" : "Message waiting to send"));
+  }
+  const recording = unsentNotes().find(([id]) => id === thread.id);
+  if (recording) states.append(element("p", `status ${recording[1] ? "failed" : ""}`, recording[1] ? "Recording not turned into text" : "Recording waiting to send"));
+  post.disabled = !thread.can_open;
+  post.onclick = () => {
+    if (!threadId()) feedScroll = scrollY;
+    location.hash = thread.id;
+  };
+  return post;
+}
+
+function upArrow() {
+  return byId("folder-up").querySelector("svg").cloneNode(true);
+}
+
+function relatedButton(thread, text, label, icon) {
+  const node = element("button", "related");
+  if (icon) node.append(icon);
+  node.append(element("span", "name", text));
+  if (label) node.append(element("span", `status ${thread.status}`, label));
+  node.disabled = !thread.can_open;
+  node.onclick = () => {
+    location.hash = thread.id;
+  };
+  return node;
+}
+
+function renderFamily() {
+  const { created_from: creator, sub_threads: created = [], is_side_chat: isSideChat } = conversation?.thread ?? {};
+  const state = JSON.stringify([threadId(), creator, created, isSideChat]);
+  if (state === lastRenderedFamily) return;
+  lastRenderedFamily = state;
+  byId("family").hidden = !creator && !created.length;
+  byId("created-from").replaceChildren(
+    ...(creator ? [relatedButton(creator, `${isSideChat ? "Side chat about" : "Created by"} ${creator.title}`, STATUS_LABELS[creator.status], upArrow())] : []),
+  );
+  byId("sub-threads-list").hidden = !created.length;
+  const count = (...statuses) => created.filter(({ status }) => statuses.includes(status)).length;
+  const summary = [element("span", "", created.length === 1 ? "1 sub-thread" : `${created.length} sub-threads`)];
+  const running = count("running", "starting");
+  const waiting = count("waiting_for_input");
+  const failed = count("failed");
+  if (waiting) summary.push(element("span", "status waiting_for_input", `${waiting} waiting for you`));
+  if (running) summary.push(element("span", "status running", `${running} working`));
+  if (failed) summary.push(element("span", "status failed", `${failed} failed`));
+  byId("sub-threads-list").querySelector("summary").replaceChildren(...summary);
+  const focused = [...byId("sub-threads").children].indexOf(document.activeElement);
+  byId("sub-threads").replaceChildren(
+    ...created.map((thread) => {
+      const label = STATUS_LABELS[thread.status] ?? (thread.status === "idle" ? "Done" : "");
+      return relatedButton(thread, thread.is_side_chat ? `Side chat: ${thread.title}` : thread.title, label);
+    }),
+  );
+  byId("sub-threads").children[focused]?.focus({ preventScroll: true });
+}
+
 function renderFeed() {
   const projects = [...new Set(threads.map((thread) => thread.project).filter(Boolean))].sort();
   if (!projects.includes(project)) project = null;
@@ -166,36 +265,28 @@ function renderFeed() {
     }),
   );
 
-  const posts = threads
-    .filter((thread) => !project || thread.project === project)
-    .map((thread) => {
-      const post = element("button", "post");
-      post.dataset.id = thread.id;
-      if (thread.id === threadId()) post.setAttribute("aria-current", "true");
-      const meta = post.appendChild(element("div", "meta"));
-      if (thread.project) meta.append(element("b", "", thread.project));
-      meta.append(element("span", "", thread.agent), element("span", "", age(thread.updated_at)));
-      post.append(element("h2", "", thread.title));
-      if (thread.preview) post.append(element("p", "preview", thread.preview.replace(/[`*#]/g, "")));
-      const status = thread.can_open ? STATUS_LABELS[thread.status] : "Open its project in Zed on your computer to read this";
-      if (status) post.append(element("p", `status ${thread.can_open ? thread.status : ""}`, status));
-      const unsent = outbox().filter((message) => message.thread === thread.id);
-      if (unsent.length) {
-        const failed = unsent.some((message) => message.error);
-        post.append(element("p", `status ${failed ? "failed" : ""}`, failed ? "Message not sent" : "Message waiting to send"));
-      }
-      const recording = unsentNotes().find(([id]) => id === thread.id);
-      if (recording) post.append(element("p", `status ${recording[1] ? "failed" : ""}`, recording[1] ? "Recording not turned into text" : "Recording waiting to send"));
-      post.disabled = !thread.can_open;
-      post.onclick = () => {
-        if (!threadId()) feedScroll = scrollY;
-        location.hash = thread.id;
+  const posts = families(threads.filter((thread) => !project || thread.project === project)).map((family) => {
+    const [{ thread }, ...nested] = family;
+    if (!nested.length) return renderPost(thread);
+    const node = element("div", "family");
+    const isShown = ({ thread: { id, status } }, index) =>
+      shownFamilies.has(thread.id) || index < SHOWN_SUB_THREADS || status === "waiting_for_input" || id === threadId();
+    const shown = nested.filter(isShown);
+    node.append(renderPost(thread), ...shown.map(({ thread: child, depth }) => renderPost(child, depth, thread.project)));
+    if (shown.length < nested.length) {
+      const more = node.appendChild(element("button", "more-threads", `Show ${nested.length - shown.length} more`));
+      more.onclick = () => {
+        shownFamilies.add(thread.id);
+        lastRenderedFeed = "";
+        renderFeed();
+        byId("feed").querySelector(`[data-id="${shown.at(-1).thread.id}"]`)?.focus({ preventScroll: true });
       };
-      return post;
-    });
+    }
+    return node;
+  });
   if (!posts.length) posts.push(element("p", "empty", "No threads yet. Start one with the plus button."));
   byId("feed").replaceChildren(...posts);
-  if (focused) posts.find((post) => post.dataset.id === focused)?.focus({ preventScroll: true });
+  if (focused) byId("feed").querySelector(`[data-id="${focused}"]`)?.focus({ preventScroll: true });
 }
 
 // Its content is only loaded once it is opened, to keep the updates small.
@@ -394,6 +485,7 @@ function renderConversation() {
   else notice("");
   renderRequests(requests);
   renderNotes();
+  renderFamily();
 
   const unsent = outbox().filter((message) => message.thread === thread.id);
   const state = JSON.stringify([order.map((index) => known[index].hash), thread.status, queued, unsent, unsent.length && progress, failures > 0]);
@@ -764,6 +856,8 @@ function show() {
   notice("");
   conversation = null;
   renderRequests([]);
+  byId("sub-threads-list").open = false;
+  renderFamily();
   if (!isPaired) return;
   if (threads.length) renderFeed();
   else byId("feed").replaceChildren(element("p", "empty", "Loading…"));
