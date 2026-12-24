@@ -248,6 +248,18 @@ pub trait AgentConnection {
 
     fn refresh_auth_status(&self, _cx: &App) {}
 
+    /// The usage limits of the account that the live process uses. `None` when the agent
+    /// does not report them.
+    fn quota_status(&self) -> Option<watch::Receiver<Option<acp_v2::QuotaStatusResponse>>> {
+        None
+    }
+
+    fn refresh_quota_status(&self, _cx: &App) -> Task<Result<acp_v2::QuotaStatusResponse>> {
+        Task::ready(Err(anyhow::Error::msg(
+            "Reading usage limits is not supported",
+        )))
+    }
+
     fn terminal_auth_task(
         &self,
         _method: &acp_v2::AuthMethodId,
