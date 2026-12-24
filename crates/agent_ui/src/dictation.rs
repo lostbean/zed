@@ -1,10 +1,10 @@
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, bail};
 use audio::{AudioSettings, Recording};
-use gpui::{App, Context, IntoElement, Task, Window};
+use gpui::{AnyElement, App, Context, IntoElement, Task, Window};
 use language_model::{LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry};
 use settings::Settings as _;
-use std::{sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use ui::{Tooltip, prelude::*};
 use workspace::notifications::{NotificationId, simple_message_notification::MessageNotification};
 
@@ -12,6 +12,11 @@ use crate::{ToggleDictation, conversation_view::ThreadView};
 
 /// Keeps the recording well below Gemini's 20 MB limit on requests with inline audio.
 const MAX_RECORDING_DURATION: Duration = Duration::from_secs(5 * 60);
+
+const LEVEL_INTERVAL: Duration = Duration::from_millis(60);
+const SHOWN_LEVELS: usize = 16;
+/// Microphones that work always pick up some noise, even while nobody speaks.
+const SILENCE: f32 = 0.0005;
 
 #[derive(Default)]
 pub(crate) enum Dictation {
@@ -22,7 +27,10 @@ pub(crate) enum Dictation {
     },
     Recording {
         recording: Recording,
+        /// The latest levels, oldest first.
+        levels: VecDeque<f32>,
         _stop_at_limit: Task<()>,
+        _update_levels: Task<()>,
     },
     Transcribing {
         _task: Task<()>,
@@ -113,9 +121,19 @@ impl ThreadView {
                             })
                             .ok();
                         });
+                        let update_levels = cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor().timer(LEVEL_INTERVAL).await;
+                                if this.update(cx, Self::update_dictation_level).is_err() {
+                                    break;
+                                }
+                            }
+                        });
                         this.dictation = Dictation::Recording {
                             recording,
+                            levels: VecDeque::new(),
                             _stop_at_limit: stop_at_limit,
+                            _update_levels: update_levels,
                         };
                     }
                     Err(error) => {
@@ -128,6 +146,53 @@ impl ThreadView {
             .ok();
         });
         self.dictation = Dictation::Starting { _task: task };
+    }
+
+    fn update_dictation_level(&mut self, cx: &mut Context<Self>) {
+        if let Dictation::Recording {
+            recording, levels, ..
+        } = &mut self.dictation
+        {
+            if levels.len() == SHOWN_LEVELS {
+                levels.pop_front();
+            }
+            levels.push_back(recording.level());
+            cx.notify();
+        }
+    }
+
+    /// Shows that the microphone picks up the user's voice, because the text only appears
+    /// after they finish.
+    fn render_dictation_level(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let Dictation::Recording { levels, .. } = &self.dictation else {
+            return None;
+        };
+        if levels.len() == SHOWN_LEVELS && levels.iter().all(|level| *level < SILENCE) {
+            return Some(
+                Label::new("No sound")
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .into_any_element(),
+            );
+        }
+        let bars = (0..SHOWN_LEVELS).map(|index| {
+            let level = (index + levels.len())
+                .checked_sub(SHOWN_LEVELS)
+                .and_then(|index| levels.get(index))
+                .map_or(0.0, |level| bar_height(*level));
+            div()
+                .w(px(2.))
+                .h(px(2. + 14. * level))
+                .rounded_full()
+                .bg(cx.theme().colors().text_accent)
+        });
+        Some(
+            h_flex()
+                .h(px(16.))
+                .gap(px(1.))
+                .children(bars)
+                .into_any_element(),
+        )
     }
 
     fn finish_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -213,7 +278,7 @@ impl ThreadView {
                 (IconName::LoadCircle, Color::Muted, "Cancel Transcription")
             }
         };
-        IconButton::new("toggle-dictation", icon)
+        let button = IconButton::new("toggle-dictation", icon)
             .icon_size(IconSize::Small)
             .icon_color(color)
             .toggle_state(matches!(self.dictation, Dictation::Recording { .. }))
@@ -230,6 +295,30 @@ impl ThreadView {
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_dictation(&ToggleDictation, window, cx);
-            }))
+            }));
+        h_flex()
+            .gap_1()
+            .children(self.render_dictation_level(cx))
+            .child(button)
+    }
+}
+
+/// Hearing is logarithmic: quiet speech should still visibly move the bars.
+fn bar_height(level: f32) -> f32 {
+    const QUIETEST_DECIBELS: f32 = -50.0;
+    let decibels = 20.0 * level.max(f32::MIN_POSITIVE).log10();
+    (1.0 - decibels / QUIETEST_DECIBELS).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bars_show_quiet_speech_and_stay_in_bounds() {
+        assert_eq!(bar_height(0.0), 0.0);
+        assert_eq!(bar_height(1.0), 1.0);
+        assert!((0.3..0.5).contains(&bar_height(0.03)));
+        assert!(bar_height(0.03) < bar_height(0.3));
     }
 }
