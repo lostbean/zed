@@ -256,7 +256,7 @@ pub struct PullRequestStatus {
 }
 
 impl PullRequestStatus {
-    fn needs_attention(&self) -> bool {
+    pub(crate) fn needs_attention(&self) -> bool {
         self.state == PullRequestState::Open
             && (self.checks == Some(ChecksState::Failed)
                 || self.has_conflicts == Some(true)

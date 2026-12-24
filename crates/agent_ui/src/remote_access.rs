@@ -3,6 +3,7 @@
 //! Zed only listens on this machine. Something like Tailscale Serve makes it reachable.
 
 mod content;
+pub(crate) mod controls;
 mod requests;
 mod uploads;
 
@@ -12,6 +13,7 @@ use uploads::File;
 
 use crate::{
     CopyRemoteAccessCode,
+    conversation_view::ConversationView,
     thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore},
 };
@@ -22,7 +24,7 @@ use chrono::{DateTime, Utc};
 use collections::{HashMap, IndexMap};
 use db::kvp::KeyValueStore;
 use futures::{FutureExt as _, future::Shared};
-use gpui::{App, AppContext as _, AsyncApp, ClipboardItem, Global, Task, TaskExt as _};
+use gpui::{App, AppContext as _, AsyncApp, ClipboardItem, Entity, Global, Task, TaskExt as _};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use settings::{Settings as _, SettingsStore};
 use std::{
@@ -49,6 +51,7 @@ const SCRIPT: &str = include_str!("remote_access/app.js");
 const MARKDOWN_SCRIPT: &str = include_str!("remote_access/markdown.js");
 const FILES_SCRIPT: &str = include_str!("remote_access/files.js");
 const VOICE_SCRIPT: &str = include_str!("remote_access/voice.js");
+const CONTROLS_SCRIPT: &str = include_str!("remote_access/controls.js");
 const RECORDER_SCRIPT: &str = include_str!("remote_access/recorder.js");
 const SERVICE_WORKER: &str = include_str!("remote_access/service-worker.js");
 const MANIFEST: &str = include_str!("remote_access/manifest.json");
@@ -197,6 +200,12 @@ pub(crate) enum Action {
         size: usize,
         sample_rate: u32,
     },
+    ReadControls(String),
+    ChangeSetting {
+        thread_id: String,
+        setting: String,
+        value: controls::NewValue,
+    },
     /// What is only shown once the user opens an entry.
     ReadDetails {
         thread_id: String,
@@ -315,6 +324,9 @@ fn route(request: &mut Request, access_code: &str) -> Route {
         (Method::Get, "/voice.js") => {
             return Route::Page(VOICE_SCRIPT, "text/javascript; charset=utf-8");
         }
+        (Method::Get, "/controls.js") => {
+            return Route::Page(CONTROLS_SCRIPT, "text/javascript; charset=utf-8");
+        }
         (Method::Get, "/recorder.js") => {
             return Route::Page(RECORDER_SCRIPT, "text/javascript; charset=utf-8");
         }
@@ -358,6 +370,24 @@ fn route(request: &mut Request, access_code: &str) -> Route {
                     image_id: image_id.to_string(),
                 }),
                 Err(_) => Route::Error(404, "Not found."),
+            }
+        }
+        (Method::Get, ["api", "threads", id, "controls"]) => {
+            Route::Call(Action::ReadControls(id.to_string()))
+        }
+        (Method::Post, ["api", "threads", id, "settings"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                setting: String,
+                value: controls::NewValue,
+            }
+            match read_body::<Body>(request) {
+                Ok(body) => Route::Call(Action::ChangeSetting {
+                    thread_id: id.to_string(),
+                    setting: body.setting,
+                    value: body.value,
+                }),
+                Err(error) => error,
             }
         }
         (Method::Get, ["api", "threads", id, "linked-image"]) => {
@@ -572,6 +602,19 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             })?;
             Ok(serde_json::json!({}))
         }
+        Action::ReadControls(thread_id) => {
+            let (thread_id, view) = cx.update(|cx| find_open_view(&thread_id, cx))?;
+            controls::read(thread_id, view, cx).await
+        }
+        Action::ChangeSetting {
+            thread_id,
+            setting,
+            value,
+        } => {
+            let (_, view) = cx.update(|cx| find_open_view(&thread_id, cx))?;
+            controls::change(view, &setting, value, cx).await?;
+            Ok(serde_json::json!({}))
+        }
         Action::ReadDetails { thread_id, index } => cx.update(|cx| {
             let view = thread_family::open_view(find_thread(&thread_id, cx)?, cx)
                 .context("This thread isn't open.")?;
@@ -767,6 +810,7 @@ struct Conversation {
     requests: Vec<requests::Request>,
     error: Option<String>,
     dictation_error: Option<String>,
+    overview: controls::Overview,
 }
 
 #[derive(Debug, Serialize)]
@@ -836,6 +880,12 @@ fn find_thread(thread_id: &str, cx: &App) -> Result<ThreadId> {
         .context("This thread was archived or deleted.")
 }
 
+fn find_open_view(thread_id: &str, cx: &App) -> Result<(ThreadId, Entity<ConversationView>)> {
+    let thread_id = find_thread(thread_id, cx)?;
+    let view = thread_family::open_view(thread_id, cx).context("This thread isn't open.")?;
+    Ok((thread_id, view))
+}
+
 fn find_openable_thread(thread_id: &str, cx: &App) -> Result<ThreadId> {
     let thread_id = find_thread(thread_id, cx)?;
     if thread_family::open_view(thread_id, cx).is_none() && !ThreadFamilies::can_open(thread_id, cx)
@@ -884,6 +934,7 @@ fn read_thread(
         requests: requests::pending(view, cx),
         error: view.managed_error(cx),
         dictation_error: uploads::dictation_error(cx),
+        overview: controls::overview(view, cx),
     })
 }
 

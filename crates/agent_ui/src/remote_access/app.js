@@ -374,6 +374,10 @@ function renderConversation() {
   const { thread, order, entries: known, queued, requests } = conversation;
   byId("title").textContent = thread.title;
   byId("stop").hidden = thread.status !== "running" && thread.status !== "waiting_for_input";
+  if (thread.overview) {
+    byId("overview").textContent = describeOverview(thread.overview);
+    byId("more").classList.toggle("attention", thread.overview.needs_attention);
+  }
   if (failures) showOffline(conversation.savedAt);
   else if (thread.error) notice(thread.error, "error");
   else notice("");
@@ -719,6 +723,9 @@ function show() {
   byId("projects").hidden = true;
   byId("conversation").hidden = byId("reply").hidden = byId("back").hidden = !isPaired || !id;
   byId("stop").hidden = true;
+  byId("more").hidden = !isPaired || !id;
+  byId("overview").textContent = "Details";
+  closeDetails();
   byId("title").className = id ? "title" : "";
   byId("title").textContent = (id && threads.find((thread) => thread.id === id)?.title) || "Threads";
   notice("");
@@ -805,6 +812,14 @@ byId("finish").onclick = finishRecording;
 byId("discard").onclick = () => {
   const isLong = recorder?.written > 10 * recorder?.note?.sampleRate * 2;
   if (!isLong || confirm("Discard this recording?")) discardRecording();
+};
+
+byId("more").onclick = openDetails;
+byId("close-details").onclick = closeDetails;
+byId("details").onclose = () => clearTimeout(controlsTimer);
+byId("details").onclick = (event) => {
+  // Only the area around the sheet belongs to the dialog itself.
+  if (event.target === byId("details")) closeDetails();
 };
 
 byId("back").onclick = () => {

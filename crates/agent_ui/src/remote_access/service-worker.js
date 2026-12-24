@@ -3,7 +3,7 @@
 // Keeps a copy of the page, so that it opens without a connection. The threads themselves are
 // kept by the page.
 const CACHE = "zed-remote-access";
-const FILES = ["/", "/app.js", "/markdown.js", "/files.js", "/voice.js", "/recorder.js", "/manifest.json"];
+const FILES = ["/", "/app.js", "/markdown.js", "/files.js", "/voice.js", "/controls.js", "/recorder.js", "/manifest.json"];
 const PATIENCE = 3000;
 
 addEventListener("install", (event) => {
