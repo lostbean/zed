@@ -130,6 +130,35 @@ Zed saves the last reading of each week in its local database, together with the
 
 You can also create keybindings for specific agents with {#action agent::NewExternalAgentThread}.
 
+### Choose an Agent for a Project {#project-default}
+
+When you open a new thread in a project that has no default yet, Zed asks which agent new threads there should use. Choose an agent or an [agent pool](#agent-pools), then click `Save`. You can also ignore the question and start typing.
+
+After that, every new thread in the project starts from your choice. Choosing another agent in the new-thread menu applies to that one thread only. To change the default, choose `Change Project Default…` in the new-thread menu.
+
+All Git worktrees of a repository share one default. Zed saves your choices in the [`project_agents`](../reference/all-settings.md#project-agents) setting. If the agent or pool is removed later, Zed asks again.
+
+## Agent Pools {#agent-pools}
+
+If you have several subscriptions of one provider, you can put them in a pool. Start a thread from the pool, and Zed picks the account for it.
+
+First add one agent per account, for example two Claude agents that each use their own configuration folder, and sign in to each. Then open [Agent Settings](./agent-settings.md), go to the **External Agents** page, click `Add Agent`, and choose `Add Agent Pool`. Give the pool a name and check its agents. A pool should hold accounts of one provider, but Zed doesn't check this. Check your provider's terms before you share work between several accounts.
+
+The pool appears in the new-thread menu with the number of accounts that aren't at a limit. Hover over it to see each account and which one Zed would pick now.
+
+Zed picks the account like this:
+
+- It skips accounts that are at a limit.
+- Among the others, it picks the one with the most weekly allowance left per day until its reset. Allowance that is about to expire is used first.
+- Each thread that is running on an account lowers that account's rank, so that threads started together are spread out.
+- An account whose usage isn't known comes after those with known usage.
+
+A thread keeps its account once you have sent the first message. If the account reaches its limit before that, Zed moves your draft to another account when you send it. If every account is at its limit, nothing is sent, and Zed shows when the first one can be used again.
+
+When a thread from a pool [creates another thread](#thread-tools), Zed picks an account from the same pool for it, unless the agent names a different agent or pool.
+
+Pools are saved in the [`agent_pools`](../reference/all-settings.md#agent-pools) setting.
+
 ## Configuration Boundaries {#configuration-boundaries}
 
 External Agents run as separate processes that communicate with Zed over ACP. This creates a boundary between Zed configuration and agent-native configuration.
