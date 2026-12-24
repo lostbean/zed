@@ -15500,11 +15500,11 @@ mod tests {
         let changed = thread["changed"].as_array().expect("changed");
         assert_eq!(
             changed[1]["entry"],
-            json!({ "kind": "agent", "text": "Answer" })
+            json!({ "kind": "agent", "parts": [{ "kind": "text", "text": "Answer" }] })
         );
         assert_eq!(
             changed[2]["entry"],
-            json!({ "kind": "user", "text": "From afar" })
+            json!({ "kind": "user", "text": "From afar", "images": [], "files": [] })
         );
 
         TestAppContext::update(&mut cx, remote_access::forget_received_messages);
@@ -15534,6 +15534,109 @@ mod tests {
             known: HashMap::default(),
         };
         assert!(call(unknown, &mut cx).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_thread_content_can_be_read_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action, Picture};
+
+        cx.executor().allow_parking();
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new().with_agent_id("Test".into());
+        crate::test_support::open_thread_with_connection(&panel, connection.clone(), &mut cx);
+        send_message(&panel, &mut cx);
+        let id = active_thread_id(&panel, &cx).to_key_string();
+        let session_id = active_session_id(&panel, &cx);
+        let image = acp::ContentBlock::Image(acp::ImageContent::new("YWJj", "image/png"));
+        for update in [
+            acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new("Hmm".into())),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new("Done".into())),
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(image)),
+            acp::SessionUpdate::AgentThoughtChunk(acp::ContentChunk::new("Wait".into())),
+            acp::SessionUpdate::ToolCall(acp::ToolCall::new("edit", "Edit a file").content(vec![
+                acp::ToolCallContent::Diff(
+                    acp::Diff::new("/project/file.txt", "one\nthree\n").old_text("one\ntwo\n"),
+                ),
+            ])),
+            acp::SessionUpdate::ToolCall(
+                acp::ToolCall::new("look", "Look something up")
+                    .raw_input(json!({ "query": "x" }))
+                    .content(vec!["Found it".into()]),
+            ),
+        ] {
+            TestAppContext::update(&mut cx, |cx| {
+                connection.send_update(session_id.clone(), update, cx)
+            });
+        }
+        cx.run_until_parked();
+        async fn call(action: Action, cx: &mut VisualTestContext) -> serde_json::Value {
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await
+                .expect("call")
+        }
+        async fn draw(picture: Picture, cx: &mut VisualTestContext) -> Result<(String, Vec<u8>)> {
+            cx.spawn(async move |mut cx| remote_access::draw(picture, &mut cx).await)
+                .await
+                .map(|image| (image.mime_type, image.bytes))
+        }
+
+        let read = Action::ReadThread {
+            thread_id: id.clone(),
+            known: HashMap::default(),
+        };
+        let thread = call(read, &mut cx).await;
+        let parts = &thread["changed"][1]["entry"]["parts"];
+        let image_id = parts[2]["id"].as_str().expect("image").to_string();
+        assert_eq!(
+            *parts,
+            json!([
+                { "kind": "thought", "size": 3 },
+                { "kind": "text", "text": "Done" },
+                { "kind": "image", "id": image_id },
+                { "kind": "thought", "size": 4 },
+            ])
+        );
+        let details = |index: usize| Action::ReadDetails {
+            thread_id: id.clone(),
+            index,
+        };
+        assert_eq!(
+            call(details(1), &mut cx).await,
+            json!({ "thoughts": ["Hmm", "Wait"] })
+        );
+        let edit = call(details(2), &mut cx).await;
+        assert_eq!(edit["details"].as_array().map(Vec::len), Some(1), "{edit}");
+        assert_eq!(edit["details"][0]["kind"], json!("diff"));
+        let diff = edit["details"][0]["diff"].as_str().expect("diff");
+        assert!(diff.contains("\n-two\n+three"), "{diff}");
+        assert_eq!(
+            call(details(3), &mut cx).await["details"],
+            json!([
+                { "kind": "input", "text": "{\n  \"query\": \"x\"\n}", "is_cut": false },
+                { "kind": "text", "text": "Found it", "is_cut": false },
+            ])
+        );
+
+        let in_thread = |image_id: &str| Picture::InThread {
+            thread_id: id.clone(),
+            index: 1,
+            image_id: image_id.into(),
+        };
+        assert_eq!(
+            draw(in_thread(&image_id), &mut cx).await.expect("image"),
+            ("image/png".into(), b"abc".to_vec())
+        );
+        assert!(draw(in_thread("other"), &mut cx).await.is_err());
+        let diagram = |source: &str| Picture::Diagram {
+            source: source.into(),
+            is_dark: true,
+        };
+        let (mime_type, svg) = draw(diagram("graph TD; A-->B"), &mut cx)
+            .await
+            .expect("diagram");
+        assert_eq!(mime_type, "image/svg+xml");
+        assert!(String::from_utf8_lossy(&svg).contains("<svg"));
+        assert!(draw(diagram("not a diagram"), &mut cx).await.is_err());
     }
 
     #[gpui::test]

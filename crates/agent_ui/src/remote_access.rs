@@ -2,6 +2,7 @@
 //!
 //! Zed only listens on this machine. Something like Tailscale Serve makes it reachable.
 
+mod content;
 mod requests;
 mod uploads;
 
@@ -14,7 +15,6 @@ use crate::{
     thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore},
 };
-use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCallStatus};
 use agent::ManagedThreadStatus;
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -40,13 +40,13 @@ const PORT: u16 = 7842;
 /// Named before this also worked from other devices. Renaming it would disconnect them.
 const ACCESS_CODE_KEY: &str = "agent-phone-access-code";
 const MAX_REQUEST_BYTES: u64 = 256 * 1024;
-const MAX_ENTRIES: usize = 80;
 const MAX_PREVIEW_CHARS: usize = 200;
 const MAX_REMEMBERED_MESSAGES: usize = 500;
 const RECEIVED_MESSAGES_KEY: &str = "agent-remote-received-messages";
 
 const PAGE: &str = include_str!("remote_access/index.html");
 const SCRIPT: &str = include_str!("remote_access/app.js");
+const MARKDOWN_SCRIPT: &str = include_str!("remote_access/markdown.js");
 const FILES_SCRIPT: &str = include_str!("remote_access/files.js");
 const VOICE_SCRIPT: &str = include_str!("remote_access/voice.js");
 const RECORDER_SCRIPT: &str = include_str!("remote_access/recorder.js");
@@ -106,10 +106,22 @@ fn start(cx: &mut App) -> Result<State> {
         while let Ok(call) = calls.recv().await {
             // Each call runs on its own, because sending a message can wait for an agent to
             // start.
-            cx.spawn(async move |cx| {
-                let reply = handle(call.action, cx).await;
-                cx.background_spawn(async move { respond_json(call.request, reply) })
+            cx.spawn(async move |cx| match call.operation {
+                Operation::Act(action) => {
+                    let reply = handle(action, cx).await;
+                    cx.background_spawn(async move { respond_json(call.request, reply) })
+                        .await
+                }
+                Operation::Draw(picture) => {
+                    let image = draw(picture, cx).await;
+                    cx.background_spawn(async move {
+                        match image {
+                            Ok(image) => respond(call.request, 200, image.bytes, &image.mime_type),
+                            Err(error) => respond_error(call.request, 422, &error.to_string()),
+                        }
+                    })
                     .await
+                }
             })
             .detach();
         }
@@ -185,10 +197,38 @@ pub(crate) enum Action {
         size: usize,
         sample_rate: u32,
     },
+    /// What is only shown once the user opens an entry.
+    ReadDetails {
+        thread_id: String,
+        index: usize,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Picture {
+    InThread {
+        thread_id: String,
+        index: usize,
+        image_id: String,
+    },
+    Linked {
+        thread_id: String,
+        path: String,
+    },
+    Diagram {
+        source: String,
+        is_dark: bool,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+enum Operation {
+    Act(Action),
+    Draw(Picture),
 }
 
 struct Call {
-    action: Action,
+    operation: Operation,
     request: Request,
 }
 
@@ -238,20 +278,24 @@ impl Listener {
 }
 
 fn accept(mut request: Request, access_code: &str, sender: &async_channel::Sender<Call>) {
-    match route(&mut request, access_code) {
-        Route::Page(content, content_type) => respond(request, 200, content.into(), content_type),
-        Route::Call(action) => {
-            if sender.send_blocking(Call { action, request }).is_err() {
-                log::debug!("Remote access was turned off during a request");
-            }
+    let operation = match route(&mut request, access_code) {
+        Route::Page(content, content_type) => {
+            return respond(request, 200, content.into(), content_type);
         }
-        Route::Error(status, message) => respond_error(request, status, message),
+        Route::Error(status, message) => return respond_error(request, status, message),
+        Route::Call(action) => Operation::Act(action),
+        Route::Picture(picture) => Operation::Draw(picture),
+    };
+    let call = Call { operation, request };
+    if sender.send_blocking(call).is_err() {
+        log::debug!("Remote access was turned off during a request");
     }
 }
 
 enum Route {
     Page(&'static str, &'static str),
     Call(Action),
+    Picture(Picture),
     Error(u16, &'static str),
 }
 
@@ -262,6 +306,9 @@ fn route(request: &mut Request, access_code: &str) -> Route {
     match (&method, path) {
         (Method::Get, "/") => return Route::Page(PAGE, "text/html; charset=utf-8"),
         (Method::Get, "/app.js") => return Route::Page(SCRIPT, "text/javascript; charset=utf-8"),
+        (Method::Get, "/markdown.js") => {
+            return Route::Page(MARKDOWN_SCRIPT, "text/javascript; charset=utf-8");
+        }
         (Method::Get, "/files.js") => {
             return Route::Page(FILES_SCRIPT, "text/javascript; charset=utf-8");
         }
@@ -296,6 +343,46 @@ fn route(request: &mut Request, access_code: &str) -> Route {
             thread_id: id.to_string(),
             known: parse_known(query),
         }),
+        (Method::Get, ["api", "threads", id, "entries", index]) => match index.parse() {
+            Ok(index) => Route::Call(Action::ReadDetails {
+                thread_id: id.to_string(),
+                index,
+            }),
+            Err(_) => Route::Error(404, "Not found."),
+        },
+        (Method::Get, ["api", "threads", id, "entries", index, "images", image_id]) => {
+            match index.parse() {
+                Ok(index) => Route::Picture(Picture::InThread {
+                    thread_id: id.to_string(),
+                    index,
+                    image_id: image_id.to_string(),
+                }),
+                Err(_) => Route::Error(404, "Not found."),
+            }
+        }
+        (Method::Get, ["api", "threads", id, "linked-image"]) => {
+            match url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "path") {
+                Some((_, path)) => Route::Picture(Picture::Linked {
+                    thread_id: id.to_string(),
+                    path: path.into_owned(),
+                }),
+                None => Route::Error(400, "Zed doesn't understand this. Reload the page."),
+            }
+        }
+        (Method::Post, ["api", "diagrams"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                source: String,
+                is_dark: bool,
+            }
+            match read_body::<Body>(request) {
+                Ok(body) => Route::Picture(Picture::Diagram {
+                    source: body.source,
+                    is_dark: body.is_dark,
+                }),
+                Err(error) => error,
+            }
+        }
         (Method::Post, ["api", "threads", id, "stop"]) => {
             Route::Call(Action::StopThread(id.to_string()))
         }
@@ -412,19 +499,18 @@ fn parse_known(query: &str) -> HashMap<usize, String> {
 
 fn respond_json(request: Request, reply: Result<serde_json::Value>) {
     match reply {
-        Ok(reply) => respond(request, 200, reply.to_string(), "application/json"),
+        Ok(reply) => respond(request, 200, reply.to_string().into(), "application/json"),
         Err(error) => respond_error(request, 422, &error.to_string()),
     }
 }
 
 fn respond_error(request: Request, status: u16, message: &str) {
     let body = serde_json::json!({ "error": message }).to_string();
-    respond(request, status, body, "application/json");
+    respond(request, status, body.into(), "application/json");
 }
 
-fn respond(request: Request, status: u16, body: String, content_type: &str) {
-    let mut response = Response::from_string(body).with_status_code(status);
-    // `from_string` already sets a content type, which adding this header replaces.
+fn respond(request: Request, status: u16, body: Vec<u8>, content_type: &str) {
+    let mut response = Response::from_data(body).with_status_code(status);
     for (name, value) in [
         ("Content-Type", content_type),
         ("Content-Security-Policy", CONTENT_SECURITY_POLICY),
@@ -486,6 +572,11 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             })?;
             Ok(serde_json::json!({}))
         }
+        Action::ReadDetails { thread_id, index } => cx.update(|cx| {
+            let view = thread_family::open_view(find_thread(&thread_id, cx)?, cx)
+                .context("This thread isn't open.")?;
+            content::details(view.read(cx), index, cx)
+        }),
         Action::StopThread(thread_id) => {
             cx.update(|cx| {
                 thread_family::open_view(find_thread(&thread_id, cx)?, cx)
@@ -518,6 +609,30 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             }
         },
     }
+}
+
+pub(crate) async fn draw(picture: Picture, cx: &mut AsyncApp) -> Result<content::ImageFile> {
+    let open = |thread_id: &str, cx: &App| {
+        thread_family::open_view(find_thread(thread_id, cx)?, cx).context("This thread isn't open.")
+    };
+    cx.update(|cx| match picture {
+        Picture::InThread {
+            thread_id,
+            index,
+            image_id,
+        } => open(&thread_id, cx)
+            .and_then(|view| content::image(view.read(cx), index, &image_id, cx))
+            .map_or_else(
+                |error| Task::ready(Err(error)),
+                |image| Task::ready(Ok(image)),
+            ),
+        Picture::Linked { thread_id, path } => match open(&thread_id, cx) {
+            Ok(view) => content::linked_image(view.read(cx), &path, cx),
+            Err(error) => Task::ready(Err(error)),
+        },
+        Picture::Diagram { source, is_dark } => content::diagram(source, is_dark, cx),
+    })
+    .await
 }
 
 type Sending = Shared<Task<Result<(), Arc<str>>>>;
@@ -658,15 +773,7 @@ struct Conversation {
 struct ChangedEntry {
     index: usize,
     hash: String,
-    entry: Entry,
-}
-
-#[derive(Debug, Hash, PartialEq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Entry {
-    User { text: String },
-    Agent { text: String },
-    Tool { text: String, status: &'static str },
+    entry: content::Entry,
 }
 
 fn list_threads(cx: &App) -> Vec<ThreadSummary> {
@@ -752,7 +859,7 @@ fn read_thread(
     let view = view.read(cx);
     let (entries, has_earlier_entries) = view
         .root_thread(cx)
-        .map(|thread| recent_entries(thread.read(cx), cx))
+        .map(|thread| content::recent_entries(thread.read(cx), cx))
         .unwrap_or_default();
     let order = entries.iter().map(|(index, _)| *index).collect();
     let changed = entries
@@ -778,54 +885,6 @@ fn read_thread(
         error: view.managed_error(cx),
         dictation_error: uploads::dictation_error(cx),
     })
-}
-
-fn recent_entries(thread: &AcpThread, cx: &App) -> (Vec<(usize, Entry)>, bool) {
-    let entries = thread.entries();
-    let skipped = entries.len().saturating_sub(MAX_ENTRIES);
-    let recent = entries
-        .iter()
-        .enumerate()
-        .skip(skipped)
-        .filter_map(|(index, entry)| Some((index, describe_entry(entry, cx)?)))
-        .collect();
-    (recent, skipped > 0)
-}
-
-fn describe_entry(entry: &AgentThreadEntry, cx: &App) -> Option<Entry> {
-    let entry = match entry {
-        AgentThreadEntry::UserMessage(message) => Entry::User {
-            text: message.content.to_markdown(cx),
-        },
-        AgentThreadEntry::AssistantMessage(message) => Entry::Agent {
-            text: message
-                .chunks
-                .iter()
-                .filter_map(|chunk| match chunk {
-                    AssistantMessageChunk::Message { block, .. } => Some(block.to_markdown(cx)),
-                    AssistantMessageChunk::Thought { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        },
-        AgentThreadEntry::ToolCall(call) => Entry::Tool {
-            text: call.label.read(cx).source().to_string(),
-            status: match call.status() {
-                ToolCallStatus::WaitingForConfirmation => "waiting",
-                ToolCallStatus::Pending | ToolCallStatus::InProgress | ToolCallStatus::Paused => {
-                    "running"
-                }
-                ToolCallStatus::Completed => "done",
-                ToolCallStatus::Failed => "failed",
-                ToolCallStatus::Rejected | ToolCallStatus::Canceled => "stopped",
-            },
-        },
-        AgentThreadEntry::SessionMessage(_)
-        | AgentThreadEntry::Elicitation(_)
-        | AgentThreadEntry::ContextCompaction(_) => return None,
-    };
-    let (Entry::User { text } | Entry::Agent { text } | Entry::Tool { text, .. }) = &entry;
-    (!text.trim().is_empty()).then_some(entry)
 }
 
 #[cfg(test)]
@@ -863,12 +922,12 @@ mod tests {
         slow.write_all(&[7; 1000]).expect("write");
         let call = calls.recv_blocking().expect("a call");
         assert_eq!(
-            call.action,
-            Action::UploadPiece {
+            call.operation,
+            Operation::Act(Action::UploadPiece {
                 upload_id: "u".into(),
                 offset: 0,
                 piece: vec![7; 2000]
-            }
+            })
         );
 
         let mut cut_off = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -916,13 +975,13 @@ mod tests {
         let answer = std::thread::spawn(move || {
             let call = calls.recv_blocking().expect("a call");
             assert_eq!(
-                call.action,
-                Action::SendMessage {
+                call.operation,
+                Operation::Act(Action::SendMessage {
                     thread_id: "7".into(),
                     message_id: "m1".into(),
                     text: "hi".into(),
                     attachments: Vec::new(),
-                }
+                })
             );
             respond_json(call.request, Ok(serde_json::json!({ "ok": true })));
         });

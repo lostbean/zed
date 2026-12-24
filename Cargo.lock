@@ -513,6 +513,7 @@ dependencies = [
  "managed_resources",
  "markdown",
  "menu",
+ "mermaid_render",
  "multi_buffer",
  "net",
  "notifications",

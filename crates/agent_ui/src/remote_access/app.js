@@ -10,7 +10,9 @@ const STATUS_LABELS = {
 const OUTBOX_KEY = "zed-outbox";
 const DRAFTS_KEY = "zed-drafts";
 const THREADS_KEY = "zed-threads";
-const CONVERSATION_KEY = "zed-conversation-";
+// Changes with the form of the entries.
+const CONVERSATION_KEY = "zed-conversation2-";
+const OLD_CONVERSATION_KEY = "zed-conversation-";
 const MAX_SAVED_CONVERSATIONS = 20;
 const TIMEOUT = 15000;
 // Zed answers only once the message reached the agent, which may have to start first.
@@ -82,7 +84,7 @@ class RequestError extends Error {
   }
 }
 
-async function request(path, body, timeout = TIMEOUT) {
+async function request(path, body, timeout = TIMEOUT, form = "json") {
   let response;
   let reply;
   try {
@@ -92,10 +94,7 @@ async function request(path, body, timeout = TIMEOUT) {
       body: body instanceof ArrayBuffer ? body : body && JSON.stringify(body),
       signal: AbortSignal.timeout(timeout),
     });
-    reply = await response.json().catch((error) => {
-      if (response.ok) throw error;
-      return {};
-    });
+    reply = response.ok ? await response[form]() : await response.json().catch(() => ({}));
   } catch {
     throw new RequestError("Can’t reach Zed.", 0);
   }
@@ -134,71 +133,6 @@ function age(date) {
   if (minutes < 60) return `${minutes}m`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
   return `${Math.floor(minutes / 1440)}d`;
-}
-
-// Builds nodes instead of HTML, so that nothing an agent writes can become markup.
-function appendInline(parent, text) {
-  const pattern = /`([^`\n]+)`|\*\*([^\n]+?)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)/g;
-  let end = 0;
-  for (const match of text.matchAll(pattern)) {
-    parent.append(text.slice(end, match.index));
-    end = match.index + match[0].length;
-    if (match[1] !== undefined) {
-      parent.append(element("code", "", match[1]));
-    } else if (match[2] !== undefined) {
-      appendInline(parent.appendChild(element("strong")), match[2]);
-    } else if (/^https?:\/\//.test(match[4])) {
-      const link = element("a", "", match[3]);
-      link.href = match[4];
-      link.target = "_blank";
-      link.rel = "noreferrer";
-      parent.append(link);
-    } else {
-      parent.append(match[3]);
-    }
-  }
-  parent.append(text.slice(end));
-}
-
-function appendMarkdown(parent, markdown) {
-  let paragraph = [];
-  let list = null;
-  const endParagraph = () => {
-    if (paragraph.length) appendInline(parent.appendChild(element("p")), paragraph.join("\n"));
-    paragraph = [];
-  };
-  const lines = markdown.split("\n");
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index];
-    const fence = line.match(/^\s*(`{3,}|~{3,})/);
-    const heading = line.match(/^#{1,6}\s+(.*)/);
-    const item = line.match(/^\s*(?:[-*+]|(\d+)[.)])\s+(.*)/);
-    if (fence) {
-      endParagraph();
-      list = null;
-      const code = [];
-      while (++index < lines.length && !lines[index].trim().startsWith(fence[1])) code.push(lines[index]);
-      parent.appendChild(element("pre")).append(element("code", "", code.join("\n")));
-    } else if (heading) {
-      endParagraph();
-      list = null;
-      appendInline(parent.appendChild(element("h3")), heading[1]);
-    } else if (item) {
-      endParagraph();
-      const tag = item[1] ? "OL" : "UL";
-      if (list?.tagName !== tag) {
-        list = parent.appendChild(element(tag));
-        if (item[1]) list.start = Number(item[1]);
-      }
-      appendInline(list.appendChild(element("li")), item[2]);
-    } else if (!line.trim()) {
-      endParagraph();
-    } else {
-      list = null;
-      paragraph.push(line);
-    }
-  }
-  endParagraph();
 }
 
 const unsentNotes = () => notes.map((note) => [note.thread, Boolean(note.error)]);
@@ -253,15 +187,157 @@ function renderFeed() {
   byId("feed").replaceChildren(...posts);
 }
 
-function renderEntry(entry) {
+// Its content is only loaded once it is opened, to keep the updates small.
+function expandable(className, label, index, show) {
+  const node = element("details", className);
+  const summary = node.appendChild(element("summary"));
+  summary.append(...label);
+  const body = node.appendChild(element("div", "body"));
+  const id = threadId();
+  let shown = "";
+  let isLoading = false;
+  node.load = async () => {
+    if (isLoading) return;
+    isLoading = true;
+    if (!body.childNodes.length) body.append(element("p", "hint", "Loading…"));
+    try {
+      const reply = await request(`/threads/${id}/entries/${index}`);
+      const state = JSON.stringify(reply);
+      if (state !== shown) {
+        const isFirst = !shown;
+        shown = state;
+        const isAtEnd = [...body.querySelectorAll(".output")].map((output) => output.scrollHeight - output.scrollTop - output.clientHeight < 40);
+        body.replaceChildren();
+        show(body, reply);
+        if (!body.childNodes.length) body.append(element("p", "hint", "Nothing more to show."));
+        [...body.querySelectorAll(".output")].forEach((output, position) => {
+          if (isFirst || (isAtEnd[position] ?? true)) output.scrollTop = output.scrollHeight;
+        });
+      }
+    } catch (error) {
+      if (!shown) {
+        const retry = element("button", "", "Try again");
+        retry.type = "button";
+        retry.onclick = node.load;
+        const problem = element("div", "delivery");
+        problem.append(element("span", "failed", error.message), retry);
+        body.replaceChildren(problem);
+      }
+    }
+    isLoading = false;
+  };
+  node.ontoggle = () => {
+    if (node.open) node.load();
+  };
+  return node;
+}
+
+const cutNote = (is_cut, text) => (is_cut ? [element("p", "hint", text)] : []);
+
+function showDetail(index, detail) {
+  switch (detail.kind) {
+    case "text": {
+      const node = element("div", "entry");
+      appendMarkdown(node, detail.text);
+      return [node, ...cutNote(detail.is_cut, "The rest is in Zed.")];
+    }
+    case "input":
+      return [codeBlock(detail.text, "input"), ...cutNote(detail.is_cut, "The rest is in Zed.")];
+    case "image":
+      return [picture(`/threads/${threadId()}/entries/${index}/images/${detail.id}`, "Image")];
+    case "diff": {
+      const lines = detail.diff.split("\n");
+      const count = (sign) => lines.filter((line) => line[0] === sign && !/^(---|\+\+\+) /.test(line)).length;
+      const title = element("p", "file-title");
+      title.append(element("span", "", detail.title), element("span", "added", `+${count("+")}`), element("span", "removed", `−${count("-")}`));
+      return [title, ...(detail.diff.trim() ? [diffLines(detail.diff)] : []), ...cutNote(detail.is_cut, "The rest is in Zed.")];
+    }
+    case "output": {
+      const output = codeText(detail.text || "No output yet.");
+      output.classList.add("output");
+      const result = detail.exit_code ? [element("p", "hint failed", `Exit code ${detail.exit_code}`)] : [];
+      return [...cutNote(detail.is_cut, "Only the end is shown."), output, ...result];
+    }
+  }
+  return [];
+}
+
+function renderEntry(index, entry) {
   const node = element("div", `entry ${entry.kind}`);
+  const image = (id) => picture(`/threads/${threadId()}/entries/${index}/images/${id}`, "Image");
   if (entry.kind === "tool") {
-    node.append(element("span", "", entry.text.replace(/`/g, "")));
-    if (TOOL_LABELS[entry.status]) node.append(element("span", entry.status, TOOL_LABELS[entry.status]));
+    const label = element("span", "label");
+    appendInline(label, entry.text.replace(/^```\w*\n?|\n?```$/g, "").split("\n")[0]);
+    const status = TOOL_LABELS[entry.status] ? [element("span", entry.status, TOOL_LABELS[entry.status])] : [];
+    const isLong = entry.text.trim().includes("\n");
+    node.append(
+      expandable("", [label, ...status], index, (body, { details = [] }) => {
+        if (isLong) body.append(codeText(entry.text.replace(/^```\w*\n?|\n?```$/g, "")));
+        body.append(...details.flatMap((detail) => showDetail(index, detail)));
+      }),
+    );
+  } else if (entry.kind === "agent") {
+    let thought = 0;
+    for (const part of entry.parts) {
+      if (part.kind === "text") {
+        appendMarkdown(node, part.text);
+      } else if (part.kind === "image") {
+        node.append(image(part.id));
+      } else {
+        const position = thought++;
+        node.append(
+          expandable("thought", [element("span", "label", "Thinking")], index, (body, { thoughts = [] }) => {
+            appendMarkdown(body, thoughts[position] ?? "");
+          }),
+        );
+      }
+    }
+  } else if (entry.kind === "note") {
+    if (entry.text.trim()) {
+      const note = node.appendChild(element("details"));
+      note.append(element("summary", "", entry.title));
+      appendMarkdown(note.appendChild(element("div", "body")), entry.text);
+    } else {
+      node.append(element("p", "hint", entry.title));
+    }
   } else {
     appendMarkdown(node, entry.text);
+    if (entry.images.length || entry.files.length) {
+      const files = node.appendChild(element("div", "files"));
+      files.append(...entry.images.map(image));
+      for (const name of entry.files) files.appendChild(element("span", "file")).append(element("span", "name", name));
+    }
   }
   return node;
+}
+
+// The nodes of entries that haven't changed are kept, with everything that is open in them.
+const shownEntries = new Map();
+
+function entryNode(index, { hash, entry }) {
+  const shown = shownEntries.get(index);
+  if (shown?.hash === hash) return shown.node;
+  const node = renderEntry(index, entry);
+  if (shown) {
+    const before = [...shown.node.querySelectorAll("details")];
+    [...node.querySelectorAll("details")].forEach((details, position) => {
+      if (!before[position]?.open) return;
+      // Stays until the new content has loaded.
+      if (details.load) details.querySelector(".body").append(...before[position].querySelector(".body").childNodes);
+      details.open = true;
+    });
+  }
+  shownEntries.set(index, { hash, node, isRunning: entry.status === "running" });
+  return node;
+}
+
+// Leaves nodes that are already in place alone: moving one would reset how far it is scrolled.
+function replaceNodes(parent, nodes) {
+  const kept = new Set(nodes);
+  for (const node of [...parent.childNodes]) if (!kept.has(node)) node.remove();
+  nodes.forEach((node, position) => {
+    if (parent.childNodes[position] !== node) parent.insertBefore(node, parent.childNodes[position] ?? null);
+  });
 }
 
 function renderUnsent(message) {
@@ -312,7 +388,8 @@ function renderConversation() {
   const isAtEnd = page.scrollHeight - innerHeight - scrollY < 80;
   lastRendered = state;
 
-  const nodes = order.map((index) => renderEntry(known[index].entry));
+  const nodes = order.map((index) => entryNode(index, known[index]));
+  for (const index of shownEntries.keys()) if (!known[index]) shownEntries.delete(index);
   if (thread.has_earlier_entries) nodes.unshift(element("p", "empty", "Earlier messages are in Zed."));
   if (!nodes.length && !unsent.length) nodes.push(element("p", "empty", thread.status === "idle" ? "No messages yet." : "Opening…"));
   else if (thread.status === "running") nodes.push(element("p", "status running", "Working"));
@@ -322,7 +399,7 @@ function renderConversation() {
     nodes.push(node);
   }
   nodes.push(...unsent.map(renderUnsent));
-  byId("conversation").replaceChildren(...nodes);
+  replaceNodes(byId("conversation"), nodes);
   if (isFirst || isAtEnd) scrollTo(0, page.scrollHeight);
 }
 
@@ -580,6 +657,11 @@ async function refresh() {
       setConnected(true);
       mergeConversation(id, reply);
       renderConversation();
+      // Output keeps coming without changing the entry.
+      for (const { node, isRunning } of shownEntries.values()) {
+        const details = isRunning && node.querySelector("details[open]");
+        if (details) details.load();
+      }
     } else {
       const reply = await request("/threads");
       if (isOutdated()) return;
@@ -629,6 +711,7 @@ function show() {
   }
   visit++;
   lastRendered = "";
+  shownEntries.clear();
   const isPaired = Boolean(localStorage.getItem(CODE_KEY));
   const id = threadId();
   byId("pair").hidden = isPaired;
@@ -734,6 +817,14 @@ addEventListener("online", refresh);
 navigator.serviceWorker?.register("/service-worker.js").catch((error) => {
   console.warn("The page won’t open offline.", error);
 });
+byId("viewer").onclick = () => byId("viewer").close();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  // Diagrams are drawn for one of the two.
+  shownEntries.clear();
+  lastRendered = "";
+  if (threadId()) renderConversation();
+});
+for (const key of Object.keys(localStorage)) if (key.startsWith(OLD_CONVERSATION_KEY)) localStorage.removeItem(key);
 show();
 adoptNotes();
 cleanFiles().catch(console.warn);

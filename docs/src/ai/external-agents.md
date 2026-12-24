@@ -245,6 +245,8 @@ tailscale serve --bg 7842
 
 Open the `https://` address it prints on the other device, then run {#action agent::CopyRemoteAccessCode} from the Command Palette and paste the code into the page. Anyone with the code and access to your Tailscale network can message your agents and approve what they ask for, so keep it private.
 
+Thinking and the details of tool calls, such as edits and command output, load when you open them. Your computer draws Mermaid diagrams for the page. Images that an agent links to are shown when they are in the project.
+
 Your computer has to be awake with Zed running. You can only open threads from projects that are open in Zed.
 
 The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.

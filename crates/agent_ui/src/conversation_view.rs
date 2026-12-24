@@ -4396,7 +4396,7 @@ impl AgentCodeSpanResolver {
 
     /// Absolute paths of every current worktree.
     /// Used by the markdown image resolver, which needs the same set of roots.
-    fn worktree_roots(&self, cx: &App) -> Vec<PathBuf> {
+    pub(crate) fn worktree_roots(&self, cx: &App) -> Vec<PathBuf> {
         self.inner
             .project
             .upgrade()
