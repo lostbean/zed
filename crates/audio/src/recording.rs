@@ -5,7 +5,7 @@ use rodio::{SampleRate, nz};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -14,10 +14,13 @@ use crate::{RodioExt as _, open_input_stream};
 
 /// Speech models resample to 16 kHz, so a higher rate would only make uploads larger.
 const RECORDING_SAMPLE_RATE: SampleRate = nz!(16000);
+const SAMPLES_PER_LEVEL: usize = 800;
 
 /// A microphone recording in progress. Dropping it stops and discards the recording.
 pub struct Recording {
     stop: Arc<AtomicBool>,
+    /// The bits of an `f32`.
+    level: Arc<AtomicU32>,
     thread: Option<JoinHandle<Vec<i16>>>,
 }
 
@@ -25,12 +28,14 @@ impl Recording {
     /// Resolves once the microphone is open.
     pub async fn start(device_id: Option<DeviceId>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(0));
         let (opened_tx, opened_rx) = oneshot::channel();
         // The input stream isn't `Send`, and reading from it blocks.
         let thread = thread::Builder::new()
             .name("AudioRecording".to_string())
             .spawn({
                 let stop = stop.clone();
+                let level = level.clone();
                 move || {
                     let source = match open_input_stream(device_id) {
                         Ok(stream) => stream
@@ -46,14 +51,21 @@ impl Recording {
                     if opened_tx.send(Ok(())).is_err() {
                         return Vec::new();
                     }
+                    let mut meter = LevelMeter::default();
                     source
                         .take_while(|_| !stop.load(Ordering::Relaxed))
+                        .inspect(|sample| {
+                            if let Some(loudest) = meter.add(*sample) {
+                                level.store(loudest.to_bits(), Ordering::Relaxed);
+                            }
+                        })
                         .map(|sample| (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
                         .collect()
                 }
             })?;
         let recording = Self {
             stop,
+            level,
             thread: Some(thread),
         };
         opened_rx
@@ -61,6 +73,11 @@ impl Recording {
             .context("The recording thread stopped unexpectedly")?
             .context("Could not open the microphone")?;
         Ok(recording)
+    }
+
+    /// How loud the microphone currently is, from 0 to 1.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     /// Stops recording and returns the audio as a WAV file. Blocks until the microphone
@@ -81,6 +98,21 @@ impl Recording {
             );
         }
         encode_wav(&samples)
+    }
+}
+
+/// Finds the loudest sample of every 50 ms.
+#[derive(Default)]
+struct LevelMeter {
+    loudest: f32,
+    samples: usize,
+}
+
+impl LevelMeter {
+    fn add(&mut self, sample: f32) -> Option<f32> {
+        self.loudest = self.loudest.max(sample.abs().min(1.0));
+        self.samples += 1;
+        (self.samples == SAMPLES_PER_LEVEL).then(|| std::mem::take(self).loudest)
     }
 }
 
@@ -123,6 +155,19 @@ mod tests {
     use super::*;
     use rodio::Source as _;
     use std::io::Cursor;
+
+    #[test]
+    fn level_follows_the_loudest_recent_sample() {
+        let mut meter = LevelMeter::default();
+        let mut levels = Vec::new();
+        for loudness in [0.5, 0.0, 2.0] {
+            levels.extend(
+                (0..SAMPLES_PER_LEVEL)
+                    .filter_map(|index| meter.add(if index == 1 { -loudness } else { 0.0 })),
+            );
+        }
+        assert_eq!(levels, [0.5, 0.0, 1.0]);
+    }
 
     #[test]
     fn encoded_recordings_decode_to_the_same_audio() -> Result<()> {

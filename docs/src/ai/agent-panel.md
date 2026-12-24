@@ -81,7 +81,7 @@ Right-click on any agent response in the thread view to access a context menu wi
 
 ### Dictation {#dictation}
 
-Click the microphone button next to the send button, or run {#action agent::ToggleDictation}, to dictate into the message editor. Click it again to stop. The transcript is inserted at the cursor, so you can edit it before sending. Recordings stop automatically after five minutes.
+Click the microphone button next to the send button, or run {#action agent::ToggleDictation}, to dictate into the message editor. Click it again to stop. The bars next to the button follow your voice while it records, so you can tell that the microphone works. The transcript is inserted at the cursor, so you can edit it before sending. Recordings stop automatically after five minutes.
 
 Dictation uses the API key of a provider you've already configured in [LLM Providers](./llm-providers.md): OpenAI, Google AI, Mistral, or any OpenAI-compatible API with an `/audio/transcriptions` endpoint. By default, Zed uses the first configured provider that supports it. Your recording is sent to that provider; the button's tooltip shows which one.
 
