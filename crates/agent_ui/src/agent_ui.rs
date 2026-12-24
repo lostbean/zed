@@ -1,3 +1,4 @@
+mod account_usage;
 mod agent_configuration;
 pub mod agent_connection_store;
 mod agent_diff;
@@ -693,6 +694,7 @@ pub fn init(
     thread_metadata_store::init(cx);
     thread_pull_requests::init(cx);
     remote_access::init(cx);
+    account_usage::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {

@@ -2481,6 +2481,7 @@ impl ConversationView {
                                     .unwrap_or_else(|| {
                                         anyhow!("Agent stopped because of an error")
                                     });
+                                crate::account_usage::record_turn_error(&thread, &error, cx);
                                 ThreadError::from(error)
                             });
                         active.update(cx, |active, cx| {
@@ -8423,6 +8424,102 @@ pub(crate) mod tests {
             cx,
         );
         assert_card(SubagentStatus::Completed, false, Some(1), cx);
+    }
+
+    #[gpui::test]
+    async fn test_quota_errors_mark_the_limit_as_reached(cx: &mut TestAppContext) {
+        use crate::account_usage::{self, AccountKey, AccountUsageStore};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Route {
+            Send,
+            SupersededSend,
+            StoppedTurn,
+        }
+
+        init_test(cx);
+        for route in [Route::Send, Route::SupersededSend, Route::StoppedTurn] {
+            cx.update(account_usage::init);
+            let connection = StubAgentConnection::new()
+                .with_receipt_submissions(!matches!(route, Route::SupersededSend));
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let thread_view = active_thread(&conversation_view, cx);
+            let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+            let store = cx.read(AccountUsageStore::try_global).expect("store");
+            let key = thread.read_with(cx, |thread, cx| {
+                AccountKey::new(thread.connection().agent_id(), thread.project(), cx)
+            });
+            let weekly = acp_v2::QuotaMeter::new("seven_day")
+                .window("P7D".to_string())
+                .used_percent(40.);
+            let snapshot = acp_v2::QuotaStatusResponse::new(vec![acp_v2::QuotaPool::new(
+                "plan",
+                vec![weekly],
+            )]);
+            store.update(cx, |store, cx| {
+                store.report_for_test(key.clone(), &snapshot, cx)
+            });
+            let error = acp_v2::Error::quota_exceeded().data(json!({
+                "poolId": "plan",
+                "meterId": "seven_day",
+            }));
+
+            let send = |text: &str, cx: &mut VisualTestContext| {
+                message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+                    editor.set_text(text, window, cx);
+                });
+                thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+                cx.run_until_parked();
+            };
+            match route {
+                Route::Send => {
+                    let respond = connection.defer_next_receipt_response();
+                    send("hello", cx);
+                    respond.send(Err(anyhow!(error))).expect("rejection");
+                }
+                Route::SupersededSend => {
+                    let respond = connection.defer_next_prompt_response();
+                    send("first", cx);
+                    thread_view.update(cx, |view, cx| view.cancel_generation(cx));
+                    cx.run_until_parked();
+                    let _second = connection.defer_next_prompt_response();
+                    send("second", cx);
+                    respond.send(Err(anyhow!(error))).expect("rejection");
+                    cx.run_until_parked();
+                    assert!(thread_view.read_with(cx, |view, _| view.thread_error.is_none()));
+                }
+                Route::StoppedTurn => {
+                    let respond = connection.defer_next_receipt_response();
+                    send("hello", cx);
+                    respond
+                        .send(Ok(acp_v2::PromptResponse::new("accepted")))
+                        .expect("receipt");
+                    cx.run_until_parked();
+                    thread.update(cx, |thread, cx| {
+                        for state in [
+                            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().stop_reason(
+                                acp_v2::StopReason::Error(
+                                    acp_v2::ErrorStopReason::new().error(error),
+                                ),
+                            )),
+                        ] {
+                            thread.update_session_state(state, cx).expect("state");
+                        }
+                    });
+                }
+            }
+            cx.run_until_parked();
+            let label = store.read_with(cx, |store, _| {
+                account_usage::menu_label("Agent".into(), store.usage(&key))
+            });
+            let expected = match route {
+                Route::SupersededSend => "Agent · 60% left this week",
+                Route::Send | Route::StoppedTurn => "Agent · limit reached",
+            };
+            assert_eq!(label.as_ref(), expected, "{route:?}");
+        }
     }
 
     #[gpui::test]

@@ -11,7 +11,10 @@ use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscri
 use project::{AgentServerStore, AgentServersUpdated, Project};
 use watch::Receiver;
 
-use crate::Agent;
+use crate::{
+    Agent,
+    account_usage::{AccountKey, AccountUsageStore},
+};
 
 pub enum AgentConnectionEntry {
     Connecting {
@@ -362,13 +365,19 @@ impl AgentConnectionStore {
                 Err(error) => LoadError::Other(error.to_string().into()),
             })?;
             let registered = this
-                .update(cx, |this, _| {
+                .update(cx, |this, cx| {
                     if this.shutdown.is_none() {
                         return false;
                     }
                     this.owned_connections
                         .retain(|connection| connection.strong_count() > 0);
                     this.owned_connections.push(Rc::downgrade(&connection));
+                    if let Some(usage) = AccountUsageStore::try_global(cx) {
+                        let key = AccountKey::new(connection.agent_id(), &this.project, cx);
+                        usage.update(cx, |usage, cx| {
+                            usage.observe_connection(key, &connection, cx)
+                        });
+                    }
                     true
                 })
                 .is_ok_and(|registered| registered);
