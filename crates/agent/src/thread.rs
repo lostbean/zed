@@ -994,6 +994,32 @@ pub struct AvailableAgent {
     /// Models available for this agent. May be empty if models are not
     /// enumerated up front (e.g., external agents that choose their own).
     pub models: Vec<AvailableModel>,
+    /// The usage limits of the agent's account. `None` when the agent is known not to report
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<AgentUsage>,
+}
+
+/// Holds no login, because the list is sent to other agents. Times are RFC 3339 in UTC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentUsage {
+    pub limits: Vec<AgentUsageLimit>,
+    /// Whether newer values are being read.
+    pub refreshing: bool,
+    /// When the last read ended, whether it succeeded or not.
+    pub last_attempt_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentUsageLimit {
+    pub pool_id: String,
+    pub meter_id: String,
+    pub label: Option<String>,
+    /// `None` when unknown, or when the limit has reset since it was last read.
+    pub percent_left: Option<u32>,
+    pub resets_at: Option<String>,
+    pub reached: bool,
+    pub received_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
