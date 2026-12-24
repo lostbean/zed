@@ -849,6 +849,18 @@ pub struct AgentPoolContent {
     pub agents: Option<Vec<String>>,
 }
 
+/// What new threads in a project start from.
+#[with_fallible_options]
+#[derive(Default, PartialEq, Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug)]
+pub struct ProjectAgentContent {
+    /// The folders of the project, in any order. For Git worktrees, the folder of the main one.
+    pub paths: Option<Vec<String>>,
+    /// The host of a remote project, as Zed saved it.
+    pub host: Option<String>,
+    /// The name of an external agent or an agent pool, or "Zed Agent".
+    pub agent: Option<String>,
+}
+
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum AgentConfigOptionValue {

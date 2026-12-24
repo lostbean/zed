@@ -14588,6 +14588,109 @@ impl ThreadView {
         )
     }
 
+    /// Asks what new threads in this project should use, while that isn't decided.
+    fn render_default_question(&self, cx: &App) -> Option<Callout> {
+        if !self.is_unsent_draft(cx) {
+            return None;
+        }
+        let thread_id = self.root_thread_id;
+        let is_empty = self.message_editor.read(cx).is_empty(cx);
+        let panel = self.workspace.upgrade()?.read(cx).panel::<AgentPanel>(cx)?;
+        let question =
+            panel
+                .read(cx)
+                .default_question(thread_id, self.agent_id.clone(), is_empty, cx)?;
+        let panel = panel.downgrade();
+        let selected = question.selected;
+        let selected_label = question
+            .choices
+            .iter()
+            .find(|(choice, _)| *choice == selected)
+            .map_or_else(|| self.agent_id.0.clone(), |(_, label)| label.clone());
+
+        let menu = PopoverMenu::new("project-default-menu")
+            .trigger(
+                Button::new("project-default", selected_label)
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .end_icon(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    ),
+            )
+            .menu({
+                let panel = panel.clone();
+                let selected = selected.clone();
+                let choices = question.choices;
+                move |window, cx| {
+                    let panel = panel.clone();
+                    let selected = selected.clone();
+                    let choices = choices.clone();
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        for (choice, label) in choices {
+                            let panel = panel.clone();
+                            menu = menu.toggleable_entry(
+                                label,
+                                choice == selected,
+                                IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.select_project_default_answer(
+                                                thread_id,
+                                                choice.clone(),
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                },
+                            );
+                        }
+                        menu
+                    }))
+                }
+            });
+        let actions = h_flex()
+            .gap_1()
+            .child(menu)
+            .when(question.can_cancel, |this| {
+                let panel = panel.clone();
+                this.child(
+                    Button::new("cancel-project-default", "Cancel")
+                        .label_size(LabelSize::Small)
+                        .on_click(move |_, _, cx| {
+                            panel
+                                .update(cx, |panel, cx| panel.cancel_project_default_change(cx))
+                                .log_err();
+                        }),
+                )
+            })
+            .child(
+                Button::new("save-project-default", "Save")
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Tinted(TintColor::Accent))
+                    .on_click(move |_, window, cx| {
+                        panel
+                            .update(cx, |panel, cx| {
+                                panel.save_project_default(selected.clone(), window, cx);
+                            })
+                            .log_err();
+                    }),
+            );
+        Some(
+            Callout::new()
+                .icon(IconName::Info)
+                .title(format!(
+                    "Which agent should new threads in {} use?",
+                    question.project_name
+                ))
+                .actions_slot(actions)
+                .border_position(self.callout_border_position()),
+        )
+    }
+
     fn render_new_version_callout(&self, version: &SharedString, cx: &mut Context<Self>) -> Div {
         let server_view = self.server_view.clone();
         let has_version = !version.is_empty();
@@ -15385,6 +15488,7 @@ impl Render for ThreadView {
                 |this, version| this.child(self.render_new_version_callout(&version, cx)),
             )
             .children(self.render_token_limit_callout(cx))
+            .children(self.render_default_question(cx))
             .children(self.render_pool_callout(cx))
             .children(self.render_request_elicitations(cx))
             .child(self.render_message_editor(window, cx))

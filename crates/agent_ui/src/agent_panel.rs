@@ -19,7 +19,7 @@ use collections::HashSet;
 use db::kvp::{Dismissable, KeyValueStore};
 use itertools::Itertools;
 use project::agent_server_store::AllAgentServersSettings;
-use project::{AgentId, ProjectItem};
+use project::{AgentId, AgentServersUpdated, ProjectGroupKey, ProjectItem};
 use serde::{Deserialize, Serialize};
 
 use zed_actions::{
@@ -276,11 +276,30 @@ struct LastCreatedEntryKind {
 struct SelectedPool {
     name: SharedString,
     account: AgentId,
+    reason: PickReason,
+}
+
+/// The question which agent new threads in the project should use, with the answer selected so far.
+struct OpenQuestion {
+    thread_id: ThreadId,
+    answer: Option<AgentChoice>,
+    /// The user asked to change the default, so the question is shown although there is one.
+    is_change: bool,
+}
+
+/// What a new thread shows to ask for the project's default.
+pub(crate) struct DefaultQuestion {
+    pub project_name: SharedString,
+    pub choices: Vec<(AgentChoice, SharedString)>,
+    pub selected: AgentChoice,
+    pub can_cancel: bool,
 }
 
 struct SourcePanelInitialization {
     agent: Agent,
     selected_pool: Option<SelectedPool>,
+    is_draft: bool,
+    project_group: ProjectGroupKey,
     initial_content: Option<AgentInitialContent>,
 }
 
@@ -1284,6 +1303,11 @@ pub struct AgentPanel {
     new_user_onboarding_upsell_dismissed: AtomicBool,
     selected_agent: Agent,
     selected_pool: Option<SelectedPool>,
+    /// The selected agent came with a draft from another workspace, so the next new thread uses it
+    /// instead of the project's default.
+    has_taken_over_choice: bool,
+    has_project_default: bool,
+    open_question: Option<OpenQuestion>,
     /// Drafts that are being moved to another account of their pool.
     account_switches: HashMap<ThreadId, Task<()>>,
     /// Picks the account of a new draft again when its pool's usage has been read.
@@ -1295,6 +1319,7 @@ pub struct AgentPanel {
     _active_draft_reclaim_observation: Option<Subscription>,
     _thread_metadata_store_subscription: Subscription,
     _settings_subscription: Subscription,
+    _agent_servers_subscription: Subscription,
     retained_thread_subscriptions: HashMap<ThreadId, Subscription>,
     last_context_source: Option<AgentContextSource>,
 
@@ -1674,7 +1699,20 @@ impl AgentPanel {
 
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
+            this.has_project_default = agent_pools::project_default(&this.project, cx).is_some();
+            cx.notify();
         });
+
+        let agent_server_store = project.read(cx).agent_server_store().clone();
+        let _agent_servers_subscription = cx.subscribe_in(
+            &agent_server_store,
+            window,
+            |this, _, _: &AgentServersUpdated, window, cx| {
+                this.apply_late_project_default(window, cx);
+                cx.notify();
+            },
+        );
+        let has_project_default = agent_pools::project_default(&project, cx).is_some();
 
         cx.on_release(|this, cx| {
             this.dismiss_all_terminal_notifications(cx);
@@ -1711,6 +1749,9 @@ impl AgentPanel {
             thread_store,
             selected_agent: Agent::default(),
             selected_pool: None,
+            has_taken_over_choice: false,
+            has_project_default,
+            open_question: None,
             account_switches: HashMap::default(),
             _repick_subscription: None,
             _thread_view_subscription: None,
@@ -1721,6 +1762,7 @@ impl AgentPanel {
             _active_draft_reclaim_observation: None,
             _thread_metadata_store_subscription,
             _settings_subscription,
+            _agent_servers_subscription,
             retained_thread_subscriptions: HashMap::default(),
             last_context_source: None,
             is_active: false,
@@ -1804,6 +1846,169 @@ impl AgentPanel {
         }
     }
 
+    /// Selects what new threads of this project start from. Returns whether the project has a
+    /// default that can be used.
+    fn select_project_default(&mut self, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.has_taken_over_choice) {
+            return false;
+        }
+        let Some(choice) = agent_pools::project_default(&self.project, cx) else {
+            return false;
+        };
+        self.select_choice(choice, PickReason::ProjectDefault, cx)
+    }
+
+    /// Returns false for a pool without any account in this project, and changes nothing then.
+    fn select_choice(&mut self, choice: AgentChoice, reason: PickReason, cx: &App) -> bool {
+        self.has_taken_over_choice = false;
+        match choice {
+            AgentChoice::Agent(agent) => {
+                self.selected_agent = agent;
+                self.selected_pool = None;
+            }
+            AgentChoice::Pool(name) => {
+                let accounts = agent_pools::accounts(&name, &self.project, cx);
+                let Some(account) = accounts.into_iter().next() else {
+                    return false;
+                };
+                self.selected_agent = account.clone().into();
+                self.selected_pool = Some(SelectedPool {
+                    name,
+                    account,
+                    reason,
+                });
+            }
+        }
+        true
+    }
+
+    /// The agents of a remote project are only known a while after it was opened, and its default
+    /// can't be used before.
+    fn apply_late_project_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default = agent_pools::project_default(&self.project, cx);
+        let had_default = std::mem::replace(&mut self.has_project_default, default.is_some());
+        if !had_default && let Some(default) = default {
+            self.apply_to_empty_draft(default, window, cx);
+        }
+    }
+
+    /// Moves the draft on screen to the project's default, unless it has content.
+    fn apply_to_empty_draft(
+        &mut self,
+        choice: AgentChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.active_conversation_view().cloned() else {
+            return;
+        };
+        if !self.is_empty_draft(&draft, cx)
+            || self.choice_of(&draft, cx) == choice
+            || !self.select_choice(choice, PickReason::ProjectDefault, cx)
+        {
+            return;
+        }
+        let (agent, pick) = self.agent_for_new_thread(cx);
+        let thread_id = draft.read(cx).thread_id;
+        self.save_empty_draft_pick(thread_id, pick, window, cx);
+        self.rebuild_draft_on(agent, &draft, window, cx);
+    }
+
+    /// What the draft of a new thread asks. Doesn't read the draft's view, which is being drawn.
+    pub(crate) fn default_question(
+        &self,
+        thread_id: ThreadId,
+        agent: AgentId,
+        is_empty: bool,
+        cx: &App,
+    ) -> Option<DefaultQuestion> {
+        if !agent_pools::can_have_default(&self.project, cx) {
+            return None;
+        }
+        let question = self
+            .open_question
+            .as_ref()
+            .filter(|question| question.thread_id == thread_id);
+        let is_change = question.is_some_and(|question| question.is_change);
+        let default = agent_pools::project_default(&self.project, cx);
+        if !is_change && (default.is_some() || !is_empty) {
+            return None;
+        }
+        let can_cancel = is_change && default.is_some();
+        let choices = AgentChoice::all(&self.project, cx);
+        let selected = question
+            .and_then(|question| question.answer.clone())
+            .filter(|answer| choices.contains(answer))
+            .or(default)
+            .unwrap_or_else(|| {
+                AgentChoice::of_thread(thread_id, Agent::from(agent), &self.project, cx)
+            });
+        let project_name = self
+            .project
+            .read(cx)
+            .project_group_key(cx)
+            .display_name(&Default::default());
+        Some(DefaultQuestion {
+            project_name,
+            choices: choices
+                .into_iter()
+                .map(|choice| {
+                    let label = choice.label(&self.project, cx);
+                    (choice, label)
+                })
+                .collect(),
+            selected,
+            can_cancel,
+        })
+    }
+
+    pub(crate) fn select_project_default_answer(
+        &mut self,
+        thread_id: ThreadId,
+        answer: AgentChoice,
+        cx: &mut Context<Self>,
+    ) {
+        let is_change = self
+            .open_question
+            .as_ref()
+            .is_some_and(|question| question.thread_id == thread_id && question.is_change);
+        self.open_question = Some(OpenQuestion {
+            thread_id,
+            answer: Some(answer),
+            is_change,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn save_project_default(
+        &mut self,
+        choice: AgentChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = agent_pools::save_project_default(&choice, &self.project, self.fs.clone(), cx);
+        cx.background_spawn(async move { saved.await? })
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
+        self.open_question = None;
+        self.apply_to_empty_draft(choice, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_project_default_change(&mut self, cx: &mut Context<Self>) {
+        self.open_question = None;
+        cx.notify();
+    }
+
+    fn change_project_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        self.open_question = self.active_thread_id(cx).map(|thread_id| OpenQuestion {
+            thread_id,
+            answer: None,
+            is_change: true,
+        });
+        cx.notify();
+    }
+
     fn choice_of(&self, conversation_view: &Entity<ConversationView>, cx: &App) -> AgentChoice {
         let conversation_view = conversation_view.read(cx);
         AgentChoice::of_thread(
@@ -1820,7 +2025,11 @@ impl AgentPanel {
             AgentChoice::Agent(agent) => return (agent, None),
             AgentChoice::Pool(pool) => pool,
         };
-        match self.pick_for_new_thread(pool, PickReason::Selected, cx) {
+        let reason = self
+            .selected_pool
+            .as_ref()
+            .map_or(PickReason::Selected, |pool| pool.reason);
+        match self.pick_for_new_thread(pool, reason, cx) {
             Some((agent, pick)) => (agent, Some(pick)),
             None => (self.selected_agent(cx), None),
         }
@@ -1836,6 +2045,7 @@ impl AgentPanel {
         self.selected_pool = Some(SelectedPool {
             name: pool.clone(),
             account: pick.account.clone(),
+            reason,
         });
         let agent = Agent::from(pick.account.clone());
         if self.selected_agent != agent {
@@ -1930,10 +2140,22 @@ impl AgentPanel {
         let agent = Agent::from(pick.account.clone());
         let pick = pick.into_record(old_pick.pool, old_pick.reason);
         self.save_pool_pick(thread_id, Some(pick), cx);
+        self.rebuild_draft_on(agent, &draft, window, cx);
+    }
+
+    /// Replaces the view of a draft without content, when it runs on another agent.
+    fn rebuild_draft_on(
+        &mut self,
+        agent: Agent,
+        draft: &Entity<ConversationView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if *draft.read(cx).agent_key() == agent {
             return;
         }
-        let work_dirs = self.work_dirs_of(&draft, cx);
+        let thread_id = draft.read(cx).thread_id;
+        let work_dirs = self.work_dirs_of(draft, cx);
         let new_draft = self.build_conversation_view(
             agent,
             None,
@@ -2406,7 +2628,29 @@ impl AgentPanel {
         if !self.has_open_project(cx) {
             return;
         }
+        self.select_project_default(cx);
+        self.activate_selected_thread(focus, source, window, cx);
+    }
 
+    /// Starts a new thread from a choice that was made for this thread only.
+    fn new_thread_from(
+        &mut self,
+        choice: AgentChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_open_project(cx) && self.select_choice(choice, PickReason::Selected, cx) {
+            self.activate_selected_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        }
+    }
+
+    fn activate_selected_thread(
+        &mut self,
+        focus: bool,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
 
         if let Some(draft) = self.draft_thread.clone() {
@@ -2452,7 +2696,7 @@ impl AgentPanel {
                 self._draft_editor_observation = None;
             }
         }
-        self.activate_draft(focus, source, window, cx);
+        self.show_draft(focus, source, window, cx);
     }
 
     /// An empty draft holds nothing worth keeping thread-only, and a new thread
@@ -2572,32 +2816,19 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-
-        self.selected_agent = action.agent.clone().into();
-        self.selected_pool = None;
-        self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        let choice = AgentChoice::Agent(action.agent.clone().into());
+        self.new_thread_from(choice, window, cx);
     }
 
     fn new_pool_thread(&mut self, pool: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_open_project(cx) {
             return;
         }
-        let Some(account) = agent_pools::accounts(&pool, &self.project, cx)
-            .into_iter()
-            .next()
-        else {
+        if agent_pools::accounts(&pool, &self.project, cx).is_empty() {
             self.show_empty_pool_error(&pool, cx);
             return;
-        };
-        self.selected_agent = account.clone().into();
-        self.selected_pool = Some(SelectedPool {
-            name: pool,
-            account,
-        });
-        self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        }
+        self.new_thread_from(AgentChoice::Pool(pool), window, cx);
     }
 
     fn show_empty_pool_error(&self, pool: &str, cx: &mut App) {
@@ -2642,6 +2873,14 @@ impl AgentPanel {
         });
     }
 
+    fn is_showing_draft_slot(&self) -> bool {
+        matches!(
+            (&self.base_view, &self.draft_thread),
+            (BaseView::AgentThread { conversation_view }, Some(draft))
+                if conversation_view.entity_id() == draft.entity_id()
+        )
+    }
+
     /// Sets the panel's selected agent without opening the panel or focusing
     /// it, so the agent is launched the next time the panel is opened (or
     /// right away, if the panel is already showing the empty new-thread
@@ -2651,13 +2890,7 @@ impl AgentPanel {
             return;
         }
 
-        let showing_new_draft = matches!(
-            (&self.base_view, &self.draft_thread),
-            (BaseView::AgentThread { conversation_view }, Some(draft))
-                if conversation_view.entity_id() == draft.entity_id()
-        );
-
-        if matches!(self.base_view, BaseView::AgentThread { .. }) && showing_new_draft {
+        if self.is_showing_draft_slot() {
             self.selected_pool = None;
             self.set_selected_agent_and_persist(agent, cx);
             self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
@@ -3635,7 +3868,19 @@ impl AgentPanel {
         if !self.has_open_project(cx) {
             return;
         }
+        if self.draft_thread.is_none() {
+            self.select_project_default(cx);
+        }
+        self.show_draft(focus, source, window, cx);
+    }
 
+    fn show_draft(
+        &mut self,
+        focus: bool,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let draft = self.ensure_draft(source, window, cx);
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.entity_id() == draft.entity_id() {
@@ -4170,6 +4415,7 @@ impl AgentPanel {
                 }
             }
             None => {
+                self.select_project_default(cx);
                 let (agent, pick) = self.agent_for_new_thread(cx);
                 (agent, pick, None)
             }
@@ -4250,7 +4496,10 @@ impl AgentPanel {
         let is_plain = initial_content.is_none() && work_dirs.is_none();
         let (agent, pick) = match agent_choice {
             Some(agent) => (agent, None),
-            None => self.agent_for_new_thread(cx),
+            None => {
+                self.select_project_default(cx);
+                self.agent_for_new_thread(cx)
+            }
         };
         let thread = self.create_agent_thread_with_server(
             agent,
@@ -5059,6 +5308,7 @@ impl AgentPanel {
                 .map(|pick| SelectedPool {
                     name: pick.pool.clone(),
                     account: pick.account.clone(),
+                    reason: PickReason::Selected,
                 });
             if self.selected_agent != thread_agent {
                 self.selected_agent = thread_agent;
@@ -5667,24 +5917,15 @@ impl AgentPanelSiblingHost {
         let (choice, reason) = self.panel.read_with(cx, |panel, cx| {
             let project = &panel.project;
             if let Some(name) = name {
-                let choice = if name == agent::ZED_AGENT_ID.as_ref() {
-                    AgentChoice::Agent(Agent::NativeAgent)
-                } else if let Some(id) = external_agents(project, cx)
-                    .into_iter()
-                    .find(|id| id.0.as_ref() == name)
-                {
-                    AgentChoice::Agent(Agent::Custom { id })
-                } else if !agent_pools::accounts(name, project, cx).is_empty() {
-                    AgentChoice::Pool(name.to_string().into())
-                } else {
-                    // The model gets this error at once, instead of a thread that silently
-                    // fails to launch in the user's sidebar.
-                    anyhow::bail!(
+                // The model gets this error at once, instead of a thread that silently fails to
+                // launch in the user's sidebar.
+                let choice = AgentChoice::named(name, project, cx).with_context(|| {
+                    format!(
                         "Unknown agent id {name:?}. Call `list_agents_and_models` to see the \
                          agents and pools available for `create_thread`."
-                    );
-                };
-                return Ok((choice, PickReason::Named));
+                    )
+                })?;
+                return anyhow::Ok((choice, PickReason::Named));
             }
             Ok(
                 match caller.and_then(|caller| ThreadFamilies::thread_and_agent(caller, cx)) {
@@ -5692,7 +5933,10 @@ impl AgentPanelSiblingHost {
                         AgentChoice::of_thread(thread_id, agent, project, cx),
                         PickReason::Parent,
                     ),
-                    None => (panel.selected_choice(cx), PickReason::Selected),
+                    None => match agent_pools::project_default(project, cx) {
+                        Some(default) => (default, PickReason::ProjectDefault),
+                        None => (panel.selected_choice(cx), PickReason::Selected),
+                    },
                 },
             )
         })??;
@@ -6425,10 +6669,16 @@ impl AgentPanel {
         let source_workspace = source_workspace.upgrade()?;
         let source_panel = source_workspace.read(cx).panel::<AgentPanel>(cx)?;
         let source_panel = source_panel.read(cx);
+        let initial_content = source_panel.active_initial_content(cx);
         Some(SourcePanelInitialization {
             agent: source_panel.restorable_agent_selection(cx),
             selected_pool: source_panel.selected_pool.clone(),
-            initial_content: source_panel.active_initial_content(cx),
+            // A draft whose agent is still connecting has no thread yet.
+            is_draft: source_panel.active_thread_is_draft(cx)
+                || source_panel.is_showing_draft_slot()
+                || initial_content.is_some(),
+            project_group: source_panel.project.read(cx).project_group_key(cx),
+            initial_content,
         })
     }
 
@@ -6450,10 +6700,25 @@ impl AgentPanel {
             return false;
         };
 
+        // A draft that moves to another worktree keeps its choice. Anything else that starts here
+        // uses the default of this project, if it has one.
+        let takes_over_choice = initialization.is_draft
+            && initialization.project_group == self.project.read(cx).project_group_key(cx);
+        let has_default = agent_pools::project_default(&self.project, cx).is_some();
+        if has_default && !takes_over_choice && initialization.initial_content.is_none() {
+            return false;
+        }
+
         let mut initialized = false;
         let previous_choice = self.selected_choice(cx);
-        let previous_agent = std::mem::replace(&mut self.selected_agent, initialization.agent);
-        self.selected_pool = initialization.selected_pool;
+        let previous_agent = self.selected_agent.clone();
+        if takes_over_choice || !self.select_project_default(cx) {
+            self.selected_agent = initialization.agent;
+            self.selected_pool = initialization.selected_pool;
+            self.has_taken_over_choice = takes_over_choice
+                && initialization.initial_content.is_none()
+                && matches!(self.base_view, BaseView::Uninitialized);
+        }
         if self.selected_agent != previous_agent || self.selected_choice(cx) != previous_choice {
             self.serialize(cx);
             initialized = true;
@@ -7074,7 +7339,8 @@ impl AgentPanel {
         let new_thread_menu_builder: Rc<
             dyn Fn(&mut Window, &mut App) -> Option<Entity<ContextMenu>>,
         > = {
-            let selected_choice = self.selected_choice(cx);
+            let selected_choice = agent_pools::project_default(&self.project, cx)
+                .unwrap_or_else(|| self.selected_choice(cx));
             let is_agent_selected = {
                 let selected_choice = selected_choice.clone();
                 move |agent: Agent| selected_choice == AgentChoice::Agent(agent)
@@ -7132,10 +7398,8 @@ impl AgentPanel {
                                                     workspace.panel::<AgentPanel>(cx)
                                                 {
                                                     panel.update(cx, |panel, cx| {
-                                                        panel.selected_agent = Agent::NativeAgent;
-                                                        panel.activate_new_thread(
-                                                            true,
-                                                            AgentThreadSource::AgentPanel,
+                                                        panel.new_thread_from(
+                                                            AgentChoice::Agent(Agent::NativeAgent),
                                                             window,
                                                             cx,
                                                         );
@@ -7333,6 +7597,19 @@ impl AgentPanel {
                                     }
                                 }),
                         )
+                        .when(agent_pools::can_have_default(&project, cx), |menu| {
+                            let workspace = workspace.clone();
+                            menu.entry("Change Project Default…", None, move |window, cx| {
+                                let panel = workspace.upgrade().and_then(|workspace| {
+                                    workspace.read(cx).panel::<AgentPanel>(cx)
+                                });
+                                if let Some(panel) = panel {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.change_project_default(window, cx);
+                                    });
+                                }
+                            })
+                        })
                 });
                 if let Some(usage_store) = AccountUsageStore::try_global(cx) {
                     menu.update(cx, |_, cx| {
@@ -9309,6 +9586,394 @@ mod tests {
         );
         assert_eq!(listed[3]["id"], "Claude Pool");
         assert_eq!(listed[3]["pool_agents"], json!([FIRST, SECOND]));
+    }
+
+    fn set_default(paths: &[&str], agent: &str, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.project_agents = Some(vec![settings::ProjectAgentContent {
+                        paths: Some(paths.iter().map(|path| path.to_string()).collect()),
+                        host: None,
+                        agent: Some(agent.to_string()),
+                    }]);
+                });
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn start_thread(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.new_thread(&NewThread, window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn start_agent_thread(panel: &Entity<AgentPanel>, id: &str, cx: &mut VisualTestContext) {
+        panel.update_in(cx, |panel, window, cx| {
+            let agent = AgentId::new(id.to_string());
+            panel.new_external_agent_thread(&NewExternalAgentThread { agent }, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn question(panel: &Entity<AgentPanel>, cx: &VisualTestContext) -> Option<DefaultQuestion> {
+        let view = active_draft(panel, cx);
+        cx.read(|cx| {
+            let view = view.read(cx);
+            let is_empty = view.message_editor.read(cx).is_empty(cx);
+            panel.read(cx).default_question(
+                view.root_thread_id,
+                view.agent_id.clone(),
+                is_empty,
+                cx,
+            )
+        })
+    }
+
+    fn answer(panel: &Entity<AgentPanel>, choice: AgentChoice, cx: &mut VisualTestContext) {
+        panel.update_in(cx, |panel, window, cx| {
+            panel.save_project_default(choice, window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    /// Saving an answer rewrites the settings file, so it has to hold what the test set up.
+    async fn write_settings_file(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        let (fs, text) = panel.read_with(cx, |panel, cx| {
+            let settings = cx.global::<SettingsStore>().raw_user_settings();
+            let text = serde_json::to_string_pretty(&settings).expect("json");
+            (panel.fs.clone(), text)
+        });
+        let path = paths::settings_file();
+        fs.create_dir(path.parent().expect("folder"))
+            .await
+            .expect("folder");
+        fs.write(path, text.as_bytes()).await.expect("settings");
+    }
+
+    fn pool_choice() -> AgentChoice {
+        AgentChoice::Pool("Claude Pool".into())
+    }
+
+    #[gpui::test]
+    async fn test_new_threads_start_from_the_project_default(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        set_default(&["/project"], "Claude Pool", cx);
+        report_week(&panel, SECOND, 10., cx);
+
+        start_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        let pick = active_pick(&panel, cx).expect("pick");
+        assert_eq!(pick.reason, PickReason::ProjectDefault);
+        send_message(&panel, cx);
+
+        start_agent_thread(&panel, FIRST, cx);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+        assert!(active_pick(&panel, cx).is_none());
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+        assert!(
+            active_pick(&panel, cx).is_none(),
+            "the draft keeps the choice from the menu"
+        );
+        send_message(&panel, cx);
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_new_thread(true, AgentThreadSource::Sidebar, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(active_pick(&panel, cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_viewed_thread_does_not_change_the_project_default(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        set_default(&["/project"], FIRST, cx);
+        start_agent_thread(&panel, SECOND, cx);
+        send_message(&panel, cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.clear_base_view(window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+
+        start_agent_thread(&panel, SECOND, cx);
+        start_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+    }
+
+    #[gpui::test]
+    async fn test_answer_becomes_the_project_default(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        write_settings_file(&panel, cx).await;
+        start_agent_thread(&panel, FIRST, cx);
+
+        let asked = question(&panel, cx).expect("question");
+        assert_eq!(asked.project_name, "project");
+        assert_eq!(asked.selected, AgentChoice::Agent(custom(FIRST)));
+        assert!(!asked.can_cancel);
+        let choices = asked.choices.into_iter().map(|(choice, _)| choice);
+        assert_eq!(
+            choices.collect::<Vec<_>>(),
+            [
+                AgentChoice::Agent(Agent::NativeAgent),
+                pool_choice(),
+                AgentChoice::Agent(custom(SECOND)),
+                AgentChoice::Agent(custom(FIRST)),
+            ]
+        );
+
+        let thread_id = active_thread_id(&panel, cx);
+        panel.update(cx, |panel, cx| {
+            panel.select_project_default_answer(thread_id, AgentChoice::Agent(custom(SECOND)), cx)
+        });
+        let asked = question(&panel, cx).expect("question");
+        assert_eq!(asked.selected, AgentChoice::Agent(custom(SECOND)));
+
+        report_week(&panel, SECOND, 10., cx);
+        answer(&panel, pool_choice(), cx);
+        assert!(question(&panel, cx).is_none());
+        assert_eq!(active_thread_id(&panel, cx), thread_id);
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        let pick = active_pick(&panel, cx).expect("pick");
+        assert_eq!(pick.reason, PickReason::ProjectDefault);
+
+        let fs = panel.read_with(cx, |panel, _| panel.fs.clone());
+        let saved = fs.load(paths::settings_file()).await.expect("settings");
+        let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
+        assert_eq!(
+            saved["project_agents"],
+            json!([{ "paths": ["/project"], "agent": "Claude Pool" }])
+        );
+        assert!(saved["agent_pools"]["Claude Pool"].is_object());
+
+        cx.update(|_, cx| set_pool("Claude Pool", None, cx));
+        cx.run_until_parked();
+        assert!(question(&panel, cx).is_some(), "the pool was deleted");
+        cx.update(|_, cx| set_pool("Claude Pool", Some(&["missing"]), cx));
+        cx.run_until_parked();
+        assert!(question(&panel, cx).is_some(), "the pool has no account");
+        answer(&panel, AgentChoice::Agent(custom(FIRST)), cx);
+        let saved = fs.load(paths::settings_file()).await.expect("settings");
+        let saved: serde_json::Value = serde_json::from_str(&saved).expect("json");
+        assert_eq!(
+            saved["project_agents"],
+            json!([{ "paths": ["/project"], "agent": FIRST }])
+        );
+    }
+
+    #[gpui::test]
+    async fn test_draft_with_text_keeps_its_agent_when_answering(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        write_settings_file(&panel, cx).await;
+        start_agent_thread(&panel, FIRST, cx);
+        crate::test_support::type_draft_prompt(&panel, "Half a thought", cx);
+        assert!(question(&panel, cx).is_none(), "only an empty draft asks");
+        answer(&panel, AgentChoice::Agent(custom(SECOND)), cx);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+        start_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+    }
+
+    #[gpui::test]
+    async fn test_cancel_keeps_the_project_default(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        set_default(&["/project"], "Claude Pool", cx);
+        write_settings_file(&panel, cx).await;
+        start_agent_thread(&panel, FIRST, cx);
+        assert!(question(&panel, cx).is_none());
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.change_project_default(window, cx)
+        });
+        cx.run_until_parked();
+        assert!(active_pick(&panel, cx).is_some());
+        let asked = question(&panel, cx).expect("question");
+        assert_eq!(asked.selected, pool_choice());
+        assert!(asked.can_cancel);
+
+        let thread_id = active_thread_id(&panel, cx);
+        let fs = panel.read_with(cx, |panel, _| panel.fs.clone());
+        let before = fs.load(paths::settings_file()).await.expect("settings");
+        panel.update(cx, |panel, cx| {
+            panel.select_project_default_answer(thread_id, AgentChoice::Agent(custom(SECOND)), cx);
+            assert!(panel.open_question.as_ref().is_some_and(|it| it.is_change));
+            panel.cancel_project_default_change(cx);
+        });
+        cx.run_until_parked();
+        assert!(question(&panel, cx).is_none());
+        let after = fs.load(paths::settings_file()).await.expect("settings");
+        assert_eq!(before, after);
+        start_thread(&panel, cx);
+        assert!(active_pick(&panel, cx).is_some());
+    }
+
+    #[gpui::test]
+    async fn test_sub_thread_without_known_parent_uses_the_project_default(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, _accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        set_default(&["/project"], "Claude Pool", cx);
+        start_agent_thread(&panel, SECOND, cx);
+        let host = sibling_host(&panel, cx);
+        let chosen = cx
+            .spawn(async move |mut cx| host.choose_agent(None, None, &mut cx).await)
+            .await
+            .expect("choice");
+        let (pick, _place) = chosen.pick.expect("pick");
+        assert_eq!(pick.reason, PickReason::ProjectDefault);
+        assert_eq!(pick.pool, "Claude Pool");
+    }
+
+    #[gpui::test]
+    async fn test_no_question_without_external_agents_or_in_shared_projects(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let cx = &mut cx;
+        let ask = |cx: &VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                panel
+                    .default_question(ThreadId::new(), agent::ZED_AGENT_ID.clone(), true, cx)
+                    .is_some()
+            })
+        };
+        assert!(!ask(cx));
+        cx.update(|_, cx| install_custom_agent(FIRST, cx));
+        cx.run_until_parked();
+        assert!(ask(cx));
+        set_default(&["/project"], FIRST, cx);
+        assert!(!ask(cx));
+        set_default(&["/project"], "missing", cx);
+        assert!(ask(cx));
+        let project = panel.read_with(cx, |panel, _| panel.project.clone());
+        project.update(cx, |project, _| project.mark_as_collab_for_testing());
+        assert!(!ask(cx));
+        set_default(&["/project"], FIRST, cx);
+        cx.read(|cx| assert_eq!(agent_pools::project_default(&project, cx), None));
+    }
+
+    #[gpui::test]
+    async fn test_draft_moves_to_the_default_when_its_agent_becomes_known(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let cx = &mut cx;
+        set_default(&["/project"], FIRST, cx);
+        start_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), Agent::NativeAgent);
+        let agent_servers = panel.read_with(cx, |panel, cx| {
+            panel.project.read(cx).agent_server_store().clone()
+        });
+        cx.update(|_, cx| install_custom_agent(FIRST, cx));
+        // The settings already made the agent known, which a remote list would do instead.
+        panel.update(cx, |panel, _| panel.has_project_default = false);
+        agent_servers.update(cx, |_, cx| cx.emit(AgentServersUpdated));
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+
+        start_agent_thread(&panel, "stub", cx);
+        agent_servers.update(cx, |_, cx| cx.emit(AgentServersUpdated));
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), Agent::Stub);
+    }
+
+    #[gpui::test]
+    async fn test_project_default_covers_all_worktrees_of_a_repository(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| install_custom_agent(FIRST, cx));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/repo", json!({ ".git": {}, "a.txt": "" }))
+            .await;
+        fs.insert_tree("/other", json!({ "b.txt": "" })).await;
+        fs.add_linked_worktree_for_repo(
+            Path::new("/repo/.git"),
+            true,
+            git::repository::Worktree {
+                path: PathBuf::from("/worktrees/feature/repo"),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "abc123".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        let open = async |paths: &[&str], cx: &mut VisualTestContext| {
+            let project = Project::test(fs.clone(), paths.iter().map(Path::new), cx).await;
+            project
+                .update(cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+            project
+        };
+        let main = open(&["/repo"], cx).await;
+        let linked = open(&["/worktrees/feature/repo"], cx).await;
+        let both = open(&["/other", "/repo"], cx).await;
+        let default = |project: &Entity<Project>, cx: &VisualTestContext| {
+            cx.read(|cx| agent_pools::project_default(project, cx))
+        };
+
+        set_default(&["/repo"], FIRST, cx);
+        let first = Some(AgentChoice::Agent(custom(FIRST)));
+        assert_eq!(default(&main, cx), first);
+        assert_eq!(default(&linked, cx), first);
+        assert_eq!(default(&both, cx), None);
+        set_default(&["/repo", "/other"], FIRST, cx);
+        assert_eq!(default(&both, cx), first);
+        assert_eq!(default(&main, cx), None);
+        drop(panel);
+    }
+
+    #[gpui::test]
+    async fn test_only_worktrees_of_the_same_project_take_over_a_choice(cx: &mut TestAppContext) {
+        let (workspace_a, workspace_b, mut cx) = setup_workspaces(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            install_custom_agent(FIRST, cx);
+            install_custom_agent(SECOND, cx);
+        });
+        let add_panel = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+                workspace.add_panel(panel.clone(), window, cx);
+                panel
+            })
+        };
+        let panel_a = add_panel(&workspace_a, cx);
+        let panel_b = add_panel(&workspace_b, cx);
+        cx.run_until_parked();
+        start_agent_thread(&panel_a, SECOND, cx);
+        set_default(&["/project_b"], FIRST, cx);
+        panel_b.update_in(cx, |panel, window, cx| {
+            panel.initialize_from_source_workspace_if_needed(workspace_a.downgrade(), window, cx)
+        });
+        start_thread(&panel_b, cx);
+        assert_eq!(active_agent(&panel_b, cx), custom(FIRST));
+
+        let project = panel_a.read_with(cx, |panel, _| panel.project.clone());
+        panel_b.update_in(cx, |panel, window, cx| {
+            panel.base_view = BaseView::Uninitialized;
+            panel.draft_thread = None;
+            panel.project = project;
+            panel.initialize_from_source_workspace_if_needed(workspace_a.downgrade(), window, cx)
+        });
+        set_default(&["/project_a"], FIRST, cx);
+        panel_b.update_in(cx, |panel, window, cx| {
+            panel.activate_draft(false, AgentThreadSource::AgentPanel, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel_b, cx), custom(SECOND));
+        start_thread(&panel_b, cx);
+        assert_eq!(active_agent(&panel_b, cx), custom(FIRST));
     }
 
     #[gpui::test]

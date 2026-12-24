@@ -3068,6 +3068,12 @@
   // Pools of external agents, by name. A thread started from a pool uses the
   // agent with the most weekly allowance left per day until its reset.
   "agent_pools": {},
+  // The agent or pool that new threads start from, by project. Zed adds an
+  // entry when you choose one in the agent panel.
+  // "project_agents": [
+  //   { "paths": ["/home/user/code/zed"], "agent": "Claude Pool" }
+  // ]
+  "project_agents": [],
   "debugger": {
     "stepping_granularity": "line",
     "save_breakpoints": true,
