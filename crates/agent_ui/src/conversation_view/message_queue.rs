@@ -5,6 +5,21 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QueueEntryId(usize);
 
+impl std::fmt::Display for QueueEntryId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// A queued message as shown outside of this window.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct QueuedMessage {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    /// Whether `text` is the whole message, so that it can be written again from it.
+    pub(crate) is_only_text: bool,
+}
+
 pub struct QueueEntry {
     pub id: QueueEntryId,
     pub content: Vec<acp_v2::ContentBlock>,
@@ -113,6 +128,13 @@ impl MessageQueue {
         self.entries.push_back(entry);
         self.processing_state = ProcessingState::AutoProcess;
         self.can_fast_track = true;
+    }
+
+    pub fn find_id(&self, id: &str) -> Option<QueueEntryId> {
+        self.entries
+            .iter()
+            .map(|entry| entry.id)
+            .find(|entry_id| entry_id.to_string() == id)
     }
 
     pub fn remove(&mut self, id: QueueEntryId) -> Option<QueueEntry> {

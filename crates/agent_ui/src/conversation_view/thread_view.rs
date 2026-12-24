@@ -3120,11 +3120,16 @@ impl ThreadView {
         Ok(())
     }
 
-    pub(crate) fn queued_message_texts(&self) -> Vec<String> {
+    pub(crate) fn queued_messages(&self) -> Vec<QueuedMessage> {
         self.message_queue
             .iter()
-            .map(|entry| {
-                entry
+            .map(|entry| QueuedMessage {
+                id: entry.id.to_string(),
+                is_only_text: entry
+                    .content
+                    .iter()
+                    .all(|block| matches!(block, acp_v2::ContentBlock::Text(_))),
+                text: entry
                     .content
                     .iter()
                     .filter_map(|block| match block {
@@ -3134,9 +3139,18 @@ impl ThreadView {
                         _ => None,
                     })
                     .collect::<Vec<_>>()
-                    .join("\n")
+                    .join("\n"),
             })
             .collect()
+    }
+
+    /// Returns whether the message was still waiting.
+    pub(crate) fn withdraw_queued_message(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.message_queue.find_id(id) else {
+            return false;
+        };
+        cx.notify();
+        self.remove_from_queue(id, cx).is_some()
     }
 
     pub fn add_to_queue(

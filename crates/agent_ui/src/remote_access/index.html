@@ -148,8 +148,8 @@
       .diagram summary { gap: 0.5rem; color: var(--muted); font-size: 0.8125rem; }
       .files .picture { margin: 0; }
       .files .picture img { max-height: 10rem; }
-      #details { width: 100%; max-width: 44rem; max-height: 85dvh; margin: auto auto 0; padding: 0; border: 0; border-radius: 1rem 1rem 0 0; background: var(--background); color: var(--text); overflow: auto; overscroll-behavior: contain; }
-      #details::backdrop { background: rgb(0 0 0 / 0.5); }
+      .bottom-sheet { width: 100%; max-width: 44rem; max-height: 85dvh; margin: auto auto 0; padding: 0; border: 0; border-radius: 1rem 1rem 0 0; background: var(--background); color: var(--text); overflow: auto; overscroll-behavior: contain; }
+      .bottom-sheet::backdrop { background: rgb(0 0 0 / 0.5); }
       .sheet { padding: 0 1rem calc(1rem + env(safe-area-inset-bottom)); }
       .sheet-bar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; margin-right: -0.75rem; min-height: 3.25rem; background: var(--background); }
       .sheet h1 { margin: 0; font-size: 1.0625rem; }
@@ -183,6 +183,7 @@
       .pull-request + .pull-request { margin-top: 1rem; }
       .pull-request > a { font-weight: 600; overflow-wrap: anywhere; }
       .failed-check { margin: 0.375rem 0 0; font-size: 0.875rem; overflow-wrap: anywhere; }
+      #start { width: 100%; margin-top: 0.75rem; }
       #viewer { width: 100vw; height: 100dvh; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: var(--background); overflow: auto; }
       #viewer[open] { display: grid; place-items: center; }
       #viewer img { max-width: 100vw; max-height: 100dvh; }
@@ -275,7 +276,8 @@
       ::placeholder { color: var(--muted); opacity: 1; }
       .primary { flex: none; min-height: 2.75rem; padding: 0 1.125rem; border-radius: 1.375rem; background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
-      #threads > h2 { display: none; }
+      .threads-bar { display: none; }
+      .new-thread { flex: none; margin-right: -0.75rem; color: var(--accent); }
       #nothing-open { margin: auto; padding: 2rem; color: var(--muted); }
       #nothing-open dl { display: grid; grid-template-columns: auto 1fr; gap: 0.5rem 1rem; margin: 1.5rem 0 0; font-size: 0.875rem; }
       #nothing-open dd { margin: 0; }
@@ -286,7 +288,9 @@
         body.is-paired { padding-left: 21rem; }
         body.is-paired header { padding-left: 0; }
         #threads { position: fixed; inset: 0 auto 0 0; width: 21rem; border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain; }
-        #threads > h2 { display: flex; align-items: center; min-height: 3.25rem; margin: 0; padding: 0 1rem; font-size: 1.25rem; }
+        .threads-bar { display: flex; align-items: center; justify-content: space-between; min-height: 3.25rem; padding: 0 1rem; }
+        .threads-bar h2 { margin: 0; font-size: 1.25rem; }
+        #starter { max-width: 26rem; margin: auto; border-radius: 1rem; }
         .projects { padding-top: 0; }
         .post h2 { font-size: 1rem; }
         .post[aria-current] { background: var(--raised); }
@@ -315,6 +319,7 @@
             <button id="more" aria-haspopup="dialog" hidden><span class="visually-hidden">Details: </span><span id="overview"></span></button>
           </div>
           <button id="stop" data-live hidden>Stop</button>
+          <button id="new-thread" class="icon new-thread" aria-label="New thread" data-live disabled hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
         </div>
         <p id="notice" class="notice" role="status" hidden></p>
       </div>
@@ -329,7 +334,10 @@
       </form>
     </main>
     <div id="threads" hidden>
-      <h2>Threads</h2>
+      <div class="threads-bar">
+        <h2>Threads</h2>
+        <button class="icon new-thread" aria-label="New thread" data-live disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
+      </div>
       <nav id="projects" class="projects" aria-label="Projects" hidden></nav>
       <main id="feed"></main>
     </div>
@@ -337,6 +345,7 @@
       <p>Choose a thread to read it here.</p>
       <dl>
         <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>Next or previous thread</dd>
+        <dt><kbd>n</kbd></dt><dd>New thread</dd>
         <dt><kbd>/</kbd></dt><dd>Write a message</dd>
         <dt><kbd>Esc</kbd></dt><dd>Leave the message box</dd>
         <dt><kbd>d</kbd></dt><dd>Show or hide the details</dd>
@@ -369,7 +378,7 @@
         <button id="send" class="primary" disabled>Send</button>
       </form>
     </div>
-    <dialog id="details" aria-labelledby="details-title">
+    <dialog id="details" class="bottom-sheet" aria-labelledby="details-title">
       <div class="sheet">
         <div class="sheet-bar">
           <h1 id="details-title">Details</h1>
@@ -385,11 +394,26 @@
         <section id="pull-requests"></section>
       </div>
     </dialog>
+    <dialog id="starter" class="bottom-sheet" aria-labelledby="starter-title">
+      <form class="sheet">
+        <div class="sheet-bar">
+          <h1 id="starter-title">New thread</h1>
+          <button id="close-starter" type="button" class="icon" aria-label="Cancel">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+          </button>
+        </div>
+        <p id="starter-problem" class="problem" role="alert" hidden></p>
+        <div class="setting"><label><span>Project</span><select id="starter-project"></select></label></div>
+        <div class="setting"><label><span>Agent</span><select id="starter-agent"></select></label></div>
+        <button id="start" class="primary">Start</button>
+      </form>
+    </dialog>
     <dialog id="viewer" aria-label="Picture"></dialog>
     <script src="/markdown.js"></script>
     <script src="/files.js"></script>
     <script src="/voice.js"></script>
     <script src="/controls.js"></script>
+    <script src="/threads.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>
