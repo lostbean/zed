@@ -3129,9 +3129,12 @@ impl ThreadView {
                     .iter()
                     .filter_map(|block| match block {
                         acp_v2::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        acp_v2::ContentBlock::Image(_) => Some("(image)"),
+                        acp_v2::ContentBlock::ResourceLink(link) => Some(link.name.as_str()),
                         _ => None,
                     })
-                    .collect::<String>()
+                    .collect::<Vec<_>>()
+                    .join("\n")
             })
             .collect()
     }

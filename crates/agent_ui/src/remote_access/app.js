@@ -51,6 +51,7 @@ function save(key, value) {
 }
 
 const drafts = read(DRAFTS_KEY, {});
+const attached = read(ATTACHMENTS_KEY, {});
 let project = null;
 let { threads = [], savedAt: threadsSavedAt = 0 } = read(THREADS_KEY, {});
 let conversation = null;
@@ -59,6 +60,7 @@ let failures = 0;
 let isFlushing = false;
 let failedSends = 0;
 let nextSendAt = 0;
+let progress = null;
 let feedScroll = 0;
 let lastRendered = "";
 let refreshTimer;
@@ -84,10 +86,10 @@ async function request(path, body, timeout = TIMEOUT) {
   let response;
   let reply;
   try {
-    response = await fetch(`/api/threads${path}`, {
+    response = await fetch(`/api${path}`, {
       method: body ? "POST" : "GET",
       headers: { Authorization: `Bearer ${localStorage.getItem(CODE_KEY)}` },
-      body: body && JSON.stringify(body),
+      body: body instanceof ArrayBuffer ? body : body && JSON.stringify(body),
       signal: AbortSignal.timeout(timeout),
     });
     reply = await response.json().catch((error) => {
@@ -199,10 +201,12 @@ function appendMarkdown(parent, markdown) {
   endParagraph();
 }
 
+const unsentNotes = () => notes.map((note) => [note.thread, Boolean(note.error)]);
+
 function renderFeed() {
   const projects = [...new Set(threads.map((thread) => thread.project).filter(Boolean))].sort();
   if (!projects.includes(project)) project = null;
-  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox()]);
+  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox(), unsentNotes()]);
   if (state === lastRendered) return;
   lastRendered = state;
 
@@ -236,6 +240,8 @@ function renderFeed() {
         const failed = unsent.some((message) => message.error);
         post.append(element("p", `status ${failed ? "failed" : ""}`, failed ? "Message not sent" : "Message waiting to send"));
       }
+      const recording = unsentNotes().find(([id]) => id === thread.id);
+      if (recording) post.append(element("p", `status ${recording[1] ? "failed" : ""}`, recording[1] ? "Recording not turned into text" : "Recording waiting to send"));
       post.disabled = !thread.can_open;
       post.onclick = () => {
         feedScroll = scrollY;
@@ -260,7 +266,8 @@ function renderEntry(entry) {
 
 function renderUnsent(message) {
   const node = element("div", "entry user unsent");
-  node.append(element("p", "", message.text));
+  if (message.text) node.append(element("p", "", message.text));
+  if (message.attachments?.length) node.appendChild(element("div", "files")).append(...message.attachments.map(describeFile));
   const state = node.appendChild(element("div", "delivery"));
   if (message.error) {
     state.append(element("span", "failed", message.error));
@@ -271,7 +278,7 @@ function renderUnsent(message) {
     };
     state.append(retry);
   } else {
-    state.append(element("span", "", failures ? "Waiting for a connection" : "Sending"));
+    state.append(element("span", "", failures ? "Waiting for a connection" : progress?.id === message.id ? `Sending, ${progress.percent}%` : "Sending"));
   }
   if (message.error || failures) {
     const remove = element("button", "", "Delete");
@@ -279,6 +286,7 @@ function renderUnsent(message) {
       const warning = "Zed may have received this message already. Delete it here anyway?";
       if (message.wasTried && !message.error && !confirm(warning)) return;
       updateOutbox((messages) => messages.filter((other) => other.id !== message.id));
+      deleteFiles(message.attachments);
     };
     state.append(remove);
   }
@@ -294,9 +302,10 @@ function renderConversation() {
   else if (thread.error) notice(thread.error, "error");
   else notice("");
   renderRequests(requests);
+  renderNotes();
 
   const unsent = outbox().filter((message) => message.thread === thread.id);
-  const state = JSON.stringify([order.map((index) => known[index].hash), thread.status, queued, unsent, failures > 0]);
+  const state = JSON.stringify([order.map((index) => known[index].hash), thread.status, queued, unsent, unsent.length && progress, failures > 0]);
   if (state === lastRendered) return;
   const isFirst = !lastRendered;
   const page = document.documentElement;
@@ -388,7 +397,7 @@ function renderRequest(asked) {
     const buttons = [...card.querySelectorAll("button")];
     for (const button of buttons) button.disabled = true;
     try {
-      await request(`/${id}/requests/${asked.id}`, body);
+      await request(`/threads/${id}/requests/${asked.id}`, body);
     } catch (error) {
       problem.textContent = error.status
         ? error.message
@@ -470,6 +479,27 @@ function updateOutbox(change) {
   return isSaved;
 }
 
+async function sendMessage({ id, thread, text, attachments = [] }) {
+  const uploads = attachments.map((file) => ({ ...file, sent: 0 }));
+  const total = uploads.reduce((sum, { size }) => sum + size, 0);
+  for (;;) {
+    for (const upload of uploads) {
+      const bytes = upload.sent < upload.size && (await readFile(upload.id));
+      while (upload.sent < upload.size) {
+        await sendPiece(upload, (offset, length) => bytes?.slice(offset, offset + length));
+        setConnected(true);
+        const sent = uploads.reduce((sum, other) => sum + other.sent, 0);
+        progress = { id, percent: Math.floor((100 * sent) / total) };
+        if (threadId() === thread) renderConversation();
+      }
+    }
+    const { missing } = await request(`/threads/${thread}/messages`, { id, text, attachments }, SEND_TIMEOUT);
+    if (!missing) return;
+    // Zed restarted and lost what had arrived.
+    for (const { id, received } of missing) uploads.find((upload) => upload.id === id).sent = received;
+  }
+}
+
 // Sends the waiting messages in order. The ID keeps Zed from taking a message twice when only
 // its answer got lost.
 async function flush() {
@@ -485,10 +515,11 @@ async function flush() {
         updateOutbox((all) => all.map((other) => (other.id === message.id ? { ...other, ...fields } : other)));
       if (!message.wasTried) change({ wasTried: true });
       try {
-        await request(`/${message.thread}/messages`, { id: message.id, text: message.text }, SEND_TIMEOUT);
+        await sendMessage(message);
         setConnected(true);
         failedSends = 0;
         updateOutbox((all) => all.filter((other) => other.id !== message.id));
+        deleteFiles(message.attachments);
       } catch (error) {
         if (error.status === 401) break;
         if (!error.status) {
@@ -508,13 +539,16 @@ async function flush() {
 
 function loadConversation(id) {
   const saved = read(CONVERSATION_KEY + id, null);
-  return saved?.order ? saved : { thread: null, order: [], entries: {}, queued: [], requests: [], savedAt: 0 };
+  const isComplete = saved?.order?.every((index) => saved.entries[index]);
+  return isComplete ? saved : { thread: null, order: [], entries: {}, queued: [], requests: [], savedAt: 0 };
 }
 
 function mergeConversation(id, reply) {
-  const { order, changed, queued, requests, ...thread } = reply;
+  const { changed, queued, requests, ...thread } = reply;
   const known = { ...conversation.entries };
   for (const { index, hash, entry } of changed) known[index] = { hash, entry };
+  const order = reply.order.filter((index) => known[index]);
+  delete thread.order;
   const isUnchanged =
     !changed.length && JSON.stringify([order, queued, requests, thread]) ===
       JSON.stringify([conversation.order, conversation.queued, conversation.requests, conversation.thread]);
@@ -541,13 +575,13 @@ async function refresh() {
   try {
     if (id) {
       const known = conversation.order.map((index) => `${index}-${conversation.entries[index].hash}`);
-      const reply = await request(`/${id}${known.length ? `?known=${known.join(",")}` : ""}`);
+      const reply = await request(`/threads/${id}${known.length ? `?known=${known.join(",")}` : ""}`);
       if (isOutdated()) return;
       setConnected(true);
       mergeConversation(id, reply);
       renderConversation();
     } else {
-      const reply = await request("");
+      const reply = await request("/threads");
       if (isOutdated()) return;
       setConnected(true);
       threads = reply.threads;
@@ -557,6 +591,7 @@ async function refresh() {
       renderFeed();
     }
     if (Date.now() >= nextSendAt && outbox().some((message) => !message.error)) flush();
+    sendNotes();
   } catch (error) {
     if (isOutdated()) return;
     if (error.status === 401) {
@@ -588,6 +623,10 @@ function disconnect() {
 }
 
 function show() {
+  if (recorder && recorder.thread !== threadId()) {
+    if (recorder.note) finishRecording();
+    else discardRecording();
+  }
   visit++;
   lastRendered = "";
   const isPaired = Boolean(localStorage.getItem(CODE_KEY));
@@ -608,7 +647,8 @@ function show() {
     if (conversation.thread) renderConversation();
     else byId("conversation").replaceChildren(element("p", "empty", "Opening…"));
     byId("message").value = drafts[id] ?? "";
-    byId("send").disabled = !byId("message").value.trim();
+    renderAttachments();
+    renderNotes();
   } else if (threads.length) {
     renderFeed();
     scrollTo(0, feedScroll);
@@ -630,15 +670,17 @@ byId("message").oninput = () => {
   if (text) drafts[threadId()] = text;
   else delete drafts[threadId()];
   save(DRAFTS_KEY, drafts);
-  byId("send").disabled = !text.trim();
+  updateSend();
 };
 
 byId("reply").querySelector("form").onsubmit = (event) => {
   event.preventDefault();
   const id = threadId();
   const text = byId("message").value;
-  if (!text.trim()) return;
-  const message = { id: crypto.randomUUID(), thread: id, text, error: null, wasTried: false };
+  updateSend();
+  if (byId("send").disabled) return;
+  const attachments = attached[id] ?? [];
+  const message = { id: crypto.randomUUID(), thread: id, text, attachments, error: null, wasTried: false };
   if (!updateOutbox((messages) => [...messages, message])) {
     alert("This device has no room to keep the message until it is sent. Your text is still in the box.");
     return;
@@ -646,7 +688,7 @@ byId("reply").querySelector("form").onsubmit = (event) => {
   delete drafts[id];
   save(DRAFTS_KEY, drafts);
   byId("message").value = "";
-  byId("send").disabled = true;
+  takeAttachments(id);
   scrollTo(0, document.documentElement.scrollHeight);
   flush();
 };
@@ -654,7 +696,7 @@ byId("reply").querySelector("form").onsubmit = (event) => {
 byId("stop").onclick = async () => {
   byId("stop").disabled = true;
   try {
-    await request(`/${threadId()}/stop`, {});
+    await request(`/threads/${threadId()}/stop`, {});
   } catch (error) {
     alert(error.message);
   }
@@ -662,13 +704,36 @@ byId("stop").onclick = async () => {
   refresh();
 };
 
+byId("attach").onclick = () => byId("files").click();
+byId("files").onchange = () => {
+  const files = [...byId("files").files];
+  byId("files").value = "";
+  attach(files);
+};
+byId("message").onpaste = (event) => useFiles(event, event.clipboardData);
+addEventListener("dragover", (event) => event.preventDefault());
+addEventListener("drop", (event) => {
+  event.preventDefault();
+  useFiles(event, event.dataTransfer);
+});
+
+byId("record").onclick = startRecording;
+byId("finish").onclick = finishRecording;
+byId("discard").onclick = () => {
+  const isLong = recorder?.written > 10 * recorder?.note?.sampleRate * 2;
+  if (!isLong || confirm("Discard this recording?")) discardRecording();
+};
+
 byId("back").onclick = () => {
   location.hash = "";
 };
 addEventListener("hashchange", show);
 document.addEventListener("visibilitychange", refresh);
+document.addEventListener("visibilitychange", () => document.hidden || adoptNotes());
 addEventListener("online", refresh);
 navigator.serviceWorker?.register("/service-worker.js").catch((error) => {
   console.warn("The page won’t open offline.", error);
 });
 show();
+adoptNotes();
+cleanFiles().catch(console.warn);

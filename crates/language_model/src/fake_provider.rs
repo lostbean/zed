@@ -27,6 +27,7 @@ struct FakeProviderState {
     forbid_requests: bool,
     input_token_counts: VecDeque<u64>,
     input_token_count_requests: Vec<LanguageModelRequest>,
+    transcribed: Vec<Vec<u8>>,
 }
 
 struct PendingCompletion {
@@ -84,6 +85,22 @@ impl LanguageModelProvider for FakeLanguageModelProvider {
 
     fn settings_view(&self, _: &mut App) -> Option<crate::ProviderSettingsView> {
         None
+    }
+
+    fn transcribe_wav(
+        &self,
+        model: String,
+        wav: Vec<u8>,
+        _: &App,
+    ) -> BoxFuture<'static, Result<String, LanguageModelCompletionError>> {
+        let mut state = self.state.lock();
+        state.transcribed.push(wav);
+        let result = if state.forbid_requests {
+            Err(anyhow!("requests are forbidden").into())
+        } else {
+            Ok(format!("Transcript {} by {model}", state.transcribed.len()))
+        };
+        async move { result }.boxed()
     }
 }
 

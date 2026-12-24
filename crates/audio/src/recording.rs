@@ -97,7 +97,7 @@ impl Recording {
                  the microphone."
             );
         }
-        encode_wav(&samples)
+        encode_wav(&samples, RECORDING_SAMPLE_RATE)
     }
 }
 
@@ -122,10 +122,11 @@ impl Drop for Recording {
     }
 }
 
-fn encode_wav(samples: &[i16]) -> Result<Vec<u8>> {
+/// Encodes mono samples as a WAV file.
+pub fn encode_wav(samples: &[i16], sample_rate: SampleRate) -> Result<Vec<u8>> {
     const HEADER_LENGTH: u32 = 44;
     const BYTES_PER_SAMPLE: u16 = 2;
-    let sample_rate = RECORDING_SAMPLE_RATE.get();
+    let sample_rate = sample_rate.get();
     let data_length = u32::try_from(samples.len() * usize::from(BYTES_PER_SAMPLE))
         .ok()
         .filter(|length| *length <= u32::MAX - HEADER_LENGTH)
@@ -172,7 +173,8 @@ mod tests {
     #[test]
     fn encoded_recordings_decode_to_the_same_audio() -> Result<()> {
         let samples = [0, 1000, -1000, i16::MAX, i16::MIN];
-        let decoder = rodio::Decoder::new(Cursor::new(encode_wav(&samples)?))?;
+        let decoder =
+            rodio::Decoder::new(Cursor::new(encode_wav(&samples, RECORDING_SAMPLE_RATE)?))?;
         assert_eq!(decoder.channels().get(), 1);
         assert_eq!(decoder.sample_rate(), RECORDING_SAMPLE_RATE);
         let decoded = decoder.collect::<Vec<_>>();

@@ -247,6 +247,10 @@ Open the `https://` address it prints on the other device, then run {#action age
 
 Your computer has to be awake with Zed running. You can only open threads from projects that are open in Zed.
 
+The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.
+
+You can also attach photos and files, up to 32 MB each. On a computer, paste them or drop them onto the page. Photos are scaled down before they are sent. Agents that don't accept images get a link to the file, which Zed saves in your computer's temporary folder.
+
 Without a connection, the page still shows the threads you opened recently, which it keeps on the device. Messages you send wait there and go out once the page is open and connected again. Answers to permission requests never wait: they need a connection.
 
 ## Debugging {#debugging-agents}

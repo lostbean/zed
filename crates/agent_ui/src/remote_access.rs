@@ -3,8 +3,11 @@
 //! Zed only listens on this machine. Something like Tailscale Serve makes it reachable.
 
 mod requests;
+mod uploads;
 
 pub(crate) use requests::Answer;
+pub(crate) use uploads::Attachment;
+use uploads::File;
 
 use crate::{
     CopyRemoteAccessCode,
@@ -28,7 +31,7 @@ use std::{
     sync::Arc,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
-use util::truncate_and_trailoff;
+use util::{ResultExt as _, truncate_and_trailoff};
 use workspace::notifications::{
     NotificationId, show_app_notification, simple_message_notification::MessageNotification,
 };
@@ -40,15 +43,19 @@ const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 const MAX_ENTRIES: usize = 80;
 const MAX_PREVIEW_CHARS: usize = 200;
 const MAX_REMEMBERED_MESSAGES: usize = 500;
+const RECEIVED_MESSAGES_KEY: &str = "agent-remote-received-messages";
 
 const PAGE: &str = include_str!("remote_access/index.html");
 const SCRIPT: &str = include_str!("remote_access/app.js");
+const FILES_SCRIPT: &str = include_str!("remote_access/files.js");
+const VOICE_SCRIPT: &str = include_str!("remote_access/voice.js");
+const RECORDER_SCRIPT: &str = include_str!("remote_access/recorder.js");
 const SERVICE_WORKER: &str = include_str!("remote_access/service-worker.js");
 const MANIFEST: &str = include_str!("remote_access/manifest.json");
 /// Agents can write anything into a thread, so the page may only run its own script and
 /// only talk to Zed.
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
-    style-src 'unsafe-inline'; connect-src 'self'; worker-src 'self'; \
+    style-src 'unsafe-inline'; img-src blob:; connect-src 'self'; worker-src 'self'; \
     manifest-src 'self'; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'none'";
 
@@ -160,6 +167,7 @@ pub(crate) enum Action {
         /// Identifies the message when the page sends it again after getting no answer.
         message_id: String,
         text: String,
+        attachments: Vec<Attachment>,
     },
     AnswerRequest {
         thread_id: String,
@@ -167,6 +175,16 @@ pub(crate) enum Action {
         answer: Answer,
     },
     StopThread(String),
+    UploadPiece {
+        upload_id: String,
+        offset: usize,
+        piece: Vec<u8>,
+    },
+    Transcribe {
+        upload_id: String,
+        size: usize,
+        sample_rate: u32,
+    },
 }
 
 struct Call {
@@ -190,30 +208,44 @@ impl Listener {
         let server = Server::http(("127.0.0.1", port))
             .map_err(|error| anyhow!("couldn't listen on port {port}: {error}"))?;
         let server = Arc::new(server);
+        let access_code: Arc<str> = access_code.into();
         let (sender, receiver) = async_channel::unbounded();
         std::thread::Builder::new()
             .name("RemoteAccess".into())
             .spawn({
                 let server = server.clone();
                 move || {
-                    while let Ok(mut request) = server.recv() {
-                        match route(&mut request, &access_code) {
-                            Route::Page(content, content_type) => {
-                                respond(request, 200, content.into(), content_type)
-                            }
-                            Route::Call(action) => {
-                                if sender.send_blocking(Call { action, request }).is_err() {
-                                    return;
-                                }
-                            }
-                            Route::Error(status, message) => {
-                                respond_error(request, status, message)
-                            }
+                    while let Ok(request) = server.recv() {
+                        if *request.method() == Method::Get {
+                            accept(request, &access_code, &sender);
+                            continue;
+                        }
+                        // The rest of the request can take long to arrive over a bad
+                        // connection, which must not hold up the others.
+                        let access_code = access_code.clone();
+                        let sender = sender.clone();
+                        if let Err(error) = std::thread::Builder::new()
+                            .name("RemoteAccessRequest".into())
+                            .spawn(move || accept(request, &access_code, &sender))
+                        {
+                            log::error!("Failed to handle a remote request: {error}");
                         }
                     }
                 }
             })?;
         Ok((Self { server }, receiver))
+    }
+}
+
+fn accept(mut request: Request, access_code: &str, sender: &async_channel::Sender<Call>) {
+    match route(&mut request, access_code) {
+        Route::Page(content, content_type) => respond(request, 200, content.into(), content_type),
+        Route::Call(action) => {
+            if sender.send_blocking(Call { action, request }).is_err() {
+                log::debug!("Remote access was turned off during a request");
+            }
+        }
+        Route::Error(status, message) => respond_error(request, status, message),
     }
 }
 
@@ -230,6 +262,15 @@ fn route(request: &mut Request, access_code: &str) -> Route {
     match (&method, path) {
         (Method::Get, "/") => return Route::Page(PAGE, "text/html; charset=utf-8"),
         (Method::Get, "/app.js") => return Route::Page(SCRIPT, "text/javascript; charset=utf-8"),
+        (Method::Get, "/files.js") => {
+            return Route::Page(FILES_SCRIPT, "text/javascript; charset=utf-8");
+        }
+        (Method::Get, "/voice.js") => {
+            return Route::Page(VOICE_SCRIPT, "text/javascript; charset=utf-8");
+        }
+        (Method::Get, "/recorder.js") => {
+            return Route::Page(RECORDER_SCRIPT, "text/javascript; charset=utf-8");
+        }
         (Method::Get, "/service-worker.js") => {
             return Route::Page(SERVICE_WORKER, "text/javascript; charset=utf-8");
         }
@@ -263,15 +304,21 @@ fn route(request: &mut Request, access_code: &str) -> Route {
             struct Body {
                 id: String,
                 text: String,
+                #[serde(default)]
+                attachments: Vec<Attachment>,
             }
             match read_body::<Body>(request) {
-                Ok(body) if body.id.is_empty() || body.text.trim().is_empty() => {
+                Ok(body)
+                    if body.id.is_empty()
+                        || body.text.trim().is_empty() && body.attachments.is_empty() =>
+                {
                     Route::Error(400, "The message is empty.")
                 }
                 Ok(body) => Route::Call(Action::SendMessage {
                     thread_id: id.to_string(),
                     message_id: body.id,
                     text: body.text,
+                    attachments: body.attachments,
                 }),
                 Err(error) => error,
             }
@@ -286,11 +333,43 @@ fn route(request: &mut Request, access_code: &str) -> Route {
                 Err(error) => error,
             }
         }
+        (Method::Post, ["api", "uploads", id]) => {
+            let Some(offset) = query
+                .strip_prefix("offset=")
+                .and_then(|offset| offset.parse().ok())
+            else {
+                return Route::Error(400, "Zed doesn't understand this. Reload the page.");
+            };
+            match read_bytes(request) {
+                Ok(piece) => Route::Call(Action::UploadPiece {
+                    upload_id: id.to_string(),
+                    offset,
+                    piece,
+                }),
+                Err(error) => error,
+            }
+        }
+        (Method::Post, ["api", "uploads", id, "transcribe"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                size: usize,
+                sample_rate: u32,
+            }
+            match read_body::<Body>(request) {
+                Ok(body) => Route::Call(Action::Transcribe {
+                    upload_id: id.to_string(),
+                    size: body.size,
+                    sample_rate: body.sample_rate,
+                }),
+                Err(error) => error,
+            }
+        }
         _ => Route::Error(404, "Not found."),
     }
 }
 
-fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T, Route> {
+fn read_bytes(request: &mut Request) -> Result<Vec<u8>, Route> {
+    let expected = request.body_length();
     let mut body = Vec::new();
     if let Err(error) = request
         .as_reader()
@@ -304,6 +383,14 @@ fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T, Route> {
     if body.len() as u64 > MAX_REQUEST_BYTES {
         return Err(Route::Error(413, "This is too long to send."));
     }
+    if expected.is_some_and(|expected| body.len() < expected) {
+        return Err(Route::Error(503, "The request didn't arrive completely."));
+    }
+    Ok(body)
+}
+
+fn read_body<T: DeserializeOwned>(request: &mut Request) -> Result<T, Route> {
+    let body = read_bytes(request)?;
     serde_json::from_slice(&body).map_err(|error| {
         log::debug!("Invalid remote request: {error}");
         Route::Error(400, "Zed doesn't understand this. Reload the page.")
@@ -371,10 +458,20 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             thread_id,
             message_id,
             text,
+            attachments,
         } => {
-            cx.update(|cx| send_message_once(thread_id, message_id, text, cx))
-                .await
-                .map_err(|error| anyhow!("{error}"))?;
+            let sending = cx.update(|cx| {
+                if let Some(sending) = received_messages(cx).get(&message_id) {
+                    return anyhow::Ok(Ok(sending.clone()));
+                }
+                Ok(uploads::files(&attachments, cx)?
+                    .map(|files| send_message_once(thread_id, message_id, text, files, cx)))
+            })?;
+            let sending = match sending {
+                Ok(sending) => sending,
+                Err(missing) => return Ok(serde_json::json!({ "missing": missing })),
+            };
+            sending.await.map_err(|error| anyhow!("{error}"))?;
             Ok(serde_json::json!({}))
         }
         Action::AnswerRequest {
@@ -399,25 +496,103 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             })?;
             Ok(serde_json::json!({}))
         }
+        Action::UploadPiece {
+            upload_id,
+            offset,
+            piece,
+        } => {
+            let received = cx.update(|cx| uploads::add_piece(upload_id, offset, &piece, cx))?;
+            Ok(serde_json::json!({ "received": received }))
+        }
+        Action::Transcribe {
+            upload_id,
+            size,
+            sample_rate,
+        } => match cx.update(|cx| uploads::transcribe(&upload_id, size, sample_rate, cx))? {
+            uploads::Transcript::Incomplete(received) => {
+                Ok(serde_json::json!({ "received": received }))
+            }
+            uploads::Transcript::Text(text) => {
+                let text = text.await.map_err(|error| anyhow!("{error}"))?;
+                Ok(serde_json::json!({ "text": text }))
+            }
+        },
     }
 }
 
 type Sending = Shared<Task<Result<(), Arc<str>>>>;
 
 /// The messages that already arrived, by the ID that the page gave them.
-#[derive(Default)]
 struct ReceivedMessages(IndexMap<String, Sending>);
 
 impl Global for ReceivedMessages {}
 
+fn received_messages(cx: &mut App) -> &mut IndexMap<String, Sending> {
+    if !cx.has_global::<ReceivedMessages>() {
+        // A message may be sent again after Zed restarted.
+        let saved = KeyValueStore::global(cx)
+            .read_kvp(RECEIVED_MESSAGES_KEY)
+            .log_err()
+            .flatten()
+            .and_then(|saved| serde_json::from_str::<Vec<String>>(&saved).log_err())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| (id, Task::ready(Ok(())).shared()))
+            .collect();
+        cx.set_global(ReceivedMessages(saved));
+    }
+    &mut cx.global_mut::<ReceivedMessages>().0
+}
+
+/// Leaves only what was saved, like restarting Zed does.
+#[cfg(test)]
+pub(crate) fn forget_received_messages(cx: &mut App) {
+    cx.remove_global::<ReceivedMessages>();
+}
+
+fn save_received_message(
+    message_id: &str,
+    cx: &mut App,
+) -> impl Future<Output = Result<()>> + use<> {
+    let ids = received_messages(cx)
+        .iter()
+        .filter(|(id, sending)| *id == message_id || matches!(sending.peek(), Some(Ok(()))))
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    let store = KeyValueStore::global(cx);
+    async move {
+        store
+            .write_kvp(RECEIVED_MESSAGES_KEY.into(), serde_json::to_string(&ids)?)
+            .await
+    }
+}
+
 /// The page can't know whether a message arrived when the connection drops before the answer,
 /// so it sends the message again, which must not reach the agent twice.
-fn send_message_once(thread_id: String, message_id: String, text: String, cx: &mut App) -> Sending {
-    if let Some(sending) = cx.default_global::<ReceivedMessages>().0.get(&message_id) {
-        return sending.clone();
-    }
-    let send = find_openable_thread(&thread_id, cx)
-        .map(|thread_id| thread_family::send_user_message(thread_id, text, cx));
+fn send_message_once(
+    thread_id: String,
+    message_id: String,
+    text: String,
+    files: Vec<File>,
+    cx: &mut App,
+) -> Sending {
+    let send = find_openable_thread(&thread_id, cx).map(|thread_id| {
+        let files = uploads::save(files, cx);
+        cx.spawn(async move |cx| {
+            let files = files.await?;
+            let ids = files.iter().map(|file| file.id.clone()).collect::<Vec<_>>();
+            cx.update(|cx| {
+                thread_family::send_user_message(
+                    thread_id,
+                    move |capabilities| uploads::content(text, files, capabilities),
+                    cx,
+                )
+            })
+            .await?;
+            cx.update(|cx| uploads::forget(&ids, cx));
+            anyhow::Ok(())
+        })
+    });
     let sending = cx
         .spawn({
             let message_id = message_id.clone();
@@ -426,19 +601,23 @@ fn send_message_once(thread_id: String, message_id: String, text: String, cx: &m
                     Ok(send) => send.await,
                     Err(error) => Err(error),
                 };
-                result.map_err(|error| {
-                    // The user may want to try the same message again.
-                    cx.update(|cx| {
-                        cx.default_global::<ReceivedMessages>()
-                            .0
-                            .shift_remove(&message_id)
-                    });
-                    error.to_string().into()
-                })
+                match result {
+                    Ok(()) => {
+                        cx.update(|cx| save_received_message(&message_id, cx))
+                            .await
+                            .log_err();
+                        Ok(())
+                    }
+                    Err(error) => {
+                        // The user may want to try the same message again.
+                        cx.update(|cx| received_messages(cx).shift_remove(&message_id));
+                        Err(error.to_string().into())
+                    }
+                }
             }
         })
         .shared();
-    let received = &mut cx.default_global::<ReceivedMessages>().0;
+    let received = received_messages(cx);
     if received.len() >= MAX_REMEMBERED_MESSAGES {
         received.shift_remove_index(0);
     }
@@ -472,6 +651,7 @@ struct Conversation {
     queued: Vec<String>,
     requests: Vec<requests::Request>,
     error: Option<String>,
+    dictation_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -596,6 +776,7 @@ fn read_thread(
         queued,
         requests: requests::pending(view, cx),
         error: view.managed_error(cx),
+        dictation_error: uploads::dictation_error(cx),
     })
 }
 
@@ -661,6 +842,52 @@ mod tests {
     }
 
     #[test]
+    fn test_slow_uploads_do_not_block_other_requests() {
+        let (listener, calls) = Listener::start(0, "secret".into()).expect("listen");
+        let port = listener.server.server_addr().to_ip().expect("ip").port();
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        slow.write_all(
+            b"POST /api/uploads/u?offset=0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+              Authorization: Bearer secret\r\nContent-Length: 2000\r\n\r\n",
+        )
+        .expect("write");
+        slow.write_all(&[7; 1000]).expect("write");
+
+        let page = send(
+            port,
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        assert!(calls.is_empty());
+
+        slow.write_all(&[7; 1000]).expect("write");
+        let call = calls.recv_blocking().expect("a call");
+        assert_eq!(
+            call.action,
+            Action::UploadPiece {
+                upload_id: "u".into(),
+                offset: 0,
+                piece: vec![7; 2000]
+            }
+        );
+
+        let mut cut_off = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        cut_off
+            .write_all(
+                b"POST /api/uploads/u?offset=0 HTTP/1.1\r\nHost: x\r\n\
+                  Authorization: Bearer secret\r\nContent-Length: 2000\r\n\r\nhalf",
+            )
+            .expect("write");
+        cut_off
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shut down");
+        let mut response = String::new();
+        cut_off.read_to_string(&mut response).ok();
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
     fn test_only_requests_with_the_access_code_reach_threads() {
         let (listener, calls) = Listener::start(0, "secret".into()).expect("listen");
         let port = listener.server.server_addr().to_ip().expect("ip").port();
@@ -693,7 +920,8 @@ mod tests {
                 Action::SendMessage {
                     thread_id: "7".into(),
                     message_id: "m1".into(),
-                    text: "hi".into()
+                    text: "hi".into(),
+                    attachments: Vec::new(),
                 }
             );
             respond_json(call.request, Ok(serde_json::json!({ "ok": true })));

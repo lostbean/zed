@@ -1,10 +1,10 @@
 use agent_settings::AgentSettings;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use audio::{AudioSettings, Recording};
 use gpui::{AnyElement, App, Context, IntoElement, Task, Window};
 use language_model::{LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry};
 use settings::Settings as _;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{collections::VecDeque, num::NonZeroU32, sync::Arc, time::Duration};
 use ui::{Tooltip, prelude::*};
 use workspace::notifications::{NotificationId, simple_message_notification::MessageNotification};
 
@@ -80,6 +80,43 @@ impl Transcriber {
             })?;
         Ok(Self { provider, model })
     }
+}
+
+pub(crate) fn unavailable_reason(cx: &App) -> Option<String> {
+    let error = Transcriber::from_settings(cx).err()?;
+    Some(format!("{error:#}"))
+}
+
+/// Transcribes mono 16-bit little-endian samples that another device recorded.
+pub(crate) fn transcribe(samples: Vec<u8>, sample_rate: u32, cx: &mut App) -> Task<Result<String>> {
+    let transcriber = match Transcriber::from_settings(cx) {
+        Ok(transcriber) => transcriber,
+        Err(error) => return Task::ready(Err(error)),
+    };
+    cx.spawn(async move |cx| {
+        let wav = cx
+            .background_spawn(async move {
+                let sample_rate = NonZeroU32::new(sample_rate).context("Invalid sample rate")?;
+                let samples = samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|sample| i16::from_le_bytes(*sample))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    samples.iter().any(|sample| *sample != 0),
+                    "No sound was recorded. Check your microphone."
+                );
+                audio::encode_wav(&samples, sample_rate)
+            })
+            .await?;
+        let transcription = cx.update(|cx| {
+            transcriber
+                .provider
+                .transcribe_wav(transcriber.model, wav, cx)
+        });
+        Ok(transcription.await?.trim().to_string())
+    })
 }
 
 impl ThreadView {
