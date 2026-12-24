@@ -1039,6 +1039,18 @@ impl ConversationView {
         }
     }
 
+    /// How starting the session ended. `None` while that is still going on.
+    pub(crate) fn start_result(&self) -> Option<Result<Entity<ThreadView>>> {
+        match &self.server_state {
+            ServerState::Loading { .. } => None,
+            ServerState::LoadError { error } => Some(Err(anyhow!("{error}"))),
+            ServerState::Connected(connected) if connected.auth_state.is_ok() => {
+                Some(self.root_thread_view().context("it has no session"))
+            }
+            ServerState::Connected(_) => Some(Err(anyhow!("it needs you to sign in"))),
+        }
+    }
+
     pub(crate) fn managed_error(&self, cx: &App) -> Option<String> {
         if let ServerState::LoadError { error } = &self.server_state {
             return Some(error.to_string());
@@ -2469,21 +2481,18 @@ impl ConversationView {
                     && thread.read(cx).uses_reported_activity()
                 {
                     if let Some(active) = self.thread_view(&session_id) {
-                        let error = thread
-                            .read(cx)
-                            .local_execution_error()
-                            .map(|error| ThreadError::from(error.as_ref()))
-                            .unwrap_or_else(|| {
-                                let error = details
-                                    .error
-                                    .as_deref()
-                                    .map(|error| anyhow::Error::new(error.clone()))
-                                    .unwrap_or_else(|| {
-                                        anyhow!("Agent stopped because of an error")
-                                    });
-                                crate::account_usage::record_turn_error(&thread, &error, cx);
-                                ThreadError::from(error)
-                            });
+                        let known_error = thread.read(cx).local_execution_error();
+                        let error = if let Some(error) = known_error {
+                            active.read(cx).describe_turn_error(&error, cx)
+                        } else {
+                            let error = details
+                                .error
+                                .as_deref()
+                                .map(|error| anyhow::Error::new(error.clone()))
+                                .unwrap_or_else(|| anyhow!("Agent stopped because of an error"));
+                            crate::account_usage::record_turn_error(&thread, &error, cx);
+                            active.read(cx).describe_turn_error(&error, cx)
+                        };
                         active.update(cx, |active, cx| {
                             active.message_queue.pause();
                             active.handle_thread_error(error, cx);

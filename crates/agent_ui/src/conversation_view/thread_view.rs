@@ -1,5 +1,7 @@
 use crate::{
     CycleResponseSpeed, DEFAULT_THREAD_TITLE, SelectPermissionGranularity,
+    account_usage::AccountUsageStore,
+    agent_pools,
     conversation_view::thread_search_bar::{ThreadSearchBar, ThreadSearchBarEvent},
     entry_view_state::TERMINAL_CONTENT_TOP_PADDING,
     open_abs_path_at_point, project_path_for_file_link,
@@ -781,6 +783,8 @@ pub struct ThreadView {
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
+    /// Set while the agent panel moves this draft to another account.
+    is_switching_account: bool,
     #[cfg(feature = "audio")]
     pub(crate) dictation: crate::dictation::Dictation,
     pub new_server_version_available: Option<SharedString>,
@@ -1064,6 +1068,9 @@ impl ThreadView {
 
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
+        if let Some(usage_store) = AccountUsageStore::try_global(cx) {
+            subscriptions.push(cx.observe(&usage_store, |_, _, cx| cx.notify()));
+        }
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
                 event,
@@ -1395,6 +1402,7 @@ impl ThreadView {
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
+            is_switching_account: false,
             #[cfg(feature = "audio")]
             dictation: Default::default(),
             new_server_version_available: None,
@@ -2327,7 +2335,95 @@ impl ThreadView {
         false
     }
 
+    fn is_unsent_draft(&self, cx: &App) -> bool {
+        self.parent_session_id.is_none()
+            && self.thread.read(cx).is_draft_thread()
+            && ThreadMetadataStore::try_global(cx).is_none_or(|store| {
+                let store = store.read(cx);
+                store
+                    .entry(self.root_thread_id)
+                    .is_none_or(|metadata| metadata.is_draft())
+            })
+    }
+
+    /// Asks the agent panel to send this draft from another account of its pool, when its own is
+    /// at a limit. Returns whether it did.
+    fn move_to_another_account(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(project) = self.project.upgrade() else {
+            return false;
+        };
+        if !self.is_unsent_draft(cx)
+            || !agent_pools::is_draft_at_limit(self.root_thread_id, &self.agent_id, &project, cx)
+        {
+            return false;
+        }
+        let editor = self.message_editor.read(cx);
+        if editor.is_empty(cx) || matches!(editor.text(cx).trim(), "/login" | "/logout") {
+            return false;
+        }
+
+        // A read-only editor doesn't update the saved draft anymore.
+        let blocks = editor.draft_content_blocks_snapshot(cx);
+        self.thread.update(cx, |thread, cx| {
+            thread.set_draft_prompt(Some(blocks), cx);
+        });
+        self.set_switching_account(true, cx);
+
+        let draft = cx.entity();
+        // The panel reads this view and the one around it, and both can be in an update here.
+        window.defer(cx, move |window, cx| {
+            let thread_id = draft.read(cx).root_thread_id;
+            if let Some(panel) = ThreadFamilies::panel_of(thread_id, cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.switch_draft_account(&draft, window, cx);
+                });
+            } else {
+                draft.update(cx, |draft, cx| {
+                    draft.set_switching_account(false, cx);
+                    draft.handle_thread_error(
+                        anyhow!("This account is at its limit. Nothing was sent."),
+                        cx,
+                    );
+                });
+            }
+        });
+        true
+    }
+
+    pub(crate) fn set_switching_account(&mut self, is_switching: bool, cx: &mut Context<Self>) {
+        self.is_switching_account = is_switching;
+        self.message_editor
+            .update(cx, |editor, cx| editor.set_read_only(is_switching, cx));
+        cx.notify();
+    }
+
+    /// This draft's content for another view of it, with what is known about where it's from.
+    pub(crate) fn initial_content(&self, blocks: Vec<acp_v2::ContentBlock>) -> AgentInitialContent {
+        if self.external_source_prompt_needs_review || self.show_external_source_prompt_warning {
+            AgentInitialContent::FromExternalSource {
+                blocks,
+                needs_review: self.external_source_prompt_needs_review,
+            }
+        } else {
+            AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            }
+        }
+    }
+
+    pub(crate) fn session_options(
+        &self,
+        cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionConfigOptions>> {
+        let connection = self.thread.read(cx).connection().clone();
+        connection.session_config_options(&self.session_id, cx)
+    }
+
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_switching_account {
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2407,6 +2503,10 @@ impl ThreadView {
                 cx.notify();
                 return;
             }
+        }
+
+        if self.move_to_another_account(window, cx) {
+            return;
         }
 
         // A built-in command (e.g. `/compact`): run the bare command without
@@ -2692,6 +2792,7 @@ impl ThreadView {
                     Ok(None) => {}
                     Err(error) => {
                         crate::account_usage::record_turn_error(&this.thread, &error, cx);
+                        let error = this.describe_turn_error(&error, cx);
                         this.handle_thread_error(error, cx)
                     }
                 }
@@ -2711,6 +2812,9 @@ impl ThreadView {
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_switching_account {
+            return;
+        }
         if self.message_editor.read(cx).editor().read(cx).read_only(cx) {
             self.handle_thread_error(
                 anyhow!(
@@ -2725,6 +2829,10 @@ impl ThreadView {
         }
 
         if !self.can_send_external_source_prompt(cx) {
+            return;
+        }
+
+        if self.move_to_another_account(window, cx) {
             return;
         }
 
@@ -2763,6 +2871,32 @@ impl ThreadView {
             .log_err();
         })
         .detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn error_message_for_test(&self) -> Option<String> {
+        self.thread_error.as_ref().map(|error| match error {
+            ThreadError::Other { message, .. } => message.to_string(),
+            other => format!("{other:?}"),
+        })
+    }
+
+    /// Adds how to go on when the thread's account is at its limit.
+    pub(super) fn describe_turn_error(&self, error: &anyhow::Error, cx: &App) -> ThreadError {
+        let mut described = ThreadError::from(error);
+        if let ThreadError::Other { message, .. } = &mut described
+            && let Some(project) = self.project.upgrade()
+            && let Some(way_on) = agent_pools::describe_way_on(
+                self.root_thread_id,
+                &self.agent_id,
+                error,
+                &project,
+                cx,
+            )
+        {
+            *message = format!("{message}\n\n{way_on}").into();
+        }
+        described
     }
 
     pub(crate) fn handle_thread_error(
@@ -14382,6 +14516,24 @@ impl ThreadView {
             )
     }
 
+    fn render_pool_callout(&self, cx: &App) -> Option<Callout> {
+        let title = if self.is_switching_account {
+            "This account is at its limit. Moving the draft to another one…".into()
+        } else if self.is_unsent_draft(cx) {
+            let project = self.project.upgrade()?;
+            agent_pools::describe_blocked_pool(self.root_thread_id, &project, cx)?
+        } else {
+            return None;
+        };
+        Some(
+            Callout::new()
+                .severity(Severity::Warning)
+                .icon(IconName::Warning)
+                .title(title)
+                .border_position(self.callout_border_position()),
+        )
+    }
+
     fn render_multi_root_callout(&self, cx: &mut Context<Self>) -> Option<Callout> {
         if self.multi_root_callout_dismissed {
             return None;
@@ -15233,6 +15385,7 @@ impl Render for ThreadView {
                 |this, version| this.child(self.render_new_version_callout(&version, cx)),
             )
             .children(self.render_token_limit_callout(cx))
+            .children(self.render_pool_callout(cx))
             .children(self.render_request_elicitations(cx))
             .child(self.render_message_editor(window, cx))
     }

@@ -268,6 +268,12 @@ impl ThreadFamilies {
         });
     }
 
+    /// The panel that holds the open thread.
+    pub(crate) fn panel_of(thread_id: ThreadId, cx: &App) -> Option<Entity<AgentPanel>> {
+        let member = cx.try_global::<Self>()?.members.get(&thread_id)?;
+        member.panel.upgrade()
+    }
+
     pub(crate) fn can_open(thread_id: ThreadId, cx: &App) -> bool {
         Self::panel_for(thread_id, cx).is_some()
     }
