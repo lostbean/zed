@@ -16,6 +16,12 @@ use crate::{AgentTool, AvailableAgents, ThreadEnvironment, ToolCallEventStream, 
 /// native Zed subagent, so its `model` must be an exact `models[].id` from the
 /// agent entry where `is_native` is `true`.
 ///
+/// An external agent's `usage` tells how much is left of each limit of its
+/// subscription. A limit with `reached: true` stops new work until `resets_at`.
+/// While `usage.refreshing` is `true`, newer values are being read: call this
+/// again after a few seconds if you need them. Once it is `false`, calling again
+/// soon returns the same values.
+///
 /// Call this before either tool if you need to pick a specific agent or a
 /// non-default model (for example, to use a cheaper model for bulk work). If
 /// you're happy with the user's current defaults, you don't need to call this.

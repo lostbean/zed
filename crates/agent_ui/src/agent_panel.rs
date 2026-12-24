@@ -5257,7 +5257,17 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
 
         let mut agents = vec![agent::available_native_agent(cx)];
 
-        let project = panel.read(cx).project.clone();
+        let (project, connection_store, fs, thread_store) = {
+            let panel = panel.read(cx);
+            (
+                panel.project.clone(),
+                panel.connection_store.clone(),
+                panel.fs.clone(),
+                panel.thread_store.clone(),
+            )
+        };
+        refresh_account_usage(&project, &connection_store, &fs, &thread_store, cx);
+        let usage_store = AccountUsageStore::try_global(cx);
         let agent_server_store = project.read(cx).agent_server_store().clone();
         let store = agent_server_store.read(cx);
         for agent_id in store.external_agents() {
@@ -5271,6 +5281,10 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                 // External agents pick their own models dynamically; we don't
                 // try to enumerate them ahead of time.
                 models: Vec::new(),
+                usage: usage_store.as_ref().and_then(|usage_store| {
+                    let key = AccountKey::new(agent_id.clone(), &project, cx);
+                    usage_store.read(cx).usage_for_agents(&key)
+                }),
             });
         }
 
@@ -7483,6 +7497,44 @@ mod tests {
         cx.simulate_click(zed_agent.center(), Modifiers::default());
         cx.run_until_parked();
         assert!(!panel.read_with(cx, |panel, _| panel.new_thread_menu_handle.is_deployed()));
+    }
+
+    #[gpui::test]
+    async fn test_listed_agents_have_their_usage(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            account_usage::init(cx);
+            install_custom_agent("claude", cx);
+        });
+        cx.run_until_parked();
+        let host = cx.update(|window, _| {
+            AgentPanelSiblingHost::new(panel.downgrade(), window.window_handle())
+        });
+        let list = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| agent::SiblingThreadHost::list_available_agents(&host, cx))
+                .expect("agents")
+                .agents
+        };
+
+        let agents = list(cx);
+        assert!(agents[0].is_native && agents[0].usage.is_none());
+        let unread = agents[1].usage.as_ref().expect("usage");
+        assert!(unread.refreshing && unread.limits.is_empty());
+
+        cx.update(|_, cx| {
+            let key = AccountKey::new(AgentId::new("claude"), &panel.read(cx).project, cx);
+            let snapshot = acp_v2::QuotaStatusResponse::new(vec![acp_v2::QuotaPool::new(
+                "plan",
+                vec![acp_v2::QuotaMeter::new("seven_day").used_percent(44.2)],
+            )]);
+            AccountUsageStore::try_global(cx)
+                .expect("store")
+                .update(cx, |store, cx| store.report_for_test(key, &snapshot, cx));
+        });
+        let agents = list(cx);
+        let usage = agents[1].usage.as_ref().expect("usage");
+        assert_eq!(usage.limits[0].percent_left, Some(55));
     }
 
     #[test]

@@ -124,6 +124,10 @@ See [Poolside's Zed documentation](https://docs.poolside.ai/tools/zed) for more 
 
 Open the [Agent Panel](./agent-panel.md), then use the agent selector or the new-thread menu to start a thread with an installed External Agent.
 
+If an agent reports the limits of your subscription, the new-thread menu shows how much of the weekly limit is left next to the agent's name. Hover over the agent to see every limit, when it resets, and when it was last read. Opening the menu reads limits that are more than five minutes old, which can start agents that aren't running yet. No prompt is sent.
+
+Zed saves the last reading of each week in its local database, together with the email address and organization of the account if the agent reports them.
+
 You can also create keybindings for specific agents with {#action agent::NewExternalAgentThread}.
 
 ## Configuration Boundaries {#configuration-boundaries}

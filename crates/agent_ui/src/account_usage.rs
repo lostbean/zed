@@ -7,8 +7,12 @@ use std::{
 use acp_thread::{AcpThread, AgentConnection, LoadError, ProtocolErrorInfo};
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::Result;
-use chrono::{DateTime, Local, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, Local, SecondsFormat, TimeDelta, TimeZone, Utc};
 use collections::HashMap;
+use db::{
+    sqlez::{connection::Connection, domain::Domain, thread_safe_connection::ThreadSafeConnection},
+    sqlez_macros::sql,
+};
 use futures::{FutureExt as _, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, FutureExt as _, Global, SharedString, Task,
@@ -391,6 +395,45 @@ impl AccountUsage {
         Some(format!("{}% left this week", weekly.percent_left(now)?))
     }
 
+    fn limits_for_agents(&self, now: DateTime<Utc>) -> Vec<agent::AgentUsageLimit> {
+        self.pools
+            .iter()
+            .flat_map(|pool| {
+                // A pool can be used up without saying which of its limits caused that.
+                let without_cause =
+                    pool.is_reached(now) && !pool.limits.iter().any(|limit| limit.is_reached(now));
+                pool.limits.iter().map(move |limit| agent::AgentUsageLimit {
+                    pool_id: pool.pool_id.to_string(),
+                    meter_id: limit.meter_id.to_string(),
+                    label: limit.label.clone(),
+                    percent_left: limit.percent_left(now),
+                    resets_at: limit.resets_at.map(format_timestamp),
+                    reached: without_cause || limit.is_reached(now),
+                    received_at: format_timestamp(limit.received_at),
+                })
+            })
+            .collect()
+    }
+
+    fn weeks(&self) -> Vec<WeekUsage> {
+        self.pools
+            .iter()
+            .flat_map(|pool| {
+                pool.limits
+                    .iter()
+                    .filter(|limit| limit.window == Some(WEEK))
+                    .filter_map(|limit| {
+                        Some(WeekUsage {
+                            pool_id: pool.pool_id.to_string(),
+                            meter_id: limit.meter_id.to_string(),
+                            resets_at: limit.resets_at?,
+                            used_percent: limit.used_percent?,
+                        })
+                    })
+            })
+            .collect()
+    }
+
     fn detail_lines<Zone: TimeZone>(&self, now: DateTime<Utc>, timezone: &Zone) -> Vec<String>
     where
         Zone::Offset: Display,
@@ -429,6 +472,191 @@ impl AccountUsage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct WeekUsage {
+    pool_id: String,
+    meter_id: String,
+    resets_at: DateTime<Utc>,
+    used_percent: f64,
+}
+
+/// The last reading of every week, to tell later how much of each week went unused. A domain of
+/// its own keeps this fork's tables out of the migrations of upstream domains.
+struct AccountUsageDb(ThreadSafeConnection);
+
+impl Domain for AccountUsageDb {
+    const NAME: &str = stringify!(AccountUsageDb);
+
+    const MIGRATIONS: &[&str] = &[sql!(
+        CREATE TABLE account_usage_weeks(
+            agent_id TEXT NOT NULL,
+            remote_identity TEXT NOT NULL,
+            login_number INTEGER NOT NULL,
+            pool_id TEXT NOT NULL,
+            meter_id TEXT NOT NULL,
+            resets_at INTEGER NOT NULL,
+            used_percent REAL NOT NULL,
+            received_at INTEGER NOT NULL,
+            login_email TEXT,
+            login_organization TEXT,
+            PRIMARY KEY (agent_id, remote_identity, login_number, pool_id, meter_id, resets_at)
+        ) STRICT;
+    )];
+}
+
+db::static_connection!(AccountUsageDb, []);
+
+impl AccountUsageDb {
+    fn save_weeks(
+        &self,
+        key: AccountKey,
+        login: Option<Login>,
+        weeks: Vec<WeekUsage>,
+        now: DateTime<Utc>,
+    ) -> impl Future<Output = ()> {
+        self.write(move |connection| {
+            let account = (key.agent_id.0.to_string(), remote_identity_text(&key));
+            for week in weeks {
+                Self::save_week(connection, &account, login.as_ref(), &week, now).log_err();
+            }
+        })
+    }
+
+    fn save_week(
+        connection: &Connection,
+        account: &(String, String),
+        login: Option<&Login>,
+        week: &WeekUsage,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let (agent_id, remote_identity) = account;
+        let latest_login = connection
+            .select_row_bound::<(&str, &str), (i64, Option<String>, Option<String>)>(
+                "SELECT login_number, login_email, login_organization FROM account_usage_weeks \
+                 WHERE agent_id = ? AND remote_identity = ? \
+                 ORDER BY login_number DESC, received_at DESC, rowid DESC LIMIT 1",
+            )?((agent_id, remote_identity))?;
+        let (login_number, login) = match (latest_login, login) {
+            (None, login) => (0, login.cloned()),
+            (Some((number, email, organization)), None) => (
+                number,
+                Some(Login {
+                    email,
+                    organization,
+                }),
+            ),
+            (Some((number, email, organization)), Some(login)) => {
+                let saved = Login {
+                    email,
+                    organization,
+                };
+                if saved.is_replaced_by(login) {
+                    (number + 1, Some(login.clone()))
+                } else {
+                    let organization = login.organization.clone().or(saved.organization);
+                    let email = login.email.clone();
+                    (
+                        number,
+                        Some(Login {
+                            email,
+                            organization,
+                        }),
+                    )
+                }
+            }
+        };
+        let (email, organization) = login
+            .map(|login| (login.email, login.organization))
+            .unwrap_or_default();
+
+        let limit = (
+            agent_id.as_str(),
+            remote_identity.as_str(),
+            login_number,
+            week.pool_id.as_str(),
+            week.meter_id.as_str(),
+        );
+        let saved = connection
+            .select_row_bound::<(&str, &str, i64, &str, &str), (i64, i64, f64)>(
+                "SELECT rowid, resets_at, used_percent FROM account_usage_weeks \
+                 WHERE agent_id = ? AND remote_identity = ? AND login_number = ? \
+                 AND pool_id = ? AND meter_id = ? \
+                 ORDER BY resets_at DESC LIMIT 1",
+            )?(limit)?;
+        let resets_at = week.resets_at.timestamp();
+        let tolerance = RESET_TOLERANCE.num_seconds();
+        let updated = match saved {
+            Some((_, saved_reset, _)) if resets_at < saved_reset - tolerance => return Ok(()),
+            Some((row, saved_reset, saved_percent)) if resets_at <= saved_reset + tolerance => {
+                Some((
+                    row,
+                    resets_at.max(saved_reset),
+                    week.used_percent.max(saved_percent),
+                ))
+            }
+            // The window of an unused limit moves forward with the clock.
+            Some((row, saved_reset, saved_percent))
+                if saved_percent <= 0. && now.timestamp() < saved_reset =>
+            {
+                Some((row, resets_at, week.used_percent))
+            }
+            _ => None,
+        };
+        match updated {
+            Some((row, resets_at, used_percent)) => {
+                connection.exec_bound::<(i64, f64, i64, Option<String>, Option<String>, i64)>(
+                    "UPDATE account_usage_weeks SET resets_at = ?, used_percent = ?, \
+                     received_at = ?, login_email = ?, login_organization = ? WHERE rowid = ?",
+                )?((
+                    resets_at,
+                    used_percent,
+                    now.timestamp(),
+                    email,
+                    organization,
+                    row,
+                ))
+            }
+            None => connection.exec_bound::<(
+                (&str, &str, i64, &str, &str),
+                (i64, f64, i64, Option<String>, Option<String>),
+            )>(
+                "INSERT INTO account_usage_weeks(agent_id, remote_identity, login_number, \
+                 pool_id, meter_id, resets_at, used_percent, received_at, login_email, \
+                 login_organization) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?((
+                limit,
+                (
+                    resets_at,
+                    week.used_percent,
+                    now.timestamp(),
+                    email,
+                    organization,
+                ),
+            )),
+        }
+    }
+}
+
+fn remote_identity_text(key: &AccountKey) -> String {
+    match &key.remote {
+        None => String::new(),
+        Some(RemoteConnectionIdentity::Ssh {
+            host,
+            username,
+            port,
+        }) => serde_json::json!(["ssh", host, username, port]).to_string(),
+        Some(RemoteConnectionIdentity::Wsl { distro_name, user }) => {
+            serde_json::json!(["wsl", distro_name, user]).to_string()
+        }
+        Some(RemoteConnectionIdentity::Docker {
+            container_id,
+            remote_user,
+        }) => serde_json::json!(["docker", container_id, remote_user]).to_string(),
+        #[cfg(any(test, feature = "test-support"))]
+        Some(RemoteConnectionIdentity::Mock { id }) => serde_json::json!(["mock", id]).to_string(),
+    }
+}
+
 struct ObservedConnection {
     connection: Weak<dyn AgentConnection>,
     project: WeakEntity<Project>,
@@ -437,12 +665,19 @@ struct ObservedConnection {
     needs_session: bool,
 }
 
+struct Attempt {
+    ended: Instant,
+    ended_at: DateTime<Utc>,
+}
+
 struct AccountRecord {
     usage: AccountUsage,
     connections: Vec<ObservedConnection>,
     refresh: Option<Task<()>>,
     refresh_again: bool,
-    last_attempt: Option<Instant>,
+    last_attempt: Option<Attempt>,
+    /// `None` until the agent has connected.
+    reports_quota: Option<bool>,
 }
 
 impl AccountRecord {
@@ -453,6 +688,7 @@ impl AccountRecord {
             refresh: None,
             refresh_again: false,
             last_attempt: None,
+            reports_quota: None,
         }
     }
 }
@@ -465,11 +701,14 @@ impl Global for GlobalAccountUsageStore {}
 /// projects, because they draw on the same subscriptions.
 pub struct AccountUsageStore {
     accounts: HashMap<AccountKey, AccountRecord>,
+    history: AccountUsageDb,
 }
 
 pub fn init(cx: &mut App) {
+    let history = AccountUsageDb::global(cx);
     let store = cx.new(|_| AccountUsageStore {
         accounts: HashMap::default(),
+        history,
     });
     cx.set_global(GlobalAccountUsageStore(store));
 }
@@ -482,6 +721,22 @@ impl AccountUsageStore {
 
     pub fn usage(&self, key: &AccountKey) -> Option<&AccountUsage> {
         Some(&self.accounts.get(key)?.usage)
+    }
+
+    /// The usage without the login. `None` when the agent is known not to report usage.
+    pub fn usage_for_agents(&self, key: &AccountKey) -> Option<agent::AgentUsage> {
+        let record = self.accounts.get(key)?;
+        if record.reports_quota == Some(false) {
+            return None;
+        }
+        Some(agent::AgentUsage {
+            limits: record.usage.limits_for_agents(Utc::now()),
+            refreshing: record.refresh.is_some(),
+            last_attempt_at: record
+                .last_attempt
+                .as_ref()
+                .map(|attempt| format_timestamp(attempt.ended_at)),
+        })
     }
 
     #[cfg(test)]
@@ -505,14 +760,16 @@ impl AccountUsageStore {
         connection: &Rc<dyn AgentConnection>,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut quota) = connection.quota_status() else {
-            return;
-        };
-        let mut login = connection.auth_status();
         let record = self
             .accounts
             .entry(key.clone())
             .or_insert_with(AccountRecord::new);
+        let quota = connection.quota_status();
+        record.reports_quota = Some(quota.is_some());
+        let Some(mut quota) = quota else {
+            return;
+        };
+        let mut login = connection.auth_status();
         record
             .connections
             .retain(|observed| observed.connection.strong_count() > 0);
@@ -583,7 +840,21 @@ impl AccountUsageStore {
         };
         let account_changed = login.is_some_and(|login| record.usage.observe_login(login));
         if let Some(snapshot) = snapshot {
-            record.usage.merge(snapshot, Utc::now());
+            let now = Utc::now();
+            let before = record.usage.weeks();
+            record.usage.merge(snapshot, now);
+            let mut changed = record.usage.weeks();
+            changed.retain(|week| !before.contains(week));
+            if !changed.is_empty() {
+                // The write is queued by the call, which keeps the writes in order. The future
+                // only tells when it ended.
+                drop(self.history.save_weeks(
+                    key.clone(),
+                    record.usage.login.clone(),
+                    changed,
+                    now,
+                ));
+            }
         }
         if account_changed {
             if record.refresh.is_some() {
@@ -646,7 +917,8 @@ impl AccountUsageStore {
             record.refresh.is_none()
                 && record
                     .last_attempt
-                    .is_none_or(|attempt| now.duration_since(attempt) > REFRESH_INTERVAL)
+                    .as_ref()
+                    .is_none_or(|attempt| now.duration_since(attempt.ended) > REFRESH_INTERVAL)
         })
     }
 
@@ -753,7 +1025,10 @@ impl AccountUsageStore {
             return;
         };
         record.refresh = None;
-        record.last_attempt = Some(now);
+        record.last_attempt = Some(Attempt {
+            ended: now,
+            ended_at: Utc::now(),
+        });
         if std::mem::take(&mut record.refresh_again) {
             self.refresh_connected_account(key, cx);
         }
@@ -826,6 +1101,10 @@ fn format_age(age: TimeDelta) -> String {
     } else {
         format!("{} d ago", minutes / (24 * 60))
     }
+}
+
+fn format_timestamp(timestamp: DateTime<Utc>) -> String {
+    timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 fn parse_timestamp(timestamp: &str) -> Option<DateTime<Utc>> {
@@ -1523,5 +1802,190 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(refresh(&store, &project, Ok(connection), cx), 0);
         assert_eq!(used(&store, &key(None), cx), Some(40.));
+    }
+
+    #[test]
+    fn agents_see_limits_without_the_login() {
+        let mut usage = usage(&[plan(weekly(44.2, FRIDAY))]);
+        usage.observe_login(&signed_in(&[(Some("a@example.com"), None)]));
+        let limit = agent::AgentUsageLimit {
+            pool_id: "plan".into(),
+            meter_id: "seven_day".into(),
+            label: Some("Weekly limit".into()),
+            percent_left: Some(55),
+            resets_at: Some(FRIDAY.into()),
+            reached: false,
+            received_at: "2026-12-24T12:00:00Z".into(),
+        };
+        assert_eq!(usage.limits_for_agents(now()), std::slice::from_ref(&limit));
+        assert_eq!(
+            usage.limits_for_agents(time(FRIDAY)),
+            [agent::AgentUsageLimit {
+                percent_left: None,
+                ..limit.clone()
+            }]
+        );
+        usage.pools[0].state = Some(QuotaPoolState::Exhausted);
+        assert_eq!(
+            usage.limits_for_agents(now()),
+            [agent::AgentUsageLimit {
+                reached: true,
+                ..limit
+            }]
+        );
+    }
+
+    #[gpui::test]
+    async fn agents_see_whether_usage_is_being_read(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        agent.sign_in("a@example.com");
+        cx.run_until_parked();
+        let seen = |cx: &mut TestAppContext| {
+            store.read_with(cx, |store, _| store.usage_for_agents(&key(None)))
+        };
+
+        let before = seen(cx).expect("usage");
+        assert!(before.limits.is_empty() && !before.refreshing);
+        assert_eq!(before.last_attempt_at, None);
+        refresh(&store, &project, Ok(connection), cx);
+        assert!(seen(cx).expect("usage").refreshing);
+        cx.run_until_parked();
+        let after = seen(cx).expect("usage");
+        assert!(!after.refreshing && after.last_attempt_at.is_some());
+        assert_eq!(after.limits.len(), 1);
+        let output = serde_json::to_string(&after).expect("output");
+        assert!(!output.contains("example.com"), "{output}");
+
+        let unsupported: Rc<dyn AgentConnection> = Rc::new(StubAgentConnection::new());
+        store.update(cx, |store, cx| {
+            store.observe_connection(key(Some(1)), &project, &unsupported, cx);
+            assert_eq!(store.usage_for_agents(&key(Some(1))), None);
+        });
+    }
+
+    fn login(email: &str) -> Option<Login> {
+        Some(Login {
+            email: Some(email.into()),
+            organization: None,
+        })
+    }
+
+    async fn save(
+        history: &AccountUsageDb,
+        login: Option<Login>,
+        used_percent: f64,
+        resets_at: &str,
+        now: &str,
+    ) {
+        let week = WeekUsage {
+            pool_id: "plan".into(),
+            meter_id: "seven_day".into(),
+            resets_at: time(resets_at),
+            used_percent,
+        };
+        history
+            .save_weeks(key(None), login, vec![week], time(now))
+            .await;
+    }
+
+    fn saved_weeks(history: &AccountUsageDb) -> Vec<(i64, String, f64)> {
+        history
+            .select::<(i64, i64, f64)>(
+                "SELECT login_number, resets_at, used_percent FROM account_usage_weeks \
+                 ORDER BY login_number, resets_at",
+            )
+            .expect("statement")()
+        .expect("rows")
+        .into_iter()
+        .map(|(number, resets_at, used_percent)| {
+            let resets_at = DateTime::from_timestamp(resets_at, 0).expect("time");
+            (number, format_timestamp(resets_at), used_percent)
+        })
+        .collect()
+    }
+
+    const NOW: &str = "2026-12-24T12:00:00Z";
+
+    #[gpui::test]
+    async fn a_week_has_one_row_with_its_last_usage() {
+        let history = AccountUsageDb::open_test_db("account_usage_one_row").await;
+        save(&history, None, 40., FRIDAY, NOW).await;
+        save(&history, None, 45., "2026-12-25T22:03:00Z", NOW).await;
+        save(&history, None, 44., FRIDAY, NOW).await;
+        let first_week = (0, "2026-12-25T22:03:00Z".to_string(), 45.);
+        assert_eq!(saved_weeks(&history), std::slice::from_ref(&first_week));
+
+        // A provider can also reset a limit early, which starts a new week.
+        save(&history, None, 1., NEXT_FRIDAY, NOW).await;
+        save(&history, None, 46., FRIDAY, NOW).await;
+        assert_eq!(
+            saved_weeks(&history),
+            [first_week, (0, NEXT_FRIDAY.to_string(), 1.)]
+        );
+    }
+
+    #[gpui::test]
+    async fn an_unused_window_moves_without_new_rows() {
+        let history = AccountUsageDb::open_test_db("account_usage_unused").await;
+        save(&history, None, 0., "2026-12-31T12:00:00Z", NOW).await;
+        save(
+            &history,
+            None,
+            0.,
+            "2026-12-31T13:00:00Z",
+            "2026-12-24T13:00:00Z",
+        )
+        .await;
+        save(
+            &history,
+            None,
+            2.,
+            "2026-12-31T14:00:00Z",
+            "2026-12-24T14:00:00Z",
+        )
+        .await;
+        assert_eq!(
+            saved_weeks(&history),
+            [(0, "2026-12-31T14:00:00Z".to_string(), 2.)]
+        );
+
+        // A week that ended unused stays.
+        let history = AccountUsageDb::open_test_db("account_usage_ended_unused").await;
+        save(&history, None, 0., FRIDAY, NOW).await;
+        save(&history, None, 0., NEXT_FRIDAY, "2026-12-26T12:00:00Z").await;
+        assert_eq!(saved_weeks(&history).len(), 2);
+    }
+
+    #[gpui::test]
+    async fn another_login_gets_its_own_rows() {
+        let history = AccountUsageDb::open_test_db("account_usage_logins").await;
+        save(&history, login("a@example.com"), 40., NEXT_FRIDAY, NOW).await;
+        save(&history, None, 41., NEXT_FRIDAY, NOW).await;
+        save(&history, login("b@example.com"), 5., FRIDAY, NOW).await;
+        save(&history, login("b@example.com"), 6., FRIDAY, NOW).await;
+        save(&history, login("a@example.com"), 42., NEXT_FRIDAY, NOW).await;
+        assert_eq!(
+            saved_weeks(&history),
+            [
+                (0, NEXT_FRIDAY.to_string(), 41.),
+                (1, FRIDAY.to_string(), 6.),
+                (2, NEXT_FRIDAY.to_string(), 42.),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn reports_are_saved(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        let (_store, agent, _connection) = observe(key(None), &project, cx);
+        let resets_at = format_timestamp(Utc::now() + TimeDelta::days(3));
+        agent.report(plan(weekly(40., &resets_at)));
+        cx.run_until_parked();
+        agent.report(plan(weekly(42., &resets_at)));
+        cx.run_until_parked();
+        let history = cx.read(AccountUsageDb::global);
+        assert_eq!(saved_weeks(&history), [(0, resets_at, 42.)]);
     }
 }
