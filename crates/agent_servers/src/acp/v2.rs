@@ -1,4 +1,5 @@
 use super::auth_status::ConnectionAuthStatus;
+use super::quota_status::ConnectionQuotaStatus;
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions,
     ContextServerConfiguration, ForegroundWork, PendingSessionUpdates, ReadOnlyConfigOptions,
@@ -201,6 +202,7 @@ pub struct AcpV2Connection {
     initialize_request: acp::InitializeRequest,
     initialize_response: acp::InitializeResponse,
     auth_status: Option<Rc<ConnectionAuthStatus>>,
+    quota_status: Option<Rc<ConnectionQuotaStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     request_elicitations: Entity<ElicitationStore>,
     debug_log: AcpDebugLog,
@@ -342,8 +344,10 @@ impl AcpV2Connection {
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         let pending_session_updates = Rc::new(RefCell::new(PendingSessionUpdates::default()));
         let auth_status = ConnectionAuthStatus::new();
+        let quota_status = ConnectionQuotaStatus::new();
         let context = ClientContext {
             auth_status: Rc::downgrade(&auth_status),
+            quota_status: Rc::downgrade(&quota_status),
             sessions: sessions.clone(),
             pending_session_updates: Some(pending_session_updates.clone()),
             session_list: Rc::new(RefCell::new(None)),
@@ -457,12 +461,18 @@ impl AcpV2Connection {
             .as_ref()
             .is_some_and(|auth| auth.status.is_some())
             .then_some(auth_status);
+        let quota_status = initialize_response
+            .capabilities
+            .quota
+            .is_some()
+            .then_some(quota_status);
         let result = Self {
             id,
             connection,
             initialize_request,
             initialize_response,
             auth_status,
+            quota_status,
             agent_server_store,
             request_elicitations,
             debug_log,
@@ -1859,6 +1869,21 @@ impl AgentConnection for AcpV2Connection {
                 .block_task();
             status.query(async move { request.await.ok() }, cx);
         }
+    }
+
+    fn quota_status(&self) -> Option<watch::Receiver<Option<acp::QuotaStatusResponse>>> {
+        Some(self.quota_status.as_ref()?.receiver())
+    }
+
+    fn refresh_quota_status(&self, cx: &App) -> Task<Result<acp::QuotaStatusResponse>> {
+        let Some(status) = &self.quota_status else {
+            return Task::ready(Err(anyhow!("Agent does not report quota")));
+        };
+        let request = self
+            .connection
+            .send_request(acp::QuotaStatusRequest::new())
+            .block_task();
+        status.query(async move { request.await.map_err(map_acp_error) }, cx)
     }
 
     fn terminal_auth_task(

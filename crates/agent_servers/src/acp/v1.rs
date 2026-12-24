@@ -1,6 +1,9 @@
 use super::auth_status::{
     ConnectionAuthStatus, from_v1 as auth_status_from_v1, update_v1 as handle_auth_status_update,
 };
+use super::quota_status::{
+    ConnectionQuotaStatus, from_v1 as quota_status_from_v1, update_v1 as handle_quota_status_update,
+};
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
     ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
@@ -84,6 +87,7 @@ pub struct AcpConnection {
     pending_sessions: RefCell<HashMap<acp_v2::SessionId, PendingAcpSession>>,
     auth_methods: Vec<acp_v2::AuthMethod>,
     auth_status: Option<Rc<ConnectionAuthStatus>>,
+    quota_status: Option<Rc<ConnectionQuotaStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
     /// Whether Zed advertised the subagents capability on this connection.
@@ -510,6 +514,10 @@ fn client_builder(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_notification(
+            on_notification!(handle_quota_status_update),
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
             on_notification!(handle_session_notification),
             agent_client_protocol::on_receive_notification!(),
         )
@@ -616,8 +624,10 @@ impl AcpConnection {
 
         let accepts_subagent_updates = client_capabilities.subagents.is_some();
         let auth_status = ConnectionAuthStatus::new();
+        let quota_status = ConnectionQuotaStatus::new();
         let dispatch_context = ClientContext {
             auth_status: Rc::downgrade(&auth_status),
+            quota_status: Rc::downgrade(&quota_status),
             sessions: sessions.clone(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
@@ -765,10 +775,16 @@ impl AcpConnection {
             .status
             .is_some()
             .then_some(auth_status);
+        let quota_status = response
+            .agent_capabilities
+            .quota
+            .is_some()
+            .then_some(quota_status);
         let result = Self {
             id: agent_id,
             auth_methods,
             auth_status,
+            quota_status,
             agent_server_store,
             connection,
             telemetry_id,
@@ -824,6 +840,7 @@ impl AcpConnection {
             pending_sessions: RefCell::new(HashMap::default()),
             auth_methods: vec![],
             auth_status: None,
+            quota_status: None,
             agent_server_store,
             agent_capabilities,
             accepts_subagent_updates,
@@ -1772,6 +1789,27 @@ impl AgentConnection for AcpConnection {
         }
     }
 
+    fn quota_status(&self) -> Option<watch::Receiver<Option<acp_v2::QuotaStatusResponse>>> {
+        Some(self.quota_status.as_ref()?.receiver())
+    }
+
+    fn refresh_quota_status(&self, cx: &App) -> Task<Result<acp_v2::QuotaStatusResponse>> {
+        let Some(status) = &self.quota_status else {
+            return Task::ready(Err(anyhow!("Agent does not report quota")));
+        };
+        let request = self
+            .connection
+            .send_request(acp::QuotaStatusRequest::new())
+            .block_task();
+        status.query(
+            async move {
+                let response = request.await.map_err(map_acp_error)?;
+                Ok(quota_status_from_v1(response.pools))
+            },
+            cx,
+        )
+    }
+
     fn terminal_auth_task(
         &self,
         method_id: &acp_v2::AuthMethodId,
@@ -2518,6 +2556,7 @@ pub mod test_support {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let dispatch_context = ClientContext {
             auth_status: Default::default(),
+            quota_status: Default::default(),
             sessions: sessions.clone(),
             session_list: client_session_list.clone(),
             request_elicitations: request_elicitations.clone(),
@@ -8326,6 +8365,7 @@ exit 7
             pending_session_updates: None,
             accepts_subagent_updates,
             auth_status: Default::default(),
+            quota_status: Default::default(),
         };
         // `TestAppContext::spawn` hands out an `AsyncApp` by value, whereas the
         // production path uses `Context::spawn` which hands out `&mut AsyncApp`.
@@ -8709,6 +8749,7 @@ exit 7
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: store.clone(),
             auth_status: Default::default(),
+            quota_status: Default::default(),
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,
@@ -8862,6 +8903,7 @@ exit 7
         );
         let context_for = |accepts_subagent_updates, cx: &mut gpui::TestAppContext| ClientContext {
             auth_status: Default::default(),
+            quota_status: Default::default(),
             sessions: sessions.clone(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
@@ -9093,6 +9135,7 @@ exit 7
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: cx.new(|_| ElicitationStore::default()),
             auth_status: Default::default(),
+            quota_status: Default::default(),
             active_request_scopes: None,
             pending_session_updates: None,
             accepts_subagent_updates: false,

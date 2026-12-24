@@ -1,5 +1,6 @@
 mod auth_status;
 mod debug_log;
+mod quota_status;
 mod runtime;
 mod session_updates;
 mod terminal_updates;
@@ -266,6 +267,7 @@ where
 /// Holds state needed by foreground work dispatched from background handler closures.
 struct ClientContext {
     auth_status: std::rc::Weak<auth_status::ConnectionAuthStatus>,
+    quota_status: std::rc::Weak<quota_status::ConnectionQuotaStatus>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
     pending_session_updates: Option<Rc<RefCell<PendingSessionUpdates>>>,
     session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>>,
@@ -680,6 +682,16 @@ fn with_v2_client_ingress<Handler: HandleDispatchFrom<Agent>>(
                 let dispatch_sender = dispatch_sender.clone();
                 async move |update: acp_v2::AuthStatusUpdateNotification, _connection| {
                     enqueue_notification(&dispatch_sender, update, auth_status::update_v2);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_notification(
+            {
+                let dispatch_sender = dispatch_sender.clone();
+                async move |update: acp_v2::QuotaStatusUpdateNotification, _connection| {
+                    enqueue_notification(&dispatch_sender, update, quota_status::update_v2);
                     Ok(())
                 }
             },
