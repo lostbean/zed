@@ -375,7 +375,7 @@ impl AgentConnectionStore {
                     if let Some(usage) = AccountUsageStore::try_global(cx) {
                         let key = AccountKey::new(connection.agent_id(), &this.project, cx);
                         usage.update(cx, |usage, cx| {
-                            usage.observe_connection(key, &connection, cx)
+                            usage.observe_connection(key, &this.project, &connection, cx)
                         });
                     }
                     true

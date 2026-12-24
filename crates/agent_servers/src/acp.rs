@@ -1243,6 +1243,17 @@ fn handle_elicitation<P: Protocol>(
             .detach();
         }
         acp_v2::ElicitationScope::Request(scope) => {
+            if ctx
+                .quota_status
+                .upgrade()
+                .is_some_and(|status| status.refuses_questions_from(&scope.request_id))
+            {
+                return respond_err(
+                    responder,
+                    agent_client_protocol::Error::invalid_params()
+                        .data("Nobody can answer questions about a temporary session"),
+                );
+            }
             if let Some(scopes) = &ctx.active_request_scopes
                 && !scopes.borrow().contains(&scope.request_id)
             {

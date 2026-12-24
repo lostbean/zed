@@ -2,7 +2,8 @@ use super::auth_status::{
     ConnectionAuthStatus, from_v1 as auth_status_from_v1, update_v1 as handle_auth_status_update,
 };
 use super::quota_status::{
-    ConnectionQuotaStatus, from_v1 as quota_status_from_v1, update_v1 as handle_quota_status_update,
+    ConnectionQuotaStatus, from_v1 as quota_status_from_v1, read_in_temporary_session,
+    update_v1 as handle_quota_status_update,
 };
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
@@ -1808,6 +1809,56 @@ impl AgentConnection for AcpConnection {
             },
             cx,
         )
+    }
+
+    fn has_open_session(&self) -> bool {
+        !self.sessions.borrow().is_empty() || !self.pending_sessions.borrow().is_empty()
+    }
+
+    fn read_quota_in_temporary_session(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        cx: &mut App,
+    ) -> Task<Result<acp_v2::QuotaStatusResponse>> {
+        let Some(status) = &self.quota_status else {
+            return Task::ready(Err(anyhow!("Agent does not report quota")));
+        };
+        if self.agent_capabilities.session_capabilities.close.is_none() {
+            return Task::ready(Err(anyhow!("Agent cannot close a temporary session")));
+        }
+        let work_dirs = project.read(cx).default_path_list(cx);
+        let directories = match self.session_directories_from_work_dirs(&work_dirs) {
+            Ok(directories) => directories,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let request = self
+            .connection
+            .prepare_request(directories.into_new_session_request(Vec::new()));
+        match request.id() {
+            acp::RequestId::Number(id) => {
+                status.refuse_questions_from(acp_v2::RequestId::Number(*id))
+            }
+            acp::RequestId::Str(id) => {
+                status.refuse_questions_from(acp_v2::RequestId::Str(id.clone()))
+            }
+            acp::RequestId::Null => {}
+        }
+        let connection = self.connection.clone();
+        let close = move |response: acp::NewSessionResponse| {
+            connection
+                .prepare_request(acp::CloseSessionRequest::new(response.session_id))
+                .on_receiving_result(async move |result| {
+                    result.log_err();
+                    Ok(())
+                })
+                .log_err();
+        };
+        cx.spawn(async move |cx| {
+            read_in_temporary_session(request, close, || {
+                cx.update(|cx| self.refresh_quota_status(cx))
+            })
+            .await
+        })
     }
 
     fn terminal_auth_task(

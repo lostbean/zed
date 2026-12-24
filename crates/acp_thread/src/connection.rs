@@ -260,6 +260,23 @@ pub trait AgentConnection {
         )))
     }
 
+    /// Whether the agent has a session that this connection opened and hasn't closed.
+    fn has_open_session(&self) -> bool {
+        false
+    }
+
+    /// Reads the usage limits of agents that only know them while a session is open. The
+    /// session gets no prompt and no MCP servers, isn't a thread, and is always closed again.
+    fn read_quota_in_temporary_session(
+        self: Rc<Self>,
+        _project: Entity<Project>,
+        _cx: &mut App,
+    ) -> Task<Result<acp_v2::QuotaStatusResponse>> {
+        Task::ready(Err(anyhow::Error::msg(
+            "Reading usage limits in a temporary session is not supported",
+        )))
+    }
+
     fn terminal_auth_task(
         &self,
         _method: &acp_v2::AuthMethodId,

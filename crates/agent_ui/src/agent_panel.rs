@@ -5284,6 +5284,31 @@ impl Focusable for AgentPanel {
     }
 }
 
+fn refresh_account_usage(
+    project: &Entity<Project>,
+    connection_store: &Entity<AgentConnectionStore>,
+    fs: &Arc<dyn Fs>,
+    thread_store: &Entity<ThreadStore>,
+    cx: &mut App,
+) {
+    let Some(usage_store) = AccountUsageStore::try_global(cx) else {
+        return;
+    };
+    usage_store.update(cx, |usage_store, cx| {
+        usage_store.refresh_project(
+            project,
+            |agent_id, cx| {
+                let agent = Agent::Custom { id: agent_id };
+                let server = agent.server(fs.clone(), thread_store.clone());
+                let entry = connection_store
+                    .update(cx, |store, cx| store.request_connection(agent, server, cx));
+                entry.read(cx).wait_for_connection()
+            },
+            cx,
+        );
+    });
+}
+
 fn agent_panel_dock_position(cx: &App) -> DockPosition {
     AgentSettings::get_global(cx).dock.into()
 }
@@ -6256,8 +6281,12 @@ impl AgentPanel {
             let focus_handle = focus_handle.clone();
             let agent_server_store = agent_server_store;
             let project = self.project.clone();
+            let connection_store = self.connection_store.clone();
+            let fs = self.fs.clone();
+            let thread_store = self.thread_store.clone();
 
             Rc::new(move |window, cx| {
+                refresh_account_usage(&project, &connection_store, &fs, &thread_store, cx);
                 let focus_handle = focus_handle.clone();
                 let workspace = workspace.clone();
                 let agent_server_store = agent_server_store.clone();
