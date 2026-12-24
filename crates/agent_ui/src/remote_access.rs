@@ -24,7 +24,7 @@ use crate::{
     thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadata, ThreadMetadataStore},
 };
-use agent::ManagedThreadStatus;
+use agent::{ManagedThread, ManagedThreadStatus};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -957,12 +957,28 @@ struct ThreadSummary {
     preview: Option<String>,
     /// False when only the user can open the thread's project.
     can_open: bool,
+    /// The thread that this one was created from.
+    creator: Option<String>,
+    is_side_chat: bool,
+}
+
+/// A thread that created another one, or was created by it.
+#[derive(Debug, Serialize)]
+struct RelatedThread {
+    id: String,
+    title: String,
+    agent: String,
+    status: ManagedThreadStatus,
+    can_open: bool,
+    is_side_chat: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct Conversation {
     #[serde(flatten)]
     thread: ThreadSummary,
+    created_from: Option<RelatedThread>,
+    sub_threads: Vec<RelatedThread>,
     /// The entries to show, in order.
     order: Vec<usize>,
     /// Those of the entries that the page doesn't have yet.
@@ -1003,14 +1019,12 @@ fn list_threads(cx: &App) -> Vec<ThreadSummary> {
 }
 
 fn summarize(metadata: &ThreadMetadata, cx: &App) -> ThreadSummary {
+    let store = ThreadMetadataStore::global(cx).read(cx);
     let view = thread_family::open_view(metadata.thread_id, cx);
     let view = view.as_ref().map(|view| view.read(cx));
     ThreadSummary {
         id: metadata.thread_id.to_key_string(),
-        title: ThreadMetadataStore::global(cx)
-            .read(cx)
-            .display_title(metadata)
-            .to_string(),
+        title: store.display_title(metadata).to_string(),
         agent: metadata.agent_id.to_string(),
         project: projects::name(metadata.main_worktree_paths().paths()),
         status: match view {
@@ -1027,6 +1041,29 @@ fn summarize(metadata: &ThreadMetadata, cx: &App) -> ThreadSummary {
         can_open: view.is_some()
             || ThreadFamilies::can_open(metadata.thread_id, cx)
             || projects::can_open(metadata),
+        creator: store
+            .creator(metadata.thread_id)
+            .map(|creator| creator.thread_id.to_key_string()),
+        is_side_chat: ThreadFamilies::is_side_chat(metadata.thread_id, cx),
+    }
+}
+
+fn relate(thread_id: ThreadId, thread: ManagedThread, cx: &App) -> RelatedThread {
+    // A thread that was just created isn't saved yet, and an archived one can't be read.
+    let summary = ThreadMetadataStore::global(cx)
+        .read(cx)
+        .entry(thread_id)
+        .filter(|metadata| !metadata.archived)
+        .map(|metadata| summarize(metadata, cx));
+    RelatedThread {
+        id: thread.thread_id,
+        title: thread.title.to_string(),
+        agent: thread.agent_id,
+        status: summary
+            .as_ref()
+            .map_or(thread.status, |summary| summary.status),
+        can_open: summary.is_some_and(|summary| summary.can_open),
+        is_side_chat: ThreadFamilies::is_side_chat(thread_id, cx),
     }
 }
 
@@ -1076,6 +1113,12 @@ fn read_thread(
         .unwrap_or_default();
     Ok(Conversation {
         thread: summarize(metadata, cx),
+        created_from: ThreadFamilies::creator_of(thread_id, cx)
+            .map(|(thread_id, thread)| relate(thread_id, thread, cx)),
+        sub_threads: ThreadFamilies::created_by(thread_id, cx)
+            .into_iter()
+            .map(|(thread_id, thread)| relate(thread_id, thread, cx))
+            .collect(),
         order,
         changed,
         has_earlier_entries,

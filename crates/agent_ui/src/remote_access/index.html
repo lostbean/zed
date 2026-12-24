@@ -86,6 +86,20 @@
       }
       .projects button[aria-pressed="true"] { background: var(--text); color: var(--background); }
 
+      #family { border-top: 1px solid var(--line); font-size: 0.875rem; }
+      #family summary { padding: 0 1rem; color: var(--muted); }
+      #sub-threads { max-height: 45dvh; overflow-y: auto; overscroll-behavior: contain; }
+      .related { display: flex; align-items: center; gap: 0.5rem; width: 100%; min-height: 2.75rem; padding: 0.25rem 1rem; text-align: left; }
+      #sub-threads .related { border-top: 1px solid var(--line); }
+      .related:active { background: var(--raised); }
+      .related svg { flex: none; width: 1rem; height: 1rem; color: var(--muted); }
+      .related .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .related .status, #family summary .status { flex: none; margin: 0; }
+      #family summary { gap: 0.5rem; }
+      #family summary::-webkit-details-marker { display: none; }
+      #family summary::after { content: ""; flex: none; width: 0.375rem; height: 0.375rem; margin: -0.25rem 0.25rem 0 auto; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+      #sub-threads-list[open] > summary::after { margin-top: 0.125rem; transform: rotate(-135deg); }
+
       #feed { padding-bottom: env(safe-area-inset-bottom); }
       .post { display: block; width: 100%; padding: 0.875rem 1rem; border-bottom: 1px solid var(--line); text-align: left; }
       .post:active { background: var(--raised); }
@@ -105,6 +119,16 @@
         font-size: 0.9375rem;
         overflow-wrap: anywhere;
       }
+      /* Sub-threads hang below the thread that created them, like replies. */
+      .family { position: relative; padding-bottom: 0.5rem; border-bottom: 1px solid var(--line); }
+      .family .post { border-bottom: 0; }
+      .family > .post:first-child { padding-bottom: 0.5rem; }
+      .post.nested { position: relative; padding: 0.4375rem 1rem 0.4375rem calc(1rem + var(--depth) * 1rem); }
+      .post.nested::before { content: ""; position: absolute; inset: 0 auto 0 1.25rem; width: calc(var(--depth) * 1rem - 0.875rem); background: repeating-linear-gradient(to right, var(--line) 0 2px, transparent 2px 1rem); }
+      .post.nested h2 { margin: 0; font-size: 0.9375rem; }
+      .post.nested .meta { flex-wrap: wrap; margin-top: 0.125rem; }
+      .post.nested .status { margin: 0; }
+      .more-threads { min-height: 2.75rem; padding: 0 1rem 0 2rem; color: var(--accent); font-size: 0.875rem; font-weight: 600; }
       .status { margin: 0.375rem 0 0; font-size: 0.8125rem; font-weight: 600; color: var(--muted); }
       .status.running { color: var(--good); }
       .status.waiting_for_input { color: var(--attention); }
@@ -336,6 +360,13 @@
           <button id="open-alerts" class="icon open-alerts" aria-label="Notifications" aria-haspopup="dialog" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 10a6 6 0 0 1 12 0c0 5 2 6 2 7H4c0-1 2-2 2-7zM10 20.5a2.2 2.2 0 0 0 4 0" /></svg></button>
           <button id="new-thread" class="icon new-thread" aria-label="New thread" data-live disabled hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button>
         </div>
+        <nav id="family" aria-label="Related threads" hidden>
+          <div id="created-from"></div>
+          <details id="sub-threads-list">
+            <summary></summary>
+            <div id="sub-threads"></div>
+          </details>
+        </nav>
         <p id="notice" class="notice" role="status" hidden></p>
       </div>
     </header>

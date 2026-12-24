@@ -249,6 +249,8 @@ Thinking and the details of tool calls, such as edits and command output, load w
 
 The plus button starts a thread with the agent you choose, in a project that is open in Zed, a recent one, or any other folder on your computer. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
 
+Threads that an agent created, and side chats, are listed below the thread they came from. While you read a thread, the bar at the top opens its sub-threads, or the thread it came from.
+
 Tap the name of a thread to see how full its context window is, what it cost, the agent's plan, and its pull requests. You can also change the model, thinking, effort, and other settings that the agent offers. A change only applies to that thread, unless the agent itself remembers it.
 
 In a wide window, the threads stay beside the conversation, and the details too when there is room. Press `j` or `k` for the next or previous thread, `n` for a new one, `/` to write a message, `Esc` to leave the message box, and `d` to show or hide the details. With a physical keyboard, `Enter` sends and `Shift-Enter` starts a new line.
