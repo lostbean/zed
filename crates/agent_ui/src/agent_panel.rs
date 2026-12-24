@@ -15640,6 +15640,85 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_settings_can_be_changed_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::controls::{self, NewValue};
+        use language_model::LanguageModelEffortLevel;
+
+        let (panel, provider, mut cx) = open_draft(cx).await;
+        let level = |name: &str| LanguageModelEffortLevel {
+            name: name.to_string().into(),
+            value: name.to_lowercase().into(),
+            is_default: name == "High",
+            supports_disabling_thinking: None,
+        };
+        let model = provider.update_model("fake", |model| {
+            model.supports_tools = true;
+            model.supports_thinking = true;
+            model.supports_disabling_thinking = true;
+            model.supported_effort_levels = vec![level("Low"), level("High")].into();
+        });
+        let view = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().expect("view").clone()
+        });
+        let thread = view.read_with(&cx, |view, cx| {
+            let view = view.root_thread_view().expect("thread view");
+            view.read(cx).as_native_thread(cx).expect("native thread")
+        });
+        thread.update(&mut cx, |thread, cx| thread.set_model(model, cx));
+        let thread_id = active_thread_id(&panel, &cx);
+        let read = async |cx: &mut VisualTestContext| {
+            let view = view.clone();
+            let controls = cx
+                .spawn(async move |mut cx| controls::read(thread_id, view, &mut cx).await)
+                .await
+                .expect("read");
+            controls["settings"].as_array().expect("settings").clone()
+        };
+        let change = async |id: &'static str, value: NewValue, cx: &mut VisualTestContext| {
+            let view = view.clone();
+            cx.spawn(async move |mut cx| controls::change(view, id, value, &mut cx).await)
+                .await
+        };
+
+        change("thinking", NewValue::Toggle(true), &mut cx)
+            .await
+            .expect("thinking");
+        let settings = read(&mut cx).await;
+        let ids = settings
+            .iter()
+            .map(|setting| setting["id"].as_str().expect("id"))
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["model", "thinking", "effort", "profile"]);
+        assert_eq!(settings[0]["value"], json!("fake/fake"));
+
+        change("effort", NewValue::Choice("low".into()), &mut cx)
+            .await
+            .expect("effort");
+        change("profile", NewValue::Choice("ask".into()), &mut cx)
+            .await
+            .expect("profile");
+        for (id, value) in [
+            ("effort", NewValue::Choice("extreme".into())),
+            ("profile", NewValue::Choice("unknown".into())),
+            ("model", NewValue::Choice("unknown".into())),
+            ("effort", NewValue::Toggle(true)),
+            ("unknown", NewValue::Toggle(true)),
+        ] {
+            assert!(change(id, value, &mut cx).await.is_err(), "{id}");
+        }
+        thread.read_with(&cx, |thread, _| {
+            assert_eq!(thread.thinking_effort().map(String::as_str), Some("low"));
+            assert_eq!(thread.profile().0.as_ref(), "ask");
+        });
+        change("thinking", NewValue::Toggle(false), &mut cx)
+            .await
+            .expect("thinking");
+        let settings = read(&mut cx).await;
+        assert!(settings.iter().all(|setting| setting["id"] != "effort"));
+        assert!(!thread.read_with(&cx, |thread, _| thread.thinking_enabled()));
+    }
+
+    #[gpui::test]
     async fn test_photos_and_files_can_be_sent_remotely(cx: &mut TestAppContext) {
         use crate::remote_access::{self, Action, Attachment};
 

@@ -247,6 +247,8 @@ Open the `https://` address it prints on the other device, then run {#action age
 
 Thinking and the details of tool calls, such as edits and command output, load when you open them. Your computer draws Mermaid diagrams for the page. Images that an agent links to are shown when they are in the project.
 
+Tap the name of a thread to see how full its context window is, what it cost, the agent's plan, and its pull requests. You can also change the model, thinking, effort, and other settings that the agent offers. A change only applies to that thread, unless the agent itself remembers it.
+
 Your computer has to be awake with Zed running. You can only open threads from projects that are open in Zed.
 
 The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.
