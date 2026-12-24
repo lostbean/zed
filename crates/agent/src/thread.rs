@@ -892,7 +892,7 @@ pub struct SiblingThreadRequest {
     pub title: SharedString,
     /// The initial prompt to send to the new thread.
     pub prompt: String,
-    /// Optional agent ID to use. Defaults to the native Zed agent.
+    /// The agent ID or pool name to use. When `None`, the new thread follows the calling one.
     pub agent_id: Option<String>,
     /// Optional model override, as `provider/model-id`.
     /// Defaults to the user's configured default model for the agent.
@@ -917,6 +917,8 @@ pub struct SiblingThreadInfo {
     pub title: SharedString,
     /// The agent ID used for the thread.
     pub agent_id: String,
+    /// The pool that picked the agent, if one did.
+    pub pool: Option<String>,
     /// The model ID used for the thread, if known.
     pub model: Option<String>,
     /// An optional, non-fatal heads-up about the created thread that the
@@ -998,6 +1000,9 @@ pub struct AvailableAgent {
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<AgentUsage>,
+    /// The agents that a pool picks from. Only pools have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_agents: Option<Vec<String>>,
 }
 
 /// Holds no login, because the list is sent to other agents. Times are RFC 3339 in UTC.

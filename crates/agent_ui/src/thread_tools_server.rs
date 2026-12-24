@@ -1,4 +1,4 @@
-use crate::thread_family;
+use crate::{agent_panel::AgentPanelSiblingHost, thread_family};
 use acp_thread::{
     AcpThread, AuthorizationKind, PermissionOptions, RequestPermissionOutcome,
     SelectedPermissionOutcome,
@@ -131,6 +131,15 @@ enum Ask {
     EachTime,
 }
 
+/// A call that settings don't forbid.
+struct Permission {
+    session_id: acp_v2::SessionId,
+    host: Rc<AgentPanelSiblingHost>,
+    tool_name: &'static str,
+    ask: Ask,
+    needs_prompt: bool,
+}
+
 /// The external agent's session that a server belongs to. Each session has its own socket,
 /// so a call can only come from the agent that was given it.
 #[derive(Clone, Default)]
@@ -140,7 +149,7 @@ struct Caller {
 }
 
 impl Caller {
-    fn host(&self, cx: &App) -> Result<(acp_v2::SessionId, Rc<dyn SiblingThreadHost>)> {
+    fn host(&self, cx: &App) -> Result<(acp_v2::SessionId, Rc<AgentPanelSiblingHost>)> {
         if !AgentSettings::get_global(cx).external_agent_thread_tools {
             bail!("The user has turned off thread tools for external agents");
         }
@@ -153,6 +162,37 @@ impl Caller {
         Ok((session_id, Rc::new(host)))
     }
 
+    /// Fails if settings forbid the call, before anything is done for it.
+    fn permission(
+        &self,
+        tool_name: &'static str,
+        details: &String,
+        ask: Ask,
+        cx: &mut AsyncApp,
+    ) -> Result<Permission> {
+        let (session_id, host) = cx.update(|cx| self.host(cx))?;
+        let decision = cx.update(|cx| {
+            decide_permission_from_settings(
+                tool_name,
+                std::slice::from_ref(details),
+                AgentSettings::get_global(cx),
+            )
+        });
+        let needs_prompt = match decision {
+            ToolPermissionDecision::Deny(reason) => bail!(reason),
+            _ if ask == Ask::EachTime => true,
+            ToolPermissionDecision::Allow => false,
+            ToolPermissionDecision::Confirm => !self.always_allowed.borrow().contains(tool_name),
+        };
+        Ok(Permission {
+            session_id,
+            host,
+            tool_name,
+            ask,
+            needs_prompt,
+        })
+    }
+
     /// Runs `action` if settings or the user allow it.
     async fn with_permission<T>(
         &self,
@@ -163,24 +203,33 @@ impl Caller {
         cx: &mut AsyncApp,
         action: impl AsyncFnOnce(
             acp_v2::SessionId,
-            Rc<dyn SiblingThreadHost>,
+            Rc<AgentPanelSiblingHost>,
             &mut AsyncApp,
         ) -> Result<T>,
     ) -> Result<T> {
-        let (session_id, host) = cx.update(|cx| self.host(cx))?;
-        let decision = cx.update(|cx| {
-            decide_permission_from_settings(
-                tool_name,
-                std::slice::from_ref(&details),
-                AgentSettings::get_global(cx),
-            )
-        });
-        let needs_prompt = match decision {
-            ToolPermissionDecision::Deny(reason) => bail!(reason),
-            _ if ask == Ask::EachTime => true,
-            ToolPermissionDecision::Allow => false,
-            ToolPermissionDecision::Confirm => !self.always_allowed.borrow().contains(tool_name),
-        };
+        let permission = self.permission(tool_name, &details, ask, cx)?;
+        self.run_with(permission, title, details, cx, action).await
+    }
+
+    async fn run_with<T>(
+        &self,
+        permission: Permission,
+        title: String,
+        details: String,
+        cx: &mut AsyncApp,
+        action: impl AsyncFnOnce(
+            acp_v2::SessionId,
+            Rc<AgentPanelSiblingHost>,
+            &mut AsyncApp,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let Permission {
+            session_id,
+            host,
+            tool_name,
+            ask,
+            needs_prompt,
+        } = permission;
         if !needs_prompt {
             return action(session_id, host, cx).await;
         }
@@ -343,20 +392,25 @@ impl McpServerTool for CreateThread {
     }
 
     async fn run(&self, input: Self::Input, cx: &mut AsyncApp) -> Result<ToolResponse<()>> {
-        let title = match &input.agent {
-            Some(agent) => format!("Create thread with {agent}: {}", input.title),
-            None => format!("Create thread: {}", input.title),
-        };
+        let permission = self
+            .0
+            .permission(Self::NAME, &input.prompt, Ask::UnlessAllowed, cx)?;
+        // Picked before asking, so that the user approves the account that is then used.
+        let chosen = permission
+            .host
+            .choose_agent(Some(&permission.session_id), input.agent.as_deref(), cx)
+            .await?;
+        let title = format!("Create thread with {}: {}", chosen.describe(), input.title);
         let info = self
             .0
-            .with_permission(
-                Self::NAME,
+            .run_with(
+                permission,
                 title,
                 input.prompt.clone(),
-                Ask::UnlessAllowed,
                 cx,
                 async |session_id, host, cx| {
-                    host.create_sibling_thread(
+                    host.create_thread_on(
+                        chosen,
                         Some(session_id),
                         SiblingThreadRequest {
                             title: input.title.into(),
@@ -377,6 +431,7 @@ impl McpServerTool for CreateThread {
             "thread_id": info.thread_id,
             "title": info.title,
             "agent_id": info.agent_id,
+            "pool": info.pool,
             "model": info.model,
             "warning": info.warning,
         }))

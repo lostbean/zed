@@ -3301,6 +3301,7 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
         is_native: true,
         models,
         usage: None,
+        pool_agents: None,
     }
 }
 

@@ -39,7 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::account_usage::{self, AccountKey, AccountUsageStore};
 use crate::agent_connection_store::AgentConnectionStore;
-use crate::agent_pools::{self, AgentChoice, PickReason, PoolPick};
+use crate::agent_pools::{self, AgentChoice, ChosenAgent, PickReason, Place, PoolPick};
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
@@ -180,6 +180,8 @@ const TERMINAL_INIT_COMMAND_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PICK_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 /// How long a draft waits for another account before it goes back to its own.
 const ACCOUNT_SWITCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long creating a thread from a pool waits for the usage of its accounts.
+const MAX_REFRESH_WAIT: Duration = Duration::from_secs(5);
 const OPTIONS_SETTLE_TIME: Duration = Duration::from_millis(500);
 const KNOWN_TERMINAL_AGENT_COMMANDS: &[&str] = &[
     "agent", // Unfortunately, both Cursor cli + grok
@@ -1818,9 +1820,19 @@ impl AgentPanel {
             AgentChoice::Agent(agent) => return (agent, None),
             AgentChoice::Pool(pool) => pool,
         };
-        let Some(pick) = agent_pools::pick_account(&pool, &self.project, cx) else {
-            return (self.selected_agent(cx), None);
-        };
+        match self.pick_for_new_thread(pool, PickReason::Selected, cx) {
+            Some((agent, pick)) => (agent, Some(pick)),
+            None => (self.selected_agent(cx), None),
+        }
+    }
+
+    fn pick_for_new_thread(
+        &mut self,
+        pool: SharedString,
+        reason: PickReason,
+        cx: &mut Context<Self>,
+    ) -> Option<(Agent, PoolPick)> {
+        let pick = agent_pools::pick_account(&pool, &self.project, cx)?;
         self.selected_pool = Some(SelectedPool {
             name: pool.clone(),
             account: pick.account.clone(),
@@ -1830,7 +1842,7 @@ impl AgentPanel {
             self.selected_agent = agent.clone();
             self.serialize(cx);
         }
-        (agent, Some(pick.into_record(pool, PickReason::Selected)))
+        Some((agent, pick.into_record(pool, reason)))
     }
 
     /// Saves the pick of a draft without content, which is repeated when newer usage is known.
@@ -1848,6 +1860,24 @@ impl AgentPanel {
         }
     }
 
+    /// Reads the usage of the pool's accounts that weren't read recently.
+    fn refresh_pool(&self, pool: &str, cx: &mut App) -> Vec<AccountKey> {
+        let accounts = agent_pools::accounts(pool, &self.project, cx);
+        let keys = accounts
+            .iter()
+            .map(|account| AccountKey::new(account.clone(), &self.project, cx))
+            .collect();
+        refresh_account_usage(
+            accounts,
+            &self.project,
+            &self.connection_store,
+            &self.fs,
+            &self.thread_store,
+            cx,
+        );
+        keys
+    }
+
     fn repick_after_refresh(
         &mut self,
         thread_id: ThreadId,
@@ -1858,19 +1888,7 @@ impl AgentPanel {
         let Some(usage_store) = AccountUsageStore::try_global(cx) else {
             return;
         };
-        let accounts = agent_pools::accounts(pool, &self.project, cx);
-        let keys = accounts
-            .iter()
-            .map(|account| AccountKey::new(account.clone(), &self.project, cx))
-            .collect::<Vec<_>>();
-        refresh_account_usage(
-            accounts,
-            &self.project,
-            &self.connection_store,
-            &self.fs,
-            &self.thread_store,
-            cx,
-        );
+        let keys = self.refresh_pool(pool, cx);
         let is_refreshing = move |usage_store: &Entity<AccountUsageStore>, cx: &App| {
             keys.iter()
                 .any(|key| usage_store.read(cx).is_refreshing(key))
@@ -3868,35 +3886,31 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ThreadId {
-        let (agent, override_used) = if self.project.read(cx).is_via_collab() {
-            (Agent::NativeAgent, false)
-        } else if let Some(override_agent) = options.agent {
-            (override_agent, true)
+        let agent = if self.project.read(cx).is_via_collab() {
+            Agent::NativeAgent
         } else {
-            (self.selected_agent.clone(), false)
+            options.agent.unwrap_or_else(|| self.selected_agent.clone())
         };
-        // If the caller explicitly overrode the agent (e.g., the `create_thread`
-        // tool wants to spawn a sibling thread using a specific agent), we
-        // shouldn't let that change the panel's selected_agent or the
-        // last-used-agent preference. Snapshot and restore both.
-        let saved_selected_agent = override_used.then(|| self.selected_agent.clone());
-        let thread = self.create_agent_thread_with_server(
+        let thread_id = ThreadId::new();
+        // This says nothing about which agent the user wants for their own next thread, so it
+        // changes neither the selected nor the last used one.
+        let conversation_view = self.build_conversation_view(
             agent,
             None,
+            thread_id,
             None,
             options.work_dirs,
-            options.title.clone(),
+            options.title,
             options.initial_content,
-            options.model,
             source,
             window,
             cx,
         );
-        if let Some(original) = saved_selected_agent {
-            self.set_selected_agent_and_persist(original, cx);
+        self.track_conversation_view(&conversation_view, window, cx);
+        if let Some(model) = options.model {
+            self.override_native_model(&conversation_view, model, cx);
         }
-        let thread_id = thread.conversation_view.read(cx).thread_id;
-        self.insert_retained_thread(thread_id, thread.conversation_view, cx);
+        self.insert_retained_thread(thread_id, conversation_view, cx);
         thread_id
     }
 
@@ -4143,11 +4157,17 @@ impl AgentPanel {
         let blocks = thread_family::side_chat_prompt(original.as_ref(), quote, &self.project, cx);
         let (agent, pick, work_dirs) = match &original {
             Some(original) => {
-                let original = original.read(cx);
-                let work_dirs = original
-                    .root_thread(cx)
-                    .and_then(|thread| thread.read(cx).work_dirs().cloned());
-                (original.agent_key().clone(), None, work_dirs)
+                let work_dirs = self.work_dirs_of(original, cx);
+                let pick = match self.choice_of(original, cx) {
+                    AgentChoice::Pool(pool) => {
+                        self.pick_for_new_thread(pool, PickReason::Parent, cx)
+                    }
+                    AgentChoice::Agent(_) => None,
+                };
+                match pick {
+                    Some((agent, pick)) => (agent, Some(pick), work_dirs),
+                    None => (original.read(cx).agent_key().clone(), None, work_dirs),
+                }
             }
             None => {
                 let (agent, pick) = self.agent_for_new_thread(cx);
@@ -5419,27 +5439,36 @@ impl AgentPanel {
         self.track_conversation_view(&conversation_view, window, cx);
 
         if let Some(model) = model_override {
-            // The native thread is constructed asynchronously after the
-            // connection establishes. Wait for the first `RootThreadUpdated`
-            // event that yields a native thread, then apply the override once.
-            let applied = Cell::new(false);
-            cx.subscribe(
-                &conversation_view,
-                move |_this, view, _event: &RootThreadUpdated, cx| {
-                    if applied.get() {
-                        return;
-                    }
-                    let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
-                        return;
-                    };
-                    apply_native_model_override(&native_thread, &model, cx);
-                    applied.set(true);
-                },
-            )
-            .detach();
+            self.override_native_model(&conversation_view, model, cx);
         }
 
         AgentThread { conversation_view }
+    }
+
+    fn override_native_model(
+        &self,
+        conversation_view: &Entity<ConversationView>,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        // The native thread is constructed asynchronously after the
+        // connection establishes. Wait for the first `RootThreadUpdated`
+        // event that yields a native thread, then apply the override once.
+        let applied = Cell::new(false);
+        cx.subscribe(
+            conversation_view,
+            move |_this, view, _event: &RootThreadUpdated, cx| {
+                if applied.get() {
+                    return;
+                }
+                let Some(native_thread) = view.read(cx).as_native_thread(cx) else {
+                    return;
+                };
+                apply_native_model_override(&native_thread, &model, cx);
+                applied.set(true);
+            },
+        )
+        .detach();
     }
 
     /// Creates the view of a thread, which the panel doesn't know yet.
@@ -5623,9 +5652,117 @@ impl AgentPanelSiblingHost {
     }
 }
 
-impl agent::SiblingThreadHost for AgentPanelSiblingHost {
-    fn create_sibling_thread(
+impl AgentPanelSiblingHost {
+    /// Decides what a new thread runs on: what the call names, or else what the calling thread
+    /// uses. A pool's pick keeps its place until the choice is used or dropped.
+    pub(crate) async fn choose_agent(
         &self,
+        caller: Option<&acp_v2::SessionId>,
+        name: Option<&str>,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<ChosenAgent> {
+        if let Some(caller) = caller {
+            cx.update(|cx| ThreadFamilies::check_can_create(caller, cx))?;
+        }
+        let (choice, reason) = self.panel.read_with(cx, |panel, cx| {
+            let project = &panel.project;
+            if let Some(name) = name {
+                let choice = if name == agent::ZED_AGENT_ID.as_ref() {
+                    AgentChoice::Agent(Agent::NativeAgent)
+                } else if let Some(id) = external_agents(project, cx)
+                    .into_iter()
+                    .find(|id| id.0.as_ref() == name)
+                {
+                    AgentChoice::Agent(Agent::Custom { id })
+                } else if !agent_pools::accounts(name, project, cx).is_empty() {
+                    AgentChoice::Pool(name.to_string().into())
+                } else {
+                    // The model gets this error at once, instead of a thread that silently
+                    // fails to launch in the user's sidebar.
+                    anyhow::bail!(
+                        "Unknown agent id {name:?}. Call `list_agents_and_models` to see the \
+                         agents and pools available for `create_thread`."
+                    );
+                };
+                return Ok((choice, PickReason::Named));
+            }
+            Ok(
+                match caller.and_then(|caller| ThreadFamilies::thread_and_agent(caller, cx)) {
+                    Some((thread_id, agent)) => (
+                        AgentChoice::of_thread(thread_id, agent, project, cx),
+                        PickReason::Parent,
+                    ),
+                    None => (panel.selected_choice(cx), PickReason::Selected),
+                },
+            )
+        })??;
+        match choice {
+            AgentChoice::Agent(agent) => self.panel.read_with(cx, |panel, cx| ChosenAgent {
+                name: agent_pools::account_name(&agent.id(), &panel.project, cx),
+                agent,
+                pick: None,
+            }),
+            AgentChoice::Pool(pool) => self.pick_from_pool(pool, reason, cx).await,
+        }
+    }
+
+    async fn pick_from_pool(
+        &self,
+        pool: SharedString,
+        reason: PickReason,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<ChosenAgent> {
+        let refreshed = self.panel.update(cx, |panel, cx| {
+            let accounts = panel.refresh_pool(&pool, cx);
+            let usage_store = AccountUsageStore::try_global(cx)?;
+            Some(AccountUsageStore::wait_for_refresh(
+                &usage_store,
+                accounts,
+                cx,
+            ))
+        })?;
+        if let Some(refreshed) = refreshed {
+            let executor = cx.background_executor().clone();
+            if refreshed
+                .with_timeout(MAX_REFRESH_WAIT, &executor)
+                .await
+                .is_err()
+            {
+                log::info!("Picking from {pool} without waiting longer for its usage");
+            }
+        }
+        // Reserving the place in the same step lets calls that run in parallel see each other.
+        self.panel.update(cx, |panel, cx| {
+            let project = &panel.project;
+            let pick = agent_pools::pick_account(&pool, project, cx).with_context(|| {
+                format!("None of the agents in {pool} are available in this project")
+            })?;
+            let name = agent_pools::account_name(&pick.account, project, cx);
+            let blocked = pick.blocked;
+            let pick = pick.into_record(pool, reason);
+            if let Some(blocked) = blocked {
+                let usable_again = blocked.usable_at.map(|usable_at| {
+                    let usable_at = account_usage::format_timestamp(usable_at);
+                    format!(" {name} is usable again at {usable_at}.")
+                });
+                anyhow::bail!(
+                    "Every account in {} is at its limit.{}",
+                    pick.pool,
+                    usable_again.unwrap_or_default()
+                );
+            }
+            let account = AccountKey::new(pick.account.clone(), project, cx);
+            Ok(ChosenAgent {
+                agent: pick.account.clone().into(),
+                name,
+                pick: Some((pick, Place::reserve(account, cx))),
+            })
+        })?
+    }
+
+    pub(crate) fn create_thread_on(
+        &self,
+        chosen: ChosenAgent,
         caller: Option<acp_v2::SessionId>,
         request: agent::SiblingThreadRequest,
         cx: &mut gpui::AsyncApp,
@@ -5633,38 +5770,6 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
         let panel = self.panel.clone();
         let window = self.window;
         cx.spawn(async move |cx| {
-            if let Some(caller) = &caller {
-                cx.update(|cx| ThreadFamilies::check_can_create(caller, cx))?;
-            }
-            let agent_choice = match request.agent_id.as_deref() {
-                None => None,
-                Some(id) if id == agent::ZED_AGENT_ID.as_ref() => Some(Agent::NativeAgent),
-                Some(id) => {
-                    // Reject unknown agent ids up front so the model gets a
-                    // structured error pointing at `list_agents_and_models`,
-                    // rather than a thread that silently fails to launch in
-                    // the user's sidebar.
-                    let known = panel
-                        .read_with(cx, |panel, cx| {
-                            let store = panel.project.read(cx).agent_server_store().clone();
-                            store
-                                .read(cx)
-                                .external_agents()
-                                .any(|known_id| known_id.0.as_ref() == id)
-                        })
-                        .unwrap_or(false);
-                    if !known {
-                        return Err(anyhow!(
-                            "Unknown agent id {id:?}. Call `list_agents_and_models` \
-                             to see the agents available for `create_thread`."
-                        ));
-                    }
-                    Some(Agent::Custom {
-                        id: project::AgentId(id.to_string().into()),
-                    })
-                }
-            };
-
             let initial_content = AgentInitialContent::ContentBlock {
                 blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     request.prompt.clone(),
@@ -5676,7 +5781,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             let options = CreateThreadOptions {
                 title: Some(title.clone()),
                 initial_content: Some(initial_content),
-                agent: agent_choice.clone(),
+                agent: Some(chosen.agent.clone()),
                 model: request.model.clone(),
                 work_dirs: None,
             };
@@ -5759,21 +5864,25 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             // We deliberately don't wait for the new thread's session to
             // become available here: other tools identify the thread by its
             // `ThreadId`, which exists before the agent has connected.
-            let (thread_id, resolved_agent_id) =
-                target_window.update(cx, |_root, window, cx| {
-                    target_panel.update(cx, |panel, cx| {
-                        let thread_id = panel.create_thread_with_options(
-                            options,
-                            AgentThreadSource::AgentPanel,
-                            window,
-                            cx,
-                        );
-                        let resolved_agent = agent_choice
-                            .clone()
-                            .unwrap_or_else(|| panel.selected_agent.clone());
-                        (thread_id, resolved_agent.id())
-                    })
-                })??;
+            let agent_id = chosen.agent.id();
+            let pool = chosen.pick.as_ref().map(|(pick, _)| pick.pool.to_string());
+            let thread_id = target_window.update(cx, |_root, window, cx| {
+                target_panel.update(cx, |panel, cx| {
+                    let thread_id = panel.create_thread_with_options(
+                        options,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                    if let Some((pick, place)) = chosen.pick {
+                        panel.save_pool_pick(thread_id, Some(pick), cx);
+                        if let Some(view) = panel.retained_threads.get(&thread_id) {
+                            place.hold_until_first_turn(view, cx);
+                        }
+                    }
+                    thread_id
+                })
+            })??;
 
             cx.update(|cx| {
                 if let Some(creator) =
@@ -5786,10 +5895,28 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
             Ok(agent::SiblingThreadInfo {
                 thread_id: thread_id.to_key_string(),
                 title,
-                agent_id: resolved_agent_id.0.to_string(),
+                agent_id: agent_id.0.to_string(),
+                pool,
                 model: request.model,
                 warning: worktree_warning,
             })
+        })
+    }
+}
+
+impl agent::SiblingThreadHost for AgentPanelSiblingHost {
+    fn create_sibling_thread(
+        &self,
+        caller: Option<acp_v2::SessionId>,
+        request: agent::SiblingThreadRequest,
+        cx: &mut gpui::AsyncApp,
+    ) -> Task<Result<agent::SiblingThreadInfo>> {
+        let host = Self::new(self.panel.clone(), self.window);
+        cx.spawn(async move |cx| {
+            let chosen = host
+                .choose_agent(caller.as_ref(), request.agent_id.as_deref(), cx)
+                .await?;
+            host.create_thread_on(chosen, caller, request, cx).await
         })
     }
 
@@ -5883,6 +6010,21 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
                     let key = AccountKey::new(agent_id.clone(), &project, cx);
                     usage_store.read(cx).usage_for_agents(&key)
                 }),
+                pool_agents: None,
+            });
+        }
+        for pool in agent_pools::pool_names(&project, cx) {
+            let accounts = agent_pools::accounts(&pool, &project, cx);
+            if accounts.is_empty() {
+                continue;
+            }
+            agents.push(agent::AvailableAgent {
+                id: pool.to_string(),
+                name: pool,
+                is_native: false,
+                models: Vec::new(),
+                usage: None,
+                pool_agents: Some(accounts.iter().map(|id| id.0.to_string()).collect()),
             });
         }
 
@@ -8970,6 +9112,220 @@ mod tests {
         send_message(&panel, cx);
         let message = draft_error(&panel, cx).expect("error");
         assert!(!message.contains("Claude Pool"), "{message}");
+    }
+
+    fn sibling_host(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> AgentPanelSiblingHost {
+        cx.update(|window, _| AgentPanelSiblingHost::new(panel.downgrade(), window.window_handle()))
+    }
+
+    fn sub_thread_request(agent: Option<&str>) -> agent::SiblingThreadRequest {
+        agent::SiblingThreadRequest {
+            title: "Child".into(),
+            prompt: "Do the work".into(),
+            agent_id: agent.map(str::to_string),
+            model: None,
+            use_new_worktree: false,
+            worktree_name: None,
+            base_ref: None,
+        }
+    }
+
+    fn places(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) -> [usize; 2] {
+        cx.update(|_, cx| {
+            [FIRST, SECOND].map(|id| {
+                let project = &panel.read(cx).project;
+                Place::count(&AccountKey::new(AgentId::new(id), project, cx), cx)
+            })
+        })
+    }
+
+    #[gpui::test]
+    async fn test_sub_threads_follow_their_parent(cx: &mut TestAppContext) {
+        use agent::SiblingThreadHost as _;
+
+        let (panel, _accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        report_week(&panel, FIRST, 10., cx);
+        report_week(&panel, SECOND, 50., cx);
+        start_pool_thread(&panel, cx);
+        send_message(&panel, cx);
+        let from_pool = active_session_id(&panel, cx);
+        panel.update_in(cx, |panel, window, cx| {
+            let agent = AgentId::new(SECOND);
+            panel.new_external_agent_thread(&NewExternalAgentThread { agent }, window, cx);
+        });
+        cx.run_until_parked();
+        send_message(&panel, cx);
+        let from_agent = active_session_id(&panel, cx);
+        // The panel now shows a thread of the second account, and the first one is the best.
+        let host = sibling_host(&panel, cx);
+        let create = async |caller: Option<&acp_v2::SessionId>,
+                            name: Option<&str>,
+                            cx: &mut VisualTestContext| {
+            let created = host
+                .create_sibling_thread(
+                    caller.cloned(),
+                    sub_thread_request(name),
+                    &mut cx.to_async(),
+                )
+                .await?;
+            cx.run_until_parked();
+            anyhow::Ok((created.agent_id, created.pool))
+        };
+        let pool = || Some("Claude Pool".to_string());
+
+        for (caller, name, expected) in [
+            (Some(&from_pool), None, (FIRST, pool())),
+            (Some(&from_agent), None, (SECOND, None)),
+            (Some(&from_pool), Some(SECOND), (SECOND, None)),
+            (Some(&from_agent), Some("Claude Pool"), (FIRST, pool())),
+            (None, None, (SECOND, None)),
+        ] {
+            let (agent, pool) = create(caller, name, cx).await.expect("create thread");
+            assert_eq!((agent.as_str(), pool), expected, "{caller:?} {name:?}");
+        }
+        let error = create(Some(&from_pool), Some("Other"), cx).await;
+        assert!(
+            error
+                .expect_err("unknown")
+                .to_string()
+                .contains("Unknown agent")
+        );
+
+        report_week(&panel, FIRST, 100., cx);
+        report_week(&panel, SECOND, 100., cx);
+        let error = create(Some(&from_pool), None, cx).await.expect_err("limit");
+        let error = error.to_string();
+        assert!(
+            error.starts_with(&format!(
+                "Every account in Claude Pool is at its limit. {FIRST} is usable again at 2"
+            )) && error.ends_with("Z."),
+            "{error}"
+        );
+
+        cx.update(|_, cx| set_pool("Claude Pool", None, cx));
+        cx.run_until_parked();
+        let (agent, pool) = create(Some(&from_pool), None, cx).await.expect("create");
+        assert_eq!((agent.as_str(), pool), (FIRST, None));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected_agent, custom(SECOND))
+        });
+    }
+
+    #[gpui::test]
+    async fn test_sub_threads_reserve_their_accounts(cx: &mut TestAppContext) {
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        report_week(&panel, FIRST, 10., cx);
+        report_week(&panel, SECOND, 10., cx);
+        let host = sibling_host(&panel, cx);
+        let pool = Some("Claude Pool");
+
+        let (mut first_cx, mut second_cx) = (cx.to_async(), cx.to_async());
+        let (first, second) = futures::join!(
+            host.choose_agent(None, pool, &mut first_cx),
+            host.choose_agent(None, pool, &mut second_cx),
+        );
+        let (first, second) = (first.expect("first"), second.expect("second"));
+        assert_eq!(first.describe(), format!("{FIRST} (from Claude Pool)"));
+        assert_eq!(second.describe(), format!("{SECOND} (from Claude Pool)"));
+        assert_eq!(places(&panel, cx), [1, 1]);
+        drop(second);
+        assert_eq!(places(&panel, cx), [1, 0], "a refused call frees its place");
+
+        // The approved account is used, even if another one is better by then.
+        report_week(&panel, FIRST, 90., cx);
+        let create = async |chosen, cx: &mut VisualTestContext| {
+            let created = host
+                .create_thread_on(chosen, None, sub_thread_request(None), &mut cx.to_async())
+                .await
+                .expect("create thread");
+            cx.run_until_parked();
+            created.agent_id
+        };
+        *accounts[0].start.lock() = Start::Waits;
+        assert_eq!(create(first, cx).await, FIRST);
+        assert_eq!(places(&panel, cx), [1, 0], "the thread is still starting");
+        accounts[0].release(cx);
+        assert_eq!(accounts[0].prompts(), ["Do the work"]);
+        assert_eq!(places(&panel, cx), [0, 0]);
+
+        for (start, wait) in [
+            (Start::Fails, 0),
+            (Start::NeedsSignIn, 0),
+            (Start::Waits, 61),
+        ] {
+            *accounts[1].start.lock() = start;
+            let chosen = host.choose_agent(None, pool, &mut cx.to_async()).await;
+            assert_eq!(create(chosen.expect("choice"), cx).await, SECOND);
+            cx.executor().advance_clock(Duration::from_secs(wait));
+            cx.run_until_parked();
+            assert_eq!(places(&panel, cx), [0, 0], "{start:?}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_sub_threads_wait_briefly_for_usage(cx: &mut TestAppContext) {
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        for account in &accounts {
+            *account.reads_usage.lock() = true;
+        }
+        let host = sibling_host(&panel, cx);
+        let mut async_cx = cx.to_async();
+        let mut choice = Box::pin(host.choose_agent(None, Some("Claude Pool"), &mut async_cx));
+        assert!((&mut choice).now_or_never().is_none());
+        cx.executor()
+            .advance_clock(MAX_REFRESH_WAIT - Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!((&mut choice).now_or_never().is_none());
+        report_week(&panel, SECOND, 10., cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let chosen = choice.await.expect("choice");
+        assert_eq!(chosen.agent, custom(SECOND));
+    }
+
+    #[gpui::test]
+    async fn test_pools_are_listed_for_agents(cx: &mut TestAppContext) {
+        let (panel, _accounts, mut cx) = setup_accounts(cx).await;
+        let host = sibling_host(&panel, &mut cx);
+        cx.update(|_, cx| set_pool("Empty", Some(&["missing"]), cx));
+        cx.run_until_parked();
+        let agents = cx
+            .update(|_, cx| agent::SiblingThreadHost::list_available_agents(&host, cx))
+            .expect("agents")
+            .agents;
+        let listed = serde_json::to_value(agents).expect("json");
+        let listed = listed.as_array().expect("list");
+        assert_eq!(listed.len(), 4);
+        assert!(
+            listed[..3]
+                .iter()
+                .all(|agent| agent.get("pool_agents").is_none())
+        );
+        assert_eq!(listed[3]["id"], "Claude Pool");
+        assert_eq!(listed[3]["pool_agents"], json!([FIRST, SECOND]));
+    }
+
+    #[gpui::test]
+    async fn test_side_chat_follows_the_pool_of_its_original(cx: &mut TestAppContext) {
+        let (panel, _accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        start_pool_thread(&panel, cx);
+        send_message(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+        report_week(&panel, SECOND, 10., cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.start_side_chat(None, None, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        let pick = active_pick(&panel, cx).expect("pick");
+        assert_eq!(pick.reason, PickReason::Parent);
     }
 
     fn report_week(
@@ -18750,6 +19106,8 @@ mod tests {
         );
         request("tools/call", create.clone()).await;
         answer("deny", &mut cx).await;
+        let asked = creator_thread.read_with(&cx, |thread, cx| thread.to_markdown(cx));
+        assert!(asked.contains("Create thread with Test: Child"), "{asked}");
         let denied = response().await;
         assert_eq!(denied["isError"], true, "{denied}");
         let created_by_creator = |cx: &mut VisualTestContext| {

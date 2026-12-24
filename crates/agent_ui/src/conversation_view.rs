@@ -1051,6 +1051,11 @@ impl ConversationView {
         }
     }
 
+    pub(crate) fn is_waiting_for_first_turn(&self, cx: &App) -> bool {
+        self.managed_status(cx) == agent::ManagedThreadStatus::Starting
+            && !matches!(self.start_result(), Some(Err(_)))
+    }
+
     pub(crate) fn managed_error(&self, cx: &App) -> Option<String> {
         if let ServerState::LoadError { error } = &self.server_state {
             return Some(error.to_string());

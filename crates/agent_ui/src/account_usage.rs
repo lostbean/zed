@@ -13,7 +13,7 @@ use db::{
     sqlez::{connection::Connection, domain::Domain, thread_safe_connection::ThreadSafeConnection},
     sqlez_macros::sql,
 };
-use futures::{FutureExt as _, future::Shared};
+use futures::{FutureExt as _, StreamExt as _, future::Shared};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, FutureExt as _, Global, SharedString, Task,
     WeakEntity,
@@ -971,6 +971,28 @@ impl AccountUsageStore {
             .is_some_and(|record| record.refresh.is_some())
     }
 
+    /// Ends when none of the accounts is being read anymore.
+    pub(crate) fn wait_for_refresh(
+        this: &Entity<Self>,
+        accounts: Vec<AccountKey>,
+        cx: &mut App,
+    ) -> impl Future<Output = ()> + use<> {
+        let is_refreshing = move |store: &Self| accounts.iter().any(|it| store.is_refreshing(it));
+        let must_wait = is_refreshing(this.read(cx));
+        let (sender, mut ended) = futures::channel::mpsc::unbounded();
+        let subscription = cx.observe(this, move |store, cx| {
+            if !is_refreshing(store.read(cx)) {
+                sender.unbounded_send(()).ok();
+            }
+        });
+        async move {
+            if must_wait {
+                ended.next().await;
+            }
+            drop(subscription);
+        }
+    }
+
     fn is_refresh_due(&self, key: &AccountKey, cx: &App) -> bool {
         let now = cx.background_executor().now();
         self.accounts.get(key).is_some_and(|record| {
@@ -1163,7 +1185,7 @@ fn format_age(age: TimeDelta) -> String {
     }
 }
 
-fn format_timestamp(timestamp: DateTime<Utc>) -> String {
+pub(crate) fn format_timestamp(timestamp: DateTime<Utc>) -> String {
     timestamp.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
