@@ -72,6 +72,7 @@ lsp.workspace = true
 managed_resources.workspace = true
 markdown.workspace = true
 menu.workspace = true
+mermaid_render.workspace = true
 multi_buffer.workspace = true
 notifications.workspace = true
 ordered-float.workspace = true

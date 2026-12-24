@@ -390,6 +390,16 @@ impl Diff {
         }
     }
 
+    pub fn new_text(&self, cx: &App) -> String {
+        match self {
+            Self::Pending(PendingDiff { new_buffer, .. }) => new_buffer.read(cx).text(),
+            Self::Finalized(finalized) => match &finalized.state {
+                FinalizedDiffState::Deferred(deferred) => deferred.new_text.clone(),
+                FinalizedDiffState::Resolved(resolved) => resolved.new_buffer.read(cx).text(),
+            },
+        }
+    }
+
     pub fn file_path(&self, cx: &App) -> Option<String> {
         match self {
             Self::Pending(PendingDiff { new_buffer, .. }) => new_buffer
