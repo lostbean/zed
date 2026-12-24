@@ -15483,6 +15483,7 @@ mod tests {
             thread_id: id.clone(),
             message_id: message_id.into(),
             text: "From afar".into(),
+            attachments: Vec::new(),
         };
         let read = |known: HashMap<usize, String>| Action::ReadThread {
             thread_id: id.clone(),
@@ -15506,6 +15507,12 @@ mod tests {
             json!({ "kind": "user", "text": "From afar" })
         );
 
+        TestAppContext::update(&mut cx, remote_access::forget_received_messages);
+        call(send("first"), &mut cx).await.expect("send");
+        cx.run_until_parked();
+        let restarted = call(read(HashMap::default()), &mut cx).await.expect("read");
+        assert_eq!(restarted["queued"], json!([]), "sent again after a restart");
+
         let hash = |index: usize| changed[index]["hash"].as_str().expect("hash").to_string();
         let known = HashMap::from_iter([(0, hash(0)), (1, "old".into()), (2, hash(2))]);
         call(send("second"), &mut cx).await.expect("send");
@@ -15527,6 +15534,164 @@ mod tests {
             known: HashMap::default(),
         };
         assert!(call(unknown, &mut cx).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn test_photos_and_files_can_be_sent_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action, Attachment};
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        let (_sender, capabilities) = watch::channel(
+            acp_v2::PromptCapabilities::new().image(acp_v2::PromptImageCapabilities::new()),
+        );
+        let connection = StubAgentConnection::new()
+            .with_agent_id("Test".into())
+            .with_prompt_capabilities(capabilities);
+        crate::test_support::open_thread_with_connection(&panel, connection, &mut cx);
+        send_message(&panel, &mut cx);
+        let id = active_thread_id(&panel, &cx).to_key_string();
+        async fn call(action: Action, cx: &mut VisualTestContext) -> Result<serde_json::Value> {
+            let result = cx
+                .spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await;
+            cx.run_until_parked();
+            result
+        }
+        let attachment = |id: &str, name: &str, mime_type: &str| Attachment {
+            id: id.into(),
+            name: name.into(),
+            mime_type: mime_type.into(),
+            size: 3,
+        };
+        let send = || Action::SendMessage {
+            thread_id: id.clone(),
+            message_id: "with files".into(),
+            text: String::new(),
+            attachments: vec![
+                attachment("photo", "photo.png", "image/png"),
+                attachment("notes", "../../notes.txt", "text/plain"),
+            ],
+        };
+        let upload = |id: &str| Action::UploadPiece {
+            upload_id: id.into(),
+            offset: 0,
+            piece: b"abc".to_vec(),
+        };
+
+        call(upload("photo"), &mut cx).await.expect("upload");
+        let reply = call(send(), &mut cx).await.expect("send");
+        assert_eq!(
+            reply,
+            json!({ "missing": [{ "id": "notes", "received": 0 }] })
+        );
+        call(upload("notes"), &mut cx).await.expect("upload");
+        for _ in 0..2 {
+            let reply = call(send(), &mut cx).await.expect("send");
+            assert_eq!(
+                reply,
+                json!({}),
+                "the uploads are gone after the first time"
+            );
+        }
+
+        let view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+        let queued = view.read_with(&cx, |view, _| {
+            let queue = view.message_queue.iter();
+            queue.map(|entry| entry.content.clone()).collect::<Vec<_>>()
+        });
+        let [content] = queued.as_slice() else {
+            panic!("sent twice, but received once: {queued:?}");
+        };
+        let [
+            acp_v2::ContentBlock::Image(image),
+            acp_v2::ContentBlock::ResourceLink(link),
+        ] = content.as_slice()
+        else {
+            panic!("{content:?}");
+        };
+        assert_eq!(image.data, "YWJj");
+        assert_eq!(link.name, "-..-notes.txt");
+        let path = url::Url::parse(&link.uri)
+            .expect("url")
+            .to_file_path()
+            .expect("path");
+        assert_eq!(std::fs::read(&path).expect("saved"), b"abc");
+        assert!(path.starts_with(std::env::temp_dir().join("zed-remote-files")));
+    }
+
+    #[cfg(feature = "audio")]
+    #[gpui::test]
+    async fn test_remote_recordings_are_transcribed(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action};
+
+        init_test(cx);
+        let provider = cx.update(|cx| {
+            let speech_to_text = settings::SpeechToTextSettingsContent {
+                provider: settings::LanguageModelProviderSetting("fake".into()),
+                model: Some("ear".into()),
+            };
+            AgentSettings::override_global(
+                AgentSettings {
+                    speech_to_text: Some(speech_to_text),
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+            language_model::LanguageModelRegistry::test(cx)
+        });
+        async fn call(action: Action, cx: &mut TestAppContext) -> Result<serde_json::Value> {
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await
+        }
+        let piece = |offset: usize, piece: &[u8]| Action::UploadPiece {
+            upload_id: "note".into(),
+            offset,
+            piece: piece.to_vec(),
+        };
+        let transcribe = || Action::Transcribe {
+            upload_id: "note".into(),
+            size: 6,
+            sample_rate: 16000,
+        };
+
+        let reply = call(transcribe(), cx).await.expect("transcribe");
+        assert_eq!(reply, json!({ "received": 0 }));
+        for (offset, bytes, received) in [
+            (0, &[1, 0, 2, 0], 4),
+            (0, &[1, 0, 2, 0], 4),
+            (8, &[9, 9, 9, 9], 4),
+        ] as [(usize, &[u8; 4], usize); 3]
+        {
+            let reply = call(piece(offset, bytes), cx).await.expect("upload");
+            assert_eq!(reply, json!({ "received": received }));
+        }
+        let reply = call(transcribe(), cx).await.expect("transcribe");
+        assert_eq!(reply, json!({ "received": 4 }));
+        call(piece(4, &[3, 0]), cx).await.expect("upload");
+
+        provider.forbid_requests();
+        assert!(call(transcribe(), cx).await.is_err());
+        provider.allow_requests();
+        for _ in 0..2 {
+            let reply = call(transcribe(), cx).await.expect("transcribe");
+            assert_eq!(reply, json!({ "text": "Transcript 2 by ear" }));
+        }
+
+        let silent = Action::UploadPiece {
+            upload_id: "silent".into(),
+            offset: 0,
+            piece: vec![0; 4],
+        };
+        call(silent, cx).await.expect("upload");
+        let transcribe_silent = Action::Transcribe {
+            upload_id: "silent".into(),
+            size: 4,
+            sample_rate: 16000,
+        };
+        let error = call(transcribe_silent, cx).await.expect_err("silent");
+        assert!(error.to_string().contains("No sound"), "{error}");
     }
 
     #[gpui::test]

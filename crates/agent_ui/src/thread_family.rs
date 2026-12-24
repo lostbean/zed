@@ -19,6 +19,7 @@ use crate::{
     Agent, DEFAULT_THREAD_TITLE,
     agent_panel::{AgentPanel, AgentPanelSiblingHost},
     conversation_view::{ConversationView, ThreadView},
+    message_editor::SessionCapabilities,
     thread_metadata_store::{ThreadCreator, ThreadId, ThreadMetadataStore},
 };
 
@@ -569,7 +570,8 @@ pub(crate) fn send_message_to_thread(
 /// Sends a message as the user, unlike [`send_message_to_thread`], where an agent does.
 pub(crate) fn send_user_message(
     thread_id: ThreadId,
-    text: String,
+    // What can be sent is only known once the agent is connected.
+    content: impl FnOnce(&SessionCapabilities) -> Vec<acp_v2::ContentBlock> + 'static,
     cx: &mut App,
 ) -> Task<Result<()>> {
     let view = match open_or_reopen(thread_id, cx) {
@@ -580,7 +582,8 @@ pub(crate) fn send_user_message(
         let (thread_view, window) = wait_for_connection(thread_id, view, cx).await?;
         window.update(cx, |_, window, cx| {
             thread_view.update(cx, |thread_view, cx| {
-                thread_view.receive_message(vec![text_block(text)], window, cx)
+                let content = content(&thread_view.session_capabilities.read());
+                thread_view.receive_message(content, window, cx)
             })
         })?
     })
@@ -700,7 +703,7 @@ pub(crate) fn bring_back(side_chat: ThreadId, cx: &mut App) -> Task<Result<()>> 
     })
 }
 
-fn text_block(text: impl Into<String>) -> acp_v2::ContentBlock {
+pub(crate) fn text_block(text: impl Into<String>) -> acp_v2::ContentBlock {
     acp_v2::ContentBlock::Text(acp_v2::TextContent::new(text))
 }
 
