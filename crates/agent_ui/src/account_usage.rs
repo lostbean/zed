@@ -31,6 +31,8 @@ const RESET_TOLERANCE: TimeDelta = TimeDelta::minutes(5);
 const WEEK: TimeDelta = TimeDelta::days(7);
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longer than `REFRESH_TIMEOUT`, because an agent may have to be downloaded before it starts.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How long an account isn't picked when nothing says when it can be used again.
 const SET_ASIDE_TIME: TimeDelta = TimeDelta::minutes(10);
 const MAX_ERROR_LENGTH: usize = 200;
@@ -1302,10 +1304,17 @@ impl AccountUsageStore {
         let key = key.clone();
         record.refresh = Some(cx.spawn(async move |this, cx| {
             // The answer arrives through the connection's receiver, in order with notifications.
-            let read = Self::read_usage(this.clone(), &key, project, connecting, cx.clone())
-                .with_timeout(REFRESH_TIMEOUT, cx.background_executor())
-                .await;
-            let read = read.unwrap_or_else(|_| Err(anyhow!("the agent didn't answer in time")));
+            let read = async {
+                let connected = connecting
+                    .with_timeout(CONNECT_TIMEOUT, cx.background_executor())
+                    .await
+                    .map_err(|_| anyhow!("the agent didn't start in time"))?;
+                Self::read_usage(this.clone(), &key, project, connected, cx.clone())
+                    .with_timeout(REFRESH_TIMEOUT, cx.background_executor())
+                    .await
+                    .map_err(|_| anyhow!("the agent didn't answer in time"))?
+            }
+            .await;
             if let Err(error) = &read {
                 log::warn!("Failed to read the usage of {}: {error:#}", key.agent_id);
             }
@@ -1319,11 +1328,11 @@ impl AccountUsageStore {
         this: WeakEntity<Self>,
         key: &AccountKey,
         project: Entity<Project>,
-        connecting: Shared<Task<Result<AgentConnectedState, LoadError>>>,
+        connected: Result<AgentConnectedState, LoadError>,
         mut cx: AsyncApp,
     ) -> Result<()> {
         let cx = &mut cx;
-        let AgentConnectedState { connection } = match connecting.await {
+        let AgentConnectedState { connection } = match connected {
             Ok(connected) => connected,
             Err(error) => {
                 this.update(cx, |this, cx| this.failed_to_start(key, &error, cx))?;
@@ -2275,6 +2284,66 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(refresh(&store, &project, Ok(connection), cx), 0);
         assert_eq!(used(&store, &key(None), cx), Some(40.));
+    }
+
+    #[gpui::test]
+    async fn an_agent_that_is_still_being_installed_gets_more_time(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        let is_reading =
+            |cx: &TestAppContext| store.read_with(cx, |store, _| store.is_refreshing(&key(None)));
+        let error = |cx: &TestAppContext| {
+            store.read_with(cx, |store, _| {
+                Some(store.read_failure(&key(None))?.error.to_string())
+            })
+        };
+        let refresh_after = |delay: Duration, cx: &mut TestAppContext| {
+            let connected = AgentConnectedState {
+                connection: connection.clone(),
+            };
+            let connecting = cx
+                .foreground_executor
+                .spawn({
+                    let timer = cx.background_executor.timer(delay);
+                    async move {
+                        timer.await;
+                        Ok(connected)
+                    }
+                })
+                .shared();
+            store.update(cx, |store, cx| {
+                store.refresh_agents(
+                    vec![key(None).agent_id],
+                    &project,
+                    Duration::ZERO,
+                    |_, _| connecting.clone(),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+        };
+
+        // The time that the installation takes doesn't count as part of the read.
+        agent.hangs.set(true);
+        refresh_after(REFRESH_TIMEOUT * 2, cx);
+        cx.executor().advance_clock(REFRESH_TIMEOUT * 2);
+        cx.run_until_parked();
+        assert!(is_reading(cx));
+        assert_eq!(error(cx), None);
+        cx.executor().advance_clock(REFRESH_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(
+            error(cx).as_deref(),
+            Some("the agent didn't answer in time")
+        );
+
+        pass_refresh_interval(cx);
+        refresh_after(CONNECT_TIMEOUT * 2, cx);
+        cx.executor().advance_clock(CONNECT_TIMEOUT);
+        cx.run_until_parked();
+        assert!(!is_reading(cx));
+        assert_eq!(error(cx).as_deref(), Some("the agent didn't start in time"));
     }
 
     fn unusable(store: &Entity<AccountUsageStore>, cx: &TestAppContext) -> Option<Unusable> {
