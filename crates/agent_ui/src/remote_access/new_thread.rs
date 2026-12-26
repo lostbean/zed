@@ -7,7 +7,7 @@ use crate::{
     thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, ensure};
 use collections::{HashMap, HashSet};
 use fs::Fs;
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, EntityId, Global};
@@ -182,26 +182,14 @@ async fn find_project(
         }
         ProjectTarget::Folders(folders) => folders,
     };
-    ensure!(!folders.is_empty(), "Choose a folder.");
-    let fs = cx.update(|cx| <dyn Fs>::global(cx));
-    for folder in &folders {
-        ensure!(
-            folder.is_absolute() && fs.is_dir(folder).await,
-            "Zed can't find this folder: {}",
-            folder.display()
-        );
-    }
-    let (panel, window) = cx
-        .update(|cx| projects::open(PathList::new(&folders), cx))
-        .await
-        .map_err(|error| anyhow!("{error}"))?;
-    let panel = panel
-        .upgrade()
-        .context("The project was closed in Zed. Try again.")?;
-    Ok((panel, window))
+    projects::open_folders(&folders, cx).await
 }
 
-async fn find_agent(panel: &Entity<AgentPanel>, id: &str, cx: &mut AsyncApp) -> Result<Agent> {
+pub(crate) async fn find_agent(
+    panel: &Entity<AgentPanel>,
+    id: &str,
+    cx: &mut AsyncApp,
+) -> Result<Agent> {
     let executor = cx.background_executor().clone();
     let deadline = executor.now() + MAX_AGENT_WAIT;
     loop {

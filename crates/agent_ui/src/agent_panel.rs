@@ -41,6 +41,7 @@ use crate::account_usage::{self, AccountKey, AccountUsageStore};
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::agent_pools::{self, AgentChoice, ChosenAgent, PickReason, Place, PoolPick};
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::remote_access;
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
@@ -6004,6 +6005,33 @@ impl AgentPanelSiblingHost {
         })?
     }
 
+    /// Opens the other project that a new thread should start in.
+    async fn open_project(
+        caller_panel: &WeakEntity<AgentPanel>,
+        request: &agent::SiblingThreadRequest,
+        chosen: &ChosenAgent,
+        cx: &mut gpui::AsyncApp,
+    ) -> Result<(WeakEntity<AgentPanel>, gpui::AnyWindowHandle)> {
+        // The folders of a remote project are on another computer, where these paths would
+        // mean something else.
+        let is_local = caller_panel.read_with(cx, |panel, cx| panel.project.read(cx).is_local())?;
+        anyhow::ensure!(
+            is_local,
+            "Threads in other projects can only be created from a local project"
+        );
+        let (panel, window) = remote_access::open_folders(&request.project_folders, cx).await?;
+        remote_access::find_agent(&panel, chosen.agent.id().as_ref(), cx).await?;
+        if request.use_new_worktree {
+            // The repositories of a project that was just opened are only known after this.
+            panel
+                .read_with(cx, |panel, cx| {
+                    panel.project.read(cx).wait_for_initial_scan(cx)
+                })
+                .await;
+        }
+        Ok((panel.downgrade(), window))
+    }
+
     pub(crate) fn create_thread_on(
         &self,
         chosen: ChosenAgent,
@@ -6014,6 +6042,11 @@ impl AgentPanelSiblingHost {
         let panel = self.panel.clone();
         let window = self.window;
         cx.spawn(async move |cx| {
+            let (panel, window) = if request.project_folders.is_empty() {
+                (panel, window)
+            } else {
+                Self::open_project(&panel, &request, &chosen, cx).await?
+            };
             let initial_content = AgentInitialContent::ContentBlock {
                 blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     request.prompt.clone(),
@@ -6031,7 +6064,7 @@ impl AgentPanelSiblingHost {
             };
 
             // If the caller asked for a fresh worktree, open a new workspace
-            // backed by a linked git worktree of each git repo in the parent
+            // backed by a linked git worktree of each git repo in the source
             // project — the same flow the user gets when they pick "Create
             // worktree" from the worktree picker. The sibling thread is then
             // created inside the new workspace's agent panel, so it lives
@@ -9404,6 +9437,7 @@ mod tests {
             prompt: "Do the work".into(),
             agent_id: agent.map(str::to_string),
             model: None,
+            project_folders: Vec::new(),
             use_new_worktree: false,
             worktree_name: None,
             base_ref: None,
@@ -18106,6 +18140,7 @@ mod tests {
                     prompt: "Do the work".into(),
                     agent_id: None,
                     model: None,
+                    project_folders: Vec::new(),
                     use_new_worktree: false,
                     worktree_name: None,
                     base_ref: None,
@@ -18229,6 +18264,119 @@ mod tests {
             });
             assert!(sent.await.is_err());
         }
+    }
+
+    #[gpui::test]
+    async fn test_agents_create_threads_in_other_projects(cx: &mut TestAppContext) {
+        use agent::SiblingThreadHost as _;
+
+        init_test(cx);
+        let app_state = cx.update(|cx| {
+            let app_state = workspace::AppState::test(cx);
+            workspace::AppState::set_global(app_state.clone(), cx);
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            app_state
+        });
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                "/code",
+                json!({ "one": { "a.txt": "" }, "two": { "b.txt": "" } }),
+            )
+            .await;
+        let project = Project::test(app_state.fs.clone(), [Path::new("/code/one")], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let shown = window
+            .read_with(cx, |window, _| window.workspace().clone())
+            .expect("window");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let panel = shown.update_in(&mut cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        crate::test_support::open_thread_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let unregistered = active_session_id(&panel, &cx);
+        let creator_id = panel.update_in(&mut cx, |panel, window, cx| {
+            let options = CreateThreadOptions {
+                agent: Some(Agent::Stub),
+                ..Default::default()
+            };
+            panel.create_thread_with_options(options, AgentThreadSource::AgentPanel, window, cx)
+        });
+        cx.run_until_parked();
+        let creator = cx.update(|_, cx| {
+            let view = thread_family::open_view(creator_id, cx).expect("creator");
+            let thread = view.read(cx).root_thread(cx).expect("connected");
+            thread.read(cx).session_id().clone()
+        });
+        let host = cx.update(|window, _| {
+            AgentPanelSiblingHost::new(panel.downgrade(), window.window_handle())
+        });
+        let create =
+            async |caller: &acp_v2::SessionId, folder: &str, cx: &mut VisualTestContext| {
+                let request = agent::SiblingThreadRequest {
+                    title: "Child".into(),
+                    prompt: "Do the work".into(),
+                    agent_id: None,
+                    model: None,
+                    project_folders: vec![folder.into()],
+                    use_new_worktree: false,
+                    worktree_name: None,
+                    base_ref: None,
+                };
+                let created = host
+                    .create_sibling_thread(Some(caller.clone()), request, &mut cx.to_async())
+                    .await;
+                cx.run_until_parked();
+                created
+            };
+
+        for folder in ["two", "/code/missing", "/code/two/b.txt"] {
+            create(&creator, folder, &mut cx)
+                .await
+                .expect_err("not a folder");
+        }
+        let workspaces = |cx: &VisualTestContext| {
+            window
+                .read_with(cx, |window, _| {
+                    assert_eq!(window.workspace(), &shown, "the shown project stays");
+                    window.workspaces().cloned().collect::<Vec<_>>()
+                })
+                .expect("window")
+        };
+        assert_eq!(workspaces(&cx).len(), 1);
+
+        for _ in 0..2 {
+            create(&creator, "/code/two", &mut cx)
+                .await
+                .expect("create");
+        }
+        assert_eq!(workspaces(&cx).len(), 2, "the project is only opened once");
+        let children = cx.update(|_, cx| ThreadFamilies::created_by(creator_id, cx));
+        assert_eq!(children.len(), 2);
+        for (child_id, _) in children {
+            let folders = cx.update(|_, cx| {
+                let panel = ThreadFamilies::panel_of(child_id, cx).expect("panel");
+                let project = panel.read(cx).project().read(cx);
+                project
+                    .visible_worktrees(cx)
+                    .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(folders, [PathBuf::from("/code/two")]);
+        }
+
+        let error = create(&unregistered, "/code/two", &mut cx)
+            .await
+            .expect_err("the other project doesn't have this thread's agent");
+        assert!(error.to_string().contains("isn't available"), "{error}");
     }
 
     #[gpui::test]
@@ -19795,6 +19943,39 @@ mod tests {
         assert_eq!(second["isError"], false, "allowed for the thread: {second}");
         assert_eq!(created_by_creator(&mut cx).len(), 2);
 
+        request(
+            "tools/call",
+            call(
+                "create_thread",
+                json!({ "title": "Child", "prompt": "Work", "project_folders": ["/missing"] }),
+            ),
+        )
+        .await;
+        assert_eq!(
+            response().await["isError"],
+            true,
+            "the user isn't asked about a folder that doesn't exist"
+        );
+        let folder = panel.read_with(&cx, |panel, cx| {
+            let project = panel.project.read(cx);
+            let worktree = project.visible_worktrees(cx).next().expect("worktree");
+            worktree.read(cx).abs_path().to_path_buf()
+        });
+        request(
+            "tools/call",
+            call(
+                "create_thread",
+                json!({ "title": "Child", "prompt": "Work", "project_folders": [folder] }),
+            ),
+        )
+        .await;
+        answer("deny", &mut cx).await;
+        assert_eq!(
+            response().await["isError"],
+            true,
+            "always allowing the tool in this thread doesn't cover other projects"
+        );
+
         let creator_key = creator_id.to_key_string();
         request(
             "tools/call",
@@ -19873,6 +20054,7 @@ mod tests {
                         prompt: "Do the work".into(),
                         agent_id: None,
                         model: None,
+                        project_folders: Vec::new(),
                         use_new_worktree: false,
                         worktree_name: None,
                         base_ref: None,

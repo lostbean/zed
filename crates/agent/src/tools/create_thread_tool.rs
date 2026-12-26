@@ -4,10 +4,14 @@ use gpui::{App, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStream, ToolInput};
+use crate::{
+    AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStream, ToolInput,
+    ToolPermissionContext,
+};
 
 /// Create a new agent thread that runs in parallel with this one.
 ///
@@ -30,7 +34,8 @@ use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStr
 /// ### Prompt design
 /// The new thread has no access to this conversation's history. Include in `prompt`
 /// everything the new agent needs: goals, relevant file paths, constraints, and
-/// context. Assume the new thread starts from a blank slate in the same project.
+/// context. Assume the new thread starts from a blank slate in the same project,
+/// unless you set `project_folders`.
 ///
 /// ### Agent and model selection
 /// - If you don't know what agents or models are available, call `list_agents_and_models`.
@@ -42,10 +47,15 @@ use crate::{AgentTool, SiblingThreadRequest, ThreadEnvironment, ToolCallEventStr
 ///   accounts of one provider, and picks the account with the most room left. Prefer
 ///   the pool over one of its agents, unless the user asks for that agent.
 ///
+/// ### Other projects
+/// Set `project_folders` to start the thread in another project on this computer, such as
+/// a different repository. If the project isn't open, it is opened in the background. The
+/// user may be asked to approve this. You can still read and message the thread from here.
+///
 /// ### Worktree support
 /// Set `use_new_worktree` to true to spawn the sibling inside a brand-new
 /// workspace (a new tab) backed by linked git worktrees of each git
-/// repository in the current project. This mirrors what the user gets when
+/// repository in the project. This mirrors what the user gets when
 /// they manually pick "Create worktree" from the worktree picker.
 ///
 /// - The new workspace opens in its own tab; switch to it manually to see
@@ -86,8 +96,13 @@ pub struct CreateThreadToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 
+    /// The absolute paths of the folders of another project to start the thread in. This is
+    /// usually one folder, the root of a repository. Omit to use this thread's project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_folders: Vec<PathBuf>,
+
     /// If true, create the thread in a new git worktree rather than sharing
-    /// the parent's worktree. The project must contain a git repository.
+    /// the project's existing one. The project must contain a git repository.
     #[serde(default)]
     pub use_new_worktree: bool,
 
@@ -137,6 +152,15 @@ impl From<CreateThreadToolOutput> for LanguageModelToolResultContent {
     }
 }
 
+/// Names a project when asking the user about it.
+pub fn describe_folders(folders: &[PathBuf]) -> String {
+    folders
+        .iter()
+        .map(|folder| folder.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub struct CreateThreadTool {
     environment: Rc<dyn ThreadEnvironment>,
 }
@@ -175,7 +199,7 @@ impl AgentTool for CreateThreadTool {
     fn run(
         self: Arc<Self>,
         input: ToolInput<Self::Input>,
-        _event_stream: ToolCallEventStream,
+        event_stream: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
         cx.spawn(async move |cx| {
@@ -186,12 +210,27 @@ impl AgentTool for CreateThreadTool {
                     error: format!("Failed to receive tool input: {e}"),
                 })?;
 
+            if !input.project_folders.is_empty() {
+                let title = format!(
+                    "Create thread in {}: {}",
+                    describe_folders(&input.project_folders),
+                    input.title
+                );
+                let context = ToolPermissionContext::new(Self::NAME, vec![input.prompt.clone()]);
+                cx.update(|cx| event_stream.authorize(title, context, cx))
+                    .await
+                    .map_err(|error| CreateThreadToolOutput::Error {
+                        error: error.to_string(),
+                    })?;
+            }
+
             let title: SharedString = input.title.clone().into();
             let request = SiblingThreadRequest {
                 title: title.clone(),
                 prompt: input.prompt,
                 agent_id: input.agent,
                 model: input.model,
+                project_folders: input.project_folders,
                 use_new_worktree: input.use_new_worktree,
                 worktree_name: input.worktree_name,
                 base_ref: input.base_ref,

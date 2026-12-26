@@ -897,6 +897,9 @@ pub struct SiblingThreadRequest {
     /// Optional model override, as `provider/model-id`.
     /// Defaults to the user's configured default model for the agent.
     pub model: Option<String>,
+    /// The folders of the project to create the thread in, which is opened if necessary.
+    /// When empty, the thread is created in the project of the calling one.
+    pub project_folders: Vec<PathBuf>,
     /// Whether to create the thread in a new git worktree workspace.
     pub use_new_worktree: bool,
     /// Optional worktree directory name. When `None`, the UI generates a

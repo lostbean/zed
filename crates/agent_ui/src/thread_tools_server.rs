@@ -1,4 +1,4 @@
-use crate::{agent_panel::AgentPanelSiblingHost, thread_family};
+use crate::{agent_panel::AgentPanelSiblingHost, remote_access, thread_family};
 use acp_thread::{
     AcpThread, AuthorizationKind, PermissionOptions, RequestPermissionOutcome,
     SelectedPermissionOutcome,
@@ -8,7 +8,7 @@ use agent::{
     ListAgentsAndModelsTool, ListAgentsAndModelsToolInput, ListThreadsTool, ListThreadsToolInput,
     ManagedThread, ReadThreadTool, SendMessageToThreadTool, SendMessageToThreadToolInput,
     SiblingThreadHost, SiblingThreadRequest, ToolPermissionDecision,
-    decide_permission_from_settings,
+    decide_permission_from_settings, describe_folders,
 };
 use agent_client_protocol::{v1::schema as acp, v2::schema as acp_v2};
 use agent_servers::{SessionMcpServer, SessionMcpServerProvider};
@@ -126,6 +126,9 @@ impl Request for Ping {
 enum Ask {
     /// Not if settings allow the tool, or the user always allows it in this thread.
     UnlessAllowed,
+    /// Not if settings allow the tool. For threads in other projects, which always allowing the
+    /// tool in this thread doesn't cover.
+    UnlessAllowedInSettings,
     /// For threads that the agent didn't create, where approving one call says nothing about
     /// the next.
     EachTime,
@@ -182,7 +185,9 @@ impl Caller {
             ToolPermissionDecision::Deny(reason) => bail!(reason),
             _ if ask == Ask::EachTime => true,
             ToolPermissionDecision::Allow => false,
-            ToolPermissionDecision::Confirm => !self.always_allowed.borrow().contains(tool_name),
+            ToolPermissionDecision::Confirm => {
+                ask != Ask::UnlessAllowed || !self.always_allowed.borrow().contains(tool_name)
+            }
         };
         Ok(Permission {
             session_id,
@@ -392,15 +397,28 @@ impl McpServerTool for CreateThread {
     }
 
     async fn run(&self, input: Self::Input, cx: &mut AsyncApp) -> Result<ToolResponse<()>> {
-        let permission = self
-            .0
-            .permission(Self::NAME, &input.prompt, Ask::UnlessAllowed, cx)?;
+        let ask = if input.project_folders.is_empty() {
+            Ask::UnlessAllowed
+        } else {
+            Ask::UnlessAllowedInSettings
+        };
+        let permission = self.0.permission(Self::NAME, &input.prompt, ask, cx)?;
+        let place = if input.project_folders.is_empty() {
+            String::new()
+        } else {
+            remote_access::check_folders(&input.project_folders, cx).await?;
+            format!(" in {}", describe_folders(&input.project_folders))
+        };
         // Picked before asking, so that the user approves the account that is then used.
         let chosen = permission
             .host
             .choose_agent(Some(&permission.session_id), input.agent.as_deref(), cx)
             .await?;
-        let title = format!("Create thread with {}: {}", chosen.describe(), input.title);
+        let title = format!(
+            "Create thread{place} with {}: {}",
+            chosen.describe(),
+            input.title
+        );
         let info = self
             .0
             .run_with(
@@ -417,6 +435,7 @@ impl McpServerTool for CreateThread {
                             prompt: input.prompt,
                             agent_id: input.agent,
                             model: input.model,
+                            project_folders: input.project_folders,
                             use_new_worktree: input.use_new_worktree,
                             worktree_name: input.worktree_name,
                             base_ref: input.base_ref,

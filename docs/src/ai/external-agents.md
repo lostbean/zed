@@ -254,7 +254,7 @@ External agents can start other agent threads and work with them, using the same
 
 Zed then gives external agents an MCP server called `zed-threads` in every local project. It applies to threads you open after changing the setting.
 
-Zed asks before an external agent creates, messages, or stops a thread. To change that, use [tool permissions](./tool-permissions.md) for `create_thread`, `send_message_to_thread`, or `cancel_thread`. The agent may also ask, following its own permission settings.
+Zed asks before an external agent creates, messages, or stops a thread. To change that, use [tool permissions](./tool-permissions.md) for `create_thread`, `send_message_to_thread`, or `cancel_thread`. Always allowing `create_thread` in one thread doesn't cover other projects, so Zed keeps asking about those unless your settings allow the tool. The agent may also ask, following its own permission settings.
 
 With this setting on, you can also [reference any thread](./agent-panel.md#referencing-threads) in a message to an external agent.
 
