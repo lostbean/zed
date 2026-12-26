@@ -282,6 +282,15 @@ impl PickReason {
         }
     }
 
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Selected => "You chose the pool",
+            Self::ProjectDefault => "Project default",
+            Self::Parent => "Same pool as its parent",
+            Self::Named => "An agent chose the pool",
+        }
+    }
+
     pub(crate) fn parse(text: &str) -> Option<Self> {
         [
             Self::Selected,
@@ -376,38 +385,78 @@ impl Pick {
     }
 }
 
+/// The order in which a pool would use its accounts. Those at a limit come last, the first one to
+/// be usable again before the others.
+fn rank(candidates: &[Candidate], now: DateTime<Utc>) -> Vec<&Candidate> {
+    let mut ranked = candidates.iter().collect::<Vec<_>>();
+    // The sort is stable, so equal candidates stay in the order of the pool.
+    ranked.sort_by(|a, b| match (&a.allowance.reached, &b.allowance.reached) {
+        (None, None) => match (a.score(now), b.score(now)) {
+            (Some(a), Some(b)) => b.total_cmp(&a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.running.cmp(&b.running),
+        },
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(a), Some(b)) => {
+            (a.usable_at.is_none(), a.usable_at).cmp(&(b.usable_at.is_none(), b.usable_at))
+        }
+    });
+    ranked
+}
+
 /// `None` without candidates.
 fn pick(candidates: &[Candidate], now: DateTime<Utc>) -> Option<Pick> {
-    let descriptions = || candidates.iter().map(|it| it.describe(now)).collect();
-    let usable = candidates
-        .iter()
-        .filter(|candidate| candidate.allowance.reached.is_none());
-    // `min_by` keeps the first of equal candidates, which is the order of the pool.
-    let best = usable.min_by(|a, b| match (a.score(now), b.score(now)) {
-        (Some(a), Some(b)) => b.total_cmp(&a),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => a.running.cmp(&b.running),
-    });
-    if let Some(best) = best {
-        return Some(Pick {
-            account: best.account.clone(),
-            blocked: None,
-            candidates: descriptions(),
-        });
-    }
-    let usable_at = |candidate: &Candidate| candidate.allowance.reached.as_ref()?.usable_at;
-    let first = candidates.iter().min_by_key(|candidate| {
-        let usable_at = usable_at(candidate);
-        (usable_at.is_none(), usable_at)
-    })?;
+    let best = *rank(candidates, now).first()?;
     Some(Pick {
-        account: first.account.clone(),
-        blocked: Some(Blocked {
-            usable_at: usable_at(first),
+        account: best.account.clone(),
+        blocked: best.allowance.reached.as_ref().map(|reached| Blocked {
+            usable_at: reached.usable_at,
         }),
-        candidates: descriptions(),
+        candidates: candidates.iter().map(|it| it.describe(now)).collect(),
     })
+}
+
+/// How an account compares with the others right now.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Standing {
+    pub account: AgentId,
+    pub allowance: Allowance,
+    pub running: usize,
+    /// `None` when the usage is unknown.
+    pub score: Option<f64>,
+}
+
+impl Standing {
+    fn new(candidate: &Candidate, now: DateTime<Utc>) -> Self {
+        Self {
+            account: candidate.account.clone(),
+            allowance: candidate.allowance.clone(),
+            running: candidate.running,
+            score: candidate.score(now),
+        }
+    }
+
+    pub(crate) fn of_account(account: AgentId, project: &Entity<Project>, cx: &App) -> Self {
+        let now = Utc::now();
+        let candidate = candidate(account, now, project, cx, |account| {
+            ThreadFamilies::running_threads(account, cx)
+        });
+        Self::new(&candidate, now)
+    }
+
+    /// The accounts of a pool in the order in which it would use them.
+    pub(crate) fn in_pool(pool: &str, project: &Entity<Project>, cx: &App) -> Vec<Self> {
+        let now = Utc::now();
+        let candidates = candidates(pool, now, project, cx, |account| {
+            ThreadFamilies::running_threads(account, cx)
+        });
+        rank(&candidates, now)
+            .into_iter()
+            .map(|candidate| Self::new(candidate, now))
+            .collect()
+    }
 }
 
 /// Picks an account from the usage that is known now. `None` when the pool has no account in this
@@ -425,18 +474,35 @@ fn pick_with(
     running_threads: impl Fn(&AccountKey) -> usize,
 ) -> Option<Pick> {
     let now = Utc::now();
-    let candidates = accounts(pool, project, cx)
+    pick(&candidates(pool, now, project, cx, running_threads), now)
+}
+
+fn candidates(
+    pool: &str,
+    now: DateTime<Utc>,
+    project: &Entity<Project>,
+    cx: &App,
+    running_threads: impl Fn(&AccountKey) -> usize,
+) -> Vec<Candidate> {
+    accounts(pool, project, cx)
         .into_iter()
-        .map(|account| {
-            let key = AccountKey::new(account.clone(), project, cx);
-            Candidate {
-                allowance: allowance(&key, now, cx),
-                running: running_threads(&key),
-                account,
-            }
-        })
-        .collect::<Vec<_>>();
-    pick(&candidates, now)
+        .map(|account| candidate(account, now, project, cx, &running_threads))
+        .collect()
+}
+
+fn candidate(
+    account: AgentId,
+    now: DateTime<Utc>,
+    project: &Entity<Project>,
+    cx: &App,
+    running_threads: impl Fn(&AccountKey) -> usize,
+) -> Candidate {
+    let key = AccountKey::new(account.clone(), project, cx);
+    Candidate {
+        allowance: allowance(&key, now, cx),
+        running: running_threads(&key),
+        account,
+    }
 }
 
 fn allowance(account: &AccountKey, now: DateTime<Utc>, cx: &App) -> Allowance {
@@ -656,6 +722,7 @@ mod tests {
         Some(WeekLeft {
             percent_left,
             resets_at,
+            is_assumed: false,
         })
     }
 
@@ -719,6 +786,40 @@ mod tests {
                 "claude-acp"
             ]
         );
+    }
+
+    #[test]
+    fn accounts_rank_by_score_then_unknown_then_blocked() {
+        let candidates = [
+            blocked("later", Some("2026-12-24T10:00:00Z")),
+            candidate("unknown", None, 0),
+            blocked("earlier", Some("2026-12-23T22:00:00Z")),
+            candidate("low", week(10., now() + TimeDelta::days(5)), 0),
+            candidate("high", week(90., now() + TimeDelta::days(5)), 1),
+        ];
+        let ranked = rank(&candidates, now())
+            .into_iter()
+            .map(|candidate| candidate.account.0.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(ranked, ["high", "low", "unknown", "earlier", "later"]);
+    }
+
+    #[test]
+    fn pace_compares_with_an_even_week() {
+        let pace = |percent_left, days_left| {
+            week(percent_left, now() + TimeDelta::days(days_left))
+                .and_then(|week| week.pace(now()))
+                .map(|pace| pace.round())
+        };
+        assert_eq!(pace(60., 1), Some(-46.));
+        assert_eq!(pace(40., 4), Some(17.));
+        assert_eq!(pace(100., 7), Some(0.));
+        let assumed = WeekLeft {
+            percent_left: 40.,
+            resets_at: now() + TimeDelta::days(7),
+            is_assumed: true,
+        };
+        assert_eq!(assumed.pace(now()), None);
     }
 
     #[test]

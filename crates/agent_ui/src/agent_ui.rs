@@ -5,6 +5,7 @@ mod agent_diff;
 mod agent_panel;
 mod agent_pools;
 mod agent_registry_ui;
+mod agent_usage_page;
 mod completion_provider;
 mod config_options;
 mod context_server_configuration;
@@ -78,6 +79,7 @@ pub use crate::agent_panel::{
     AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
+use crate::agent_usage_page::AgentUsagePage;
 pub use crate::message_editor::MessageEditorEvent;
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
@@ -295,6 +297,9 @@ actions!(
     [
         /// Copies the code that lets another device control your agent threads.
         CopyRemoteAccessCode,
+        /// Shows how much is left of the accounts of your external agents, and which one each
+        /// pool would use next.
+        ViewUsage,
         /// Toggles the menu to create new agent threads.
         ToggleNewThreadMenu,
         /// Toggles the options menu for agent settings and preferences.
@@ -729,6 +734,12 @@ pub fn init(
                 }
             },
         );
+    })
+    .detach();
+    cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
+        workspace.register_action(|workspace, _: &ViewUsage, window, cx| {
+            AgentUsagePage::open(workspace, window, cx);
+        });
     })
     .detach();
     cx.observe_new(ManageProfilesModal::register).detach();

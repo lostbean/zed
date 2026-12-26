@@ -153,6 +153,15 @@ Zed picks the account like this:
 - Each thread that is running on an account lowers that account's rank, so that threads started together are spread out.
 - An account whose usage isn't known comes after those with known usage.
 
+To see this order, choose `View Usage` in the new-thread menu, or run {#action agent::ViewUsage}. The tab lists the accounts of each pool, the next one first, with:
+
+- **Left This Week** and **Resets**: how much of the weekly limit is left, and until when. For an account at a limit, **Resets** shows when it can be used again.
+- **Running**: the threads that are working on the account in Zed.
+- **Pace**: the account's use compared with using the week evenly. `46% behind` means that 46% of the week's allowance would be left at the reset if you used an even share each day from now on.
+- **Priority**: the number that Zed compares. It is the percentage left per day until the reset, divided by the running threads plus one.
+
+The tab also shows the agents that are in no pool, and which accounts the latest threads from pools got and why. Hover over an account to see all of its limits. The numbers update while the agents work. To read them again from every agent, click `Read Again`.
+
 A thread keeps its account once you have sent the first message. If the account reaches its limit before that, Zed moves your draft to another account when you send it. If every account is at its limit, nothing is sent, and Zed shows when the first one can be used again.
 
 When a thread from a pool [creates another thread](#thread-tools), Zed picks an account from the same pool for it, unless the agent names a different agent or pool.

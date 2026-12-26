@@ -28,7 +28,7 @@ use util::ResultExt as _;
 /// Providers report slightly different reset times for one window.
 const RESET_TOLERANCE: TimeDelta = TimeDelta::minutes(5);
 const WEEK: TimeDelta = TimeDelta::days(7);
-const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One provider login. An agent on a remote host can be signed in to another subscription than
@@ -210,12 +210,14 @@ impl LimitUsage {
             return Some(WeekLeft {
                 percent_left: (100. - self.used_percent?).clamp(0., 100.),
                 resets_at: now + WEEK,
+                is_assumed: true,
             });
         };
         if resets_at > now {
             return Some(WeekLeft {
                 percent_left: (100. - self.used_percent?).clamp(0., 100.),
                 resets_at,
+                is_assumed: false,
             });
         }
         while resets_at <= now {
@@ -224,6 +226,7 @@ impl LimitUsage {
         Some(WeekLeft {
             percent_left: 100.,
             resets_at,
+            is_assumed: true,
         })
     }
 
@@ -294,6 +297,20 @@ pub(crate) struct Allowance {
 pub(crate) struct WeekLeft {
     pub percent_left: f64,
     pub resets_at: DateTime<Utc>,
+    /// Whether the agent hasn't reported this reset time.
+    pub is_assumed: bool,
+}
+
+impl WeekLeft {
+    /// How much more of the week is used than if it were used evenly, in percent of the week.
+    /// Negative when allowance would be left at the reset.
+    pub(crate) fn pace(&self, now: DateTime<Utc>) -> Option<f64> {
+        if self.is_assumed {
+            return None;
+        }
+        let time_left = (self.resets_at - now).as_seconds_f64() / WEEK.as_seconds_f64();
+        Some(100. * time_left.clamp(0., 1.) - self.percent_left)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -785,6 +802,11 @@ impl AccountUsageStore {
         Some(&self.accounts.get(key)?.usage)
     }
 
+    /// `None` until the agent has connected.
+    pub(crate) fn reports_quota(&self, key: &AccountKey) -> Option<bool> {
+        self.accounts.get(key)?.reports_quota
+    }
+
     /// The usage without the login. `None` when the agent is known not to report usage.
     pub fn usage_for_agents(&self, key: &AccountKey) -> Option<agent::AgentUsage> {
         let record = self.accounts.get(key)?;
@@ -944,13 +966,13 @@ impl AccountUsageStore {
         }
     }
 
-    /// Reads the usage of every external agent in the project whose last read isn't recent, and
-    /// connects the agents that aren't connected yet.
-    /// Reads the usage of the given agents that weren't read recently.
+    /// Reads the usage of the given agents whose last read is older than `max_age`, and connects
+    /// the ones that aren't connected yet.
     pub fn refresh_agents(
         &mut self,
         agent_ids: impl IntoIterator<Item = AgentId>,
         project: &Entity<Project>,
+        max_age: Duration,
         connect: impl Fn(AgentId, &mut App) -> Shared<Task<Result<AgentConnectedState, LoadError>>>,
         cx: &mut Context<Self>,
     ) {
@@ -962,7 +984,7 @@ impl AccountUsageStore {
             self.accounts
                 .entry(key.clone())
                 .or_insert_with(AccountRecord::new);
-            if self.is_refresh_due(&key, cx) {
+            if self.is_refresh_due(&key, max_age, cx) {
                 let connecting = connect(agent_id, cx);
                 self.start_refresh(&key, project.clone(), connecting, cx);
             }
@@ -997,19 +1019,19 @@ impl AccountUsageStore {
         }
     }
 
-    fn is_refresh_due(&self, key: &AccountKey, cx: &App) -> bool {
+    fn is_refresh_due(&self, key: &AccountKey, max_age: Duration, cx: &App) -> bool {
         let now = cx.background_executor().now();
         self.accounts.get(key).is_some_and(|record| {
             record.refresh.is_none()
                 && record
                     .last_attempt
                     .as_ref()
-                    .is_none_or(|attempt| now.duration_since(attempt.ended) > REFRESH_INTERVAL)
+                    .is_none_or(|attempt| now.duration_since(attempt.ended) > max_age)
         })
     }
 
     fn refresh_connected_account_if_due(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
-        if self.is_refresh_due(key, cx) {
+        if self.is_refresh_due(key, REFRESH_INTERVAL, cx) {
             self.refresh_connected_account(key, cx);
         }
     }
@@ -1883,6 +1905,7 @@ mod tests {
             store.refresh_agents(
                 agent_ids.collect::<Vec<_>>(),
                 project,
+                REFRESH_INTERVAL,
                 |_, _| {
                     connects.set(connects.get() + 1);
                     let connected = connected.clone();

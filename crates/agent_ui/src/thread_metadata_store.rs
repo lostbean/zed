@@ -1481,6 +1481,10 @@ impl ThreadMetadataStore {
         self.pool_picks.get(&thread_id)
     }
 
+    pub(crate) fn pool_picks(&self) -> impl Iterator<Item = (ThreadId, &PoolPick)> {
+        self.pool_picks.iter().map(|(id, pick)| (*id, pick))
+    }
+
     pub(crate) fn set_pool_pick(
         &mut self,
         thread_id: ThreadId,

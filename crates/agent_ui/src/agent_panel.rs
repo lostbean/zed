@@ -2071,6 +2071,19 @@ impl AgentPanel {
         }
     }
 
+    /// Reads the usage of the project's external agents whose last read is older than `max_age`.
+    pub(crate) fn refresh_usage(&self, max_age: Duration, cx: &mut App) {
+        refresh_account_usage(
+            external_agents(&self.project, cx),
+            &self.project,
+            max_age,
+            &self.connection_store,
+            &self.fs,
+            &self.thread_store,
+            cx,
+        );
+    }
+
     /// Reads the usage of the pool's accounts that weren't read recently.
     fn refresh_pool(&self, pool: &str, cx: &mut App) -> Vec<AccountKey> {
         let accounts = agent_pools::accounts(pool, &self.project, cx);
@@ -2081,6 +2094,7 @@ impl AgentPanel {
         refresh_account_usage(
             accounts,
             &self.project,
+            account_usage::REFRESH_INTERVAL,
             &self.connection_store,
             &self.fs,
             &self.thread_store,
@@ -6264,6 +6278,7 @@ impl agent::SiblingThreadHost for AgentPanelSiblingHost {
         refresh_account_usage(
             external_agents,
             &project,
+            account_usage::REFRESH_INTERVAL,
             &connection_store,
             &fs,
             &thread_store,
@@ -6378,6 +6393,7 @@ fn option_value(option: &acp_v2::SessionConfigOption) -> Option<acp_v2::SessionC
 fn refresh_account_usage(
     agent_ids: Vec<AgentId>,
     project: &Entity<Project>,
+    max_age: Duration,
     connection_store: &Entity<AgentConnectionStore>,
     fs: &Arc<dyn Fs>,
     thread_store: &Entity<ThreadStore>,
@@ -6390,6 +6406,7 @@ fn refresh_account_usage(
         usage_store.refresh_agents(
             agent_ids,
             project,
+            max_age,
             |agent_id, cx| {
                 let agent = Agent::Custom { id: agent_id };
                 let server = agent.server(fs.clone(), thread_store.clone());
@@ -7398,6 +7415,7 @@ impl AgentPanel {
                 refresh_account_usage(
                     external_agents,
                     &project,
+                    account_usage::REFRESH_INTERVAL,
                     &connection_store,
                     &fs,
                     &thread_store,
@@ -7632,6 +7650,7 @@ impl AgentPanel {
                         )
                         .when(agent_pools::can_have_default(&project, cx), |menu| {
                             let workspace = workspace.clone();
+                            let menu = menu.action("View Usage", Box::new(crate::ViewUsage));
                             menu.entry("Change Project Default…", None, move |window, cx| {
                                 let panel = workspace.upgrade().and_then(|workspace| {
                                     workspace.read(cx).panel::<AgentPanel>(cx)
@@ -10188,6 +10207,61 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(active_agent(&panel, cx), custom(FIRST));
+    }
+
+    #[gpui::test]
+    async fn test_usage_page_shows_the_order_of_a_pool(cx: &mut TestAppContext) {
+        use crate::agent_usage_page::AgentUsagePage;
+
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| install_custom_agent("other", cx));
+        cx.run_until_parked();
+        report_week(&panel, FIRST, 80., cx);
+        report_week(&panel, SECOND, 30., cx);
+        let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().expect("open"));
+        let open = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, AgentUsagePage::open);
+            cx.run_until_parked();
+            let pages = workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .items_of_type::<AgentUsagePage>(cx)
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(pages.len(), 1);
+            pages[0].clone()
+        };
+        let page = open(cx);
+        assert_eq!(open(cx), page, "the open page is shown again");
+        let names = |accounts: &[crate::agent_usage_page::AccountRow]| {
+            accounts
+                .iter()
+                .map(|account| account.name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let report = page.read_with(cx, |page, cx| page.report(cx));
+        assert_eq!(report.pools.len(), 1);
+        assert_eq!(names(&report.pools[0].accounts), [SECOND, FIRST]);
+        assert_eq!(report.pools[0].accounts[0].left, "70%");
+        assert_eq!(names(&report.other_agents), ["other"]);
+        assert_eq!(report.picks, []);
+
+        start_pool_thread(&panel, cx);
+        let report = page.read_with(cx, |page, cx| page.report(cx));
+        assert_eq!(report.picks, [], "a draft can still move");
+        send_message(&panel, cx);
+        report_week(&panel, FIRST, 100., cx);
+        let report = page.read_with(cx, |page, cx| page.report(cx));
+        let pool = &report.pools[0];
+        assert_eq!(pool.available, 1);
+        assert_eq!(pool.accounts[0].running, 1);
+        assert_eq!(pool.accounts[1].left, "Limit reached");
+        assert_eq!(report.picks.len(), 1);
+        assert_eq!(
+            (report.picks[0].account.as_ref(), report.picks[0].reason),
+            (SECOND, "You chose the pool")
+        );
     }
 
     #[gpui::test]
