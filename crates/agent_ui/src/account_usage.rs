@@ -1449,15 +1449,8 @@ pub(crate) fn menu_label(name: SharedString, key: &AccountKey, cx: &App) -> Shar
     };
     let store = store.read(cx);
     let now = Utc::now();
-    let unusable = store.allowance(key, now).unusable;
-    let suffix = match unusable.map(|unusable| (unusable.obstacle, unusable.usable_at)) {
-        Some((Obstacle::NeedsSignIn, _)) => Some("needs sign-in".into()),
-        Some((Obstacle::FailedToStart(_), _)) => Some("couldn't start".into()),
-        Some((Obstacle::Limit, Some(usable_at))) => Some(format!(
-            "limit reached, resets {}",
-            format_reset(usable_at, &Local)
-        )),
-        Some((Obstacle::Limit, None)) => Some("limit reached".into()),
+    let suffix = match store.allowance(key, now).unusable {
+        Some(unusable) => Some(describe_unusable(&unusable)),
         None => store
             .usage(key)
             .and_then(|usage| usage.menu_suffix(now, &Local)),
@@ -1465,6 +1458,34 @@ pub(crate) fn menu_label(name: SharedString, key: &AccountKey, cx: &App) -> Shar
     match suffix {
         Some(suffix) => format!("{name} · {suffix}").into(),
         None => name,
+    }
+}
+
+fn describe_unusable(unusable: &Unusable) -> String {
+    match (&unusable.obstacle, unusable.usable_at) {
+        (Obstacle::NeedsSignIn, _) => "needs sign-in".into(),
+        (Obstacle::FailedToStart(_), _) => "couldn't start".into(),
+        (Obstacle::Limit, Some(usable_at)) => {
+            format!("limit reached, resets {}", format_reset(usable_at, &Local))
+        }
+        (Obstacle::Limit, None) => "limit reached".into(),
+    }
+}
+
+/// What is left of an account's week and until when, or why it can't be used.
+pub(crate) fn describe_allowance(allowance: &Allowance, is_reading: bool) -> String {
+    match (&allowance.unusable, &allowance.week) {
+        (Some(unusable), _) => describe_unusable(unusable),
+        (None, Some(week)) => {
+            let left = format!("{:.0}% left", week.percent_left.floor());
+            if week.is_assumed {
+                left
+            } else {
+                format!("{left}, resets {}", format_reset(week.resets_at, &Local))
+            }
+        }
+        (None, None) if is_reading => "reading usage…".into(),
+        (None, None) => "usage not known".into(),
     }
 }
 

@@ -41,6 +41,9 @@ use crate::account_usage::{self, AccountKey, AccountUsageStore};
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::agent_pools::{self, AgentChoice, ChosenAgent, PickReason, Place, PoolPick};
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::new_entry_menu::{
+    NewEntry, choice_entry_with_icon, display_name, rebuild_when_usage_changes,
+};
 use crate::remote_access;
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
@@ -2759,15 +2762,57 @@ impl AgentPanel {
         self.activate_selected_thread(focus, source, window, cx);
     }
 
+    /// What `activate_new_thread` or its counterpart for terminals would start now.
+    pub(crate) fn next_entry(&self, cx: &App) -> NewEntry {
+        if self.should_create_terminal_for_new_entry(cx) {
+            return NewEntry::Terminal;
+        }
+        let default =
+            agent_pools::project_default(&self.project, cx).filter(|_| !self.has_taken_over_choice);
+        NewEntry::Thread(default.unwrap_or_else(|| self.selected_choice(cx)))
+    }
+
+    /// Makes the panel of a worktree that is created next open with a thread and not a terminal.
+    pub fn prefer_threads(&mut self, cx: &mut Context<Self>) {
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+    }
+
+    pub(crate) fn refresh_old_usage(this: &Entity<Self>, cx: &mut App) {
+        let panel = this.read(cx);
+        let project = panel.project.clone();
+        let connection_store = panel.connection_store.clone();
+        let fs = panel.fs.clone();
+        let thread_store = panel.thread_store.clone();
+        refresh_account_usage(
+            external_agents(&project, cx),
+            &project,
+            account_usage::REFRESH_INTERVAL,
+            &connection_store,
+            &fs,
+            &thread_store,
+            cx,
+        );
+    }
+
     /// Starts a new thread from a choice that was made for this thread only.
-    fn new_thread_from(
+    pub fn new_thread_from(
         &mut self,
         choice: AgentChoice,
+        source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_open_project(cx) && self.select_choice(choice, PickReason::Selected, cx) {
-            self.activate_selected_thread(true, AgentThreadSource::AgentPanel, window, cx);
+        if !self.has_open_project(cx) {
+            return;
+        }
+        if let AgentChoice::Pool(pool) = &choice
+            && agent_pools::accounts(pool, &self.project, cx).is_empty()
+        {
+            self.show_empty_pool_error(pool, cx);
+            return;
+        }
+        if self.select_choice(choice, PickReason::Selected, cx) {
+            self.activate_selected_thread(true, source, window, cx);
         }
     }
 
@@ -2944,7 +2989,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let choice = AgentChoice::Agent(action.agent.clone().into());
-        self.new_thread_from(choice, window, cx);
+        self.new_thread_from(choice, AgentThreadSource::AgentPanel, window, cx);
     }
 
     pub(crate) fn new_pool_thread(
@@ -2953,14 +2998,8 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
-            return;
-        }
-        if agent_pools::accounts(&pool, &self.project, cx).is_empty() {
-            self.show_empty_pool_error(&pool, cx);
-            return;
-        }
-        self.new_thread_from(AgentChoice::Pool(pool), window, cx);
+        let choice = AgentChoice::Pool(pool);
+        self.new_thread_from(choice, AgentThreadSource::AgentPanel, window, cx);
     }
 
     fn show_empty_pool_error(&self, pool: &str, cx: &mut App) {
@@ -7512,16 +7551,15 @@ impl AgentPanel {
                 .unwrap_or_default();
 
             let focus_handle = focus_handle.clone();
-            let agent_server_store = agent_server_store;
             let project = self.project.clone();
             let connection_store = self.connection_store.clone();
             let fs = self.fs.clone();
             let thread_store = self.thread_store.clone();
 
             Rc::new(move |window, cx| {
-                let external_agents = external_agents(&project, cx);
+                let agent_ids = external_agents(&project, cx);
                 refresh_account_usage(
-                    external_agents,
+                    agent_ids,
                     &project,
                     account_usage::REFRESH_INTERVAL,
                     &connection_store,
@@ -7531,12 +7569,10 @@ impl AgentPanel {
                 );
                 let focus_handle = focus_handle.clone();
                 let workspace = workspace.clone();
-                let agent_server_store = agent_server_store.clone();
                 let is_agent_selected = is_agent_selected.clone();
                 let selected_choice = selected_choice.clone();
                 let project = project.clone();
                 let menu = ContextMenu::build_persistent(window, cx, move |menu, _window, cx| {
-                    let usage_store = AccountUsageStore::try_global(cx);
                     let aside_side = crate::ui::documentation_aside_side(cx);
                     menu.keep_open_on_confirm(false)
                         .context(focus_handle.clone())
@@ -7559,6 +7595,7 @@ impl AgentPanel {
                                                     panel.update(cx, |panel, cx| {
                                                         panel.new_thread_from(
                                                             AgentChoice::Agent(Agent::NativeAgent),
+                                                            AgentThreadSource::AgentPanel,
                                                             window,
                                                             cx,
                                                         );
@@ -7602,33 +7639,11 @@ impl AgentPanel {
                             )
                         })
                         .map(|mut menu| {
-                            let agent_server_store = agent_server_store.read(cx);
-                            let registry_store = project::AgentRegistryStore::try_global(cx);
-                            let registry_store_ref = registry_store.as_ref().map(|s| s.read(cx));
-
-                            struct AgentMenuItem {
-                                id: AgentId,
-                                display_name: SharedString,
-                            }
-
-                            let agent_items = agent_server_store
-                                .external_agents()
-                                .map(|agent_id| {
-                                    let display_name = agent_server_store
-                                        .agent_display_name(agent_id)
-                                        .or_else(|| {
-                                            registry_store_ref
-                                                .as_ref()
-                                                .and_then(|store| store.agent(agent_id))
-                                                .map(|a| a.name().clone())
-                                        })
-                                        .unwrap_or_else(|| agent_id.0.clone());
-                                    AgentMenuItem {
-                                        id: agent_id.clone(),
-                                        display_name,
-                                    }
+                            let agent_ids = external_agents(&project, cx)
+                                .into_iter()
+                                .sorted_by_cached_key(|id| {
+                                    display_name(id, &project, cx).to_lowercase()
                                 })
-                                .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
                                 .collect::<Vec<_>>();
 
                             let pools = agent_pools::pool_names(&project, cx);
@@ -7636,34 +7651,17 @@ impl AgentPanel {
                                 menu = menu.separator().header("Pools");
                             }
                             for pool in pools {
-                                let pick = agent_pools::pick_account(&pool, &project, cx);
-                                let missing = agent_pools::missing_accounts(&pool, &project, cx);
-                                let details = agent_pools::describe_accounts(
-                                    pick.as_ref(),
-                                    &missing,
+                                let entry = choice_entry_with_icon(
+                                    &AgentChoice::Pool(pool.clone()),
                                     &project,
+                                    aside_side,
                                     cx,
-                                );
-                                let entry = ContextMenuEntry::new(agent_pools::menu_label(
-                                    &pool,
-                                    pick.as_ref(),
-                                    missing.len(),
-                                ))
-                                .documentation_aside(aside_side, move |_| {
-                                    v_flex()
-                                        .gap_1()
-                                        .children(details.iter().map(|line| {
-                                            Label::new(line.clone()).size(LabelSize::Small)
-                                        }))
-                                        .into_any_element()
-                                })
+                                )
                                 .when(
                                     !showing_terminal
                                         && selected_choice == AgentChoice::Pool(pool.clone()),
                                     |this| this.action(Box::new(NewThread)),
                                 )
-                                .icon(IconName::Split)
-                                .icon_color(Color::Muted)
                                 .disabled(is_via_collab)
                                 .handler({
                                     let workspace = workspace.clone();
@@ -7681,70 +7679,42 @@ impl AgentPanel {
                                 menu = menu.item(entry);
                             }
 
-                            if !agent_items.is_empty() {
+                            if !agent_ids.is_empty() {
                                 menu = menu.separator().header("External Agents");
                             }
-                            for item in &agent_items {
-                                let key = AccountKey::new(item.id.clone(), &project, cx);
-                                let usage = usage_store
-                                    .as_ref()
-                                    .and_then(|store| store.read(cx).usage(&key).cloned());
-                                let mut entry = ContextMenuEntry::new(account_usage::menu_label(
-                                    item.display_name.clone(),
-                                    &key,
-                                    cx,
-                                ))
-                                .documentation_aside(aside_side, move |_| {
-                                    account_usage::render_details(usage.as_ref())
+                            for agent_id in agent_ids {
+                                let choice = AgentChoice::Agent(Agent::Custom {
+                                    id: agent_id.clone(),
                                 });
-
-                                let icon_path =
-                                    agent_server_store.agent_icon(&item.id).or_else(|| {
-                                        registry_store_ref
-                                            .as_ref()
-                                            .and_then(|store| store.agent(&item.id))
-                                            .and_then(|a| a.icon_path().cloned())
-                                    });
-
-                                if let Some(icon_path) = icon_path {
-                                    entry = entry.custom_icon_svg(icon_path);
-                                } else {
-                                    entry = entry.icon(IconName::Sparkle);
-                                }
-
-                                entry = entry
-                                    .when(
-                                        !showing_terminal
-                                            && is_agent_selected(Agent::Custom {
-                                                id: item.id.clone(),
-                                            }),
-                                        |this| this.action(Box::new(NewThread)),
-                                    )
-                                    .icon_color(Color::Muted)
-                                    .disabled(is_via_collab)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        let agent_id = item.id.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_external_agent_thread(
-                                                                &NewExternalAgentThread {
-                                                                    agent: agent_id.clone(),
-                                                                },
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
+                                let entry =
+                                    choice_entry_with_icon(&choice, &project, aside_side, cx)
+                                        .when(
+                                            !showing_terminal && selected_choice == choice,
+                                            |this| this.action(Box::new(NewThread)),
+                                        )
+                                        .disabled(is_via_collab)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) =
+                                                            workspace.panel::<AgentPanel>(cx)
+                                                        {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.new_external_agent_thread(
+                                                                    &NewExternalAgentThread {
+                                                                        agent: agent_id.clone(),
+                                                                    },
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                                }
                                             }
-                                        }
-                                    });
+                                        });
 
                                 menu = menu.item(entry);
                             }
@@ -7778,14 +7748,7 @@ impl AgentPanel {
                             })
                         })
                 });
-                if let Some(usage_store) = AccountUsageStore::try_global(cx) {
-                    menu.update(cx, |_, cx| {
-                        cx.observe_in(&usage_store, window, |menu, _, window, cx| {
-                            menu.rebuild(window, cx);
-                        })
-                        .detach();
-                    });
-                }
+                rebuild_when_usage_changes(&menu, window, cx);
                 Some(menu)
             })
         };
@@ -10651,6 +10614,61 @@ mod tests {
         cx.simulate_click(entry.center(), Modifiers::default());
         cx.run_until_parked();
         assert_eq!(active_agent(&panel, &cx), custom(SECOND));
+    }
+
+    #[gpui::test]
+    async fn test_menus_describe_what_a_choice_can_use(cx: &mut TestAppContext) {
+        let (panel, _connections, mut cx) = setup_pool(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| set_pool("Claude Pool", Some(&[FIRST, SECOND, "gone"]), cx));
+        let describe = |choice: AgentChoice, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                agent_pools::describe_choice(&choice, &panel.read(cx).project, cx)
+                    .into_iter()
+                    .map(|line| {
+                        let status = line.status.split(", resets").next().unwrap_or_default();
+                        (line.name.to_string(), status.to_string(), line.is_next)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let pool = || AgentChoice::Pool("Claude Pool".into());
+        let line = |name: &str, status: &str, is_next: bool| {
+            (name.to_string(), status.to_string(), is_next)
+        };
+        let gone = || line("gone", "not found in this project", false);
+
+        report_week(&panel, FIRST, 70., cx);
+        assert_eq!(
+            describe(pool(), cx),
+            [
+                line(FIRST, "30% left", true),
+                line(SECOND, "usage not known", false),
+                gone()
+            ]
+        );
+        report_week(&panel, SECOND, 20., cx);
+        assert_eq!(
+            describe(pool(), cx),
+            [
+                line(SECOND, "80% left", true),
+                line(FIRST, "30% left", false),
+                gone()
+            ]
+        );
+        report_week(&panel, FIRST, 100., cx);
+        report_week(&panel, SECOND, 100., cx);
+        let blocked = describe(pool(), cx);
+        assert_eq!(blocked.len(), 3);
+        for (_, status, is_next) in &blocked[..2] {
+            assert_eq!((status.as_str(), *is_next), ("limit reached", false));
+        }
+
+        assert_eq!(
+            describe(AgentChoice::Agent(custom(FIRST)), cx),
+            [line("Weekly limit", "limit reached", false)]
+        );
+        assert_eq!(describe(AgentChoice::Agent(Agent::NativeAgent), cx), []);
     }
 
     #[test]

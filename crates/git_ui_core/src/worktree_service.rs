@@ -695,7 +695,19 @@ pub fn handle_create_worktree(
     fallback_focused_dock: Option<DockPosition>,
     cx: &mut gpui::Context<Workspace>,
 ) {
-    let task = create_worktree_workspace_inner(
+    create_worktree_and_switch(workspace, action, window, fallback_focused_dock, cx)
+        .detach_and_log_err(cx);
+}
+
+/// Same as [`handle_create_worktree`], but returns the new workspace once it is shown.
+pub fn create_worktree_and_switch(
+    workspace: &mut Workspace,
+    action: &zed_actions::CreateWorktree,
+    window: &mut gpui::Window,
+    fallback_focused_dock: Option<DockPosition>,
+    cx: &mut gpui::Context<Workspace>,
+) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
+    create_worktree_workspace_inner(
         workspace,
         action,
         window,
@@ -704,8 +716,7 @@ pub fn handle_create_worktree(
         // The user explicitly asked to create a worktree, so foreground it.
         true,
         cx,
-    );
-    task.detach_and_log_err(cx);
+    )
 }
 
 /// Outcome of [`create_worktree_workspace`].

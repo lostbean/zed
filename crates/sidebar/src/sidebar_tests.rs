@@ -3719,6 +3719,201 @@ async fn test_new_entry_noops_without_open_project(cx: &mut TestAppContext) {
     );
 }
 
+const ACCOUNTS: [&str; 2] = ["claude-work", "claude-personal"];
+
+fn install_pool(cx: &mut App) {
+    SettingsStore::update_global(cx, |store, cx| {
+        store.update_user_settings(cx, |content| {
+            for account in ACCOUNTS {
+                content.agent_servers.get_or_insert_default().insert(
+                    account.to_string(),
+                    settings::CustomAgentServerSettings::Custom {
+                        path: PathBuf::from("/usr/bin/fake-agent"),
+                        args: Vec::new(),
+                        env: Default::default(),
+                        default_mode: None,
+                        default_config_options: Default::default(),
+                        favorite_config_option_values: Default::default(),
+                    },
+                );
+            }
+            content.agent_pools.get_or_insert_default().insert(
+                "Claude Pool".to_string(),
+                settings::AgentPoolContent {
+                    agents: Some(ACCOUNTS.map(String::from).to_vec()),
+                },
+            );
+        });
+    });
+}
+
+fn open_new_thread_menu(sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    let handle = sidebar.read_with(cx, |sidebar, _| {
+        sidebar.project_header_new_thread_menu_handles[&0].clone()
+    });
+    cx.update(|window, cx| handle.show(window, cx));
+    cx.run_until_parked();
+}
+
+#[track_caller]
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+fn selected_agent(panel: &Entity<AgentPanel>, cx: &VisualTestContext) -> String {
+    panel.read_with(cx, |panel, cx| panel.selected_agent(cx).id().0.to_string())
+}
+
+#[gpui::test]
+async fn test_new_thread_menu_chooses_the_agent_for_one_thread(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    cx.update(|_, cx| install_pool(cx));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+    // Without a choice, the menu starts what the panel would start.
+    open_new_thread_menu(&sidebar, cx);
+    click("NEW_THREAD_IN-0", cx);
+    assert_eq!(selected_agent(&panel, cx), ZED_AGENT_ID.as_ref());
+
+    open_new_thread_menu(&sidebar, cx);
+    click("NEW_ENTRY_CHOOSER", cx);
+    click("MENU_ITEM-Claude Pool · 2 of 2 available", cx);
+    assert!(
+        cx.debug_bounds("NEW_THREAD_IN-0").is_some(),
+        "the menu stays open after choosing"
+    );
+    assert_eq!(selected_agent(&panel, cx), ZED_AGENT_ID.as_ref());
+    click("NEW_THREAD_IN-0", cx);
+    assert!(cx.debug_bounds("NEW_THREAD_IN-0").is_none());
+    assert_eq!(selected_agent(&panel, cx), ACCOUNTS[0]);
+
+    open_new_thread_menu(&sidebar, cx);
+    click("NEW_ENTRY_CHOOSER", cx);
+    click("MENU_ITEM-claude-personal", cx);
+    click("NEW_THREAD_IN-0", cx);
+    assert_eq!(selected_agent(&panel, cx), ACCOUNTS[1]);
+
+    // A choice for one thread doesn't replace the project's default.
+    cx.update(|_, cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.project_agents = Some(vec![settings::ProjectAgentContent {
+                    paths: Some(vec!["/my-project".into()]),
+                    host: None,
+                    agent: Some(ACCOUNTS[0].into()),
+                }]);
+            });
+        });
+    });
+    open_new_thread_menu(&sidebar, cx);
+    click("NEW_THREAD_IN-0", cx);
+    assert_eq!(selected_agent(&panel, cx), ACCOUNTS[0]);
+}
+
+#[gpui::test]
+async fn test_new_thread_menu_applies_its_choice_in_every_worktree(cx: &mut TestAppContext) {
+    init_test_project_with_agent_panel("/unused", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/project", serde_json::json!({ ".git": {}, "src": {} }))
+        .await;
+    fs.as_fake()
+        .add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            false,
+            git::repository::Worktree {
+                path: PathBuf::from("/wt-feature-a"),
+                ref_name: Some("refs/heads/feature-a".into()),
+                sha: "aaa".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+    let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    let worktree_project = project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
+    for project in [&main_project, &worktree_project] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+    cx.update(|cx| {
+        cx.observe_new(|workspace: &mut Workspace, window, cx| {
+            if let Some(window) = window {
+                let panel = cx.new(|cx| AgentPanel::test_new(workspace, window, cx));
+                workspace.add_panel(panel, window, cx);
+            }
+        })
+        .detach();
+    });
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project, window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let main_workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.test_add_workspace(worktree_project, window, cx)
+    });
+    cx.update(|_, cx| install_pool(cx));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    let panel_of = |workspace: &Entity<Workspace>, cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.panel::<AgentPanel>(cx).expect("agent panel")
+        })
+    };
+    let main_panel = panel_of(&main_workspace, cx);
+    let worktree_panel = panel_of(&worktree_workspace, cx);
+
+    // The menu shows the agent of the active workspace, and other workspaces start it too.
+    worktree_panel.update_in(cx, |panel, window, cx| {
+        let choice = AgentChoice::Agent(Agent::Custom {
+            id: AgentId::new(ACCOUNTS[1]),
+        });
+        panel.new_thread_from(choice, AgentThreadSource::AgentPanel, window, cx);
+    });
+    assert_eq!(selected_agent(&main_panel, cx), ZED_AGENT_ID.as_ref());
+    open_new_thread_menu(&sidebar, cx);
+    let main_row = cx.update(|_, cx| {
+        let key = main_workspace.read(cx).project_group_key(cx);
+        multi_workspace
+            .read(cx)
+            .workspaces_for_project_group(&key, cx)
+            .position(|workspace| *workspace == main_workspace)
+    });
+    click(
+        ["NEW_THREAD_IN-0", "NEW_THREAD_IN-1"][main_row.expect("row of the main workspace")],
+        cx,
+    );
+    assert_eq!(selected_agent(&main_panel, cx), ACCOUNTS[1]);
+
+    // A worktree that is created from the menu starts with the choice as well.
+    let chosen = NewEntry::Thread(AgentChoice::Pool("Claude Pool".into()));
+    sidebar.update_in(cx, |_, window, cx| {
+        Sidebar::create_worktree_with_entry(
+            &main_workspace,
+            NewWorktreeBranchTarget::CurrentBranch,
+            Some(chosen),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let created =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+    assert!(created != main_workspace && created != worktree_workspace);
+    assert_eq!(selected_agent(&panel_of(&created, cx), cx), ACCOUNTS[0]);
+    assert_eq!(selected_agent(&main_panel, cx), ACCOUNTS[1]);
+}
+
 #[gpui::test]
 async fn test_selection_clamps_after_entry_removal(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;

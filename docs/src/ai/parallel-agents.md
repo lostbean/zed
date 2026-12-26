@@ -71,7 +71,7 @@ If you have External Agents installed, Zed will detect whether you have existing
 
 ## Running Multiple Threads {#running-multiple-threads}
 
-Each thread runs independently, so you can send a prompt, open a second thread, and give it a different task while the first continues working. To scope a new thread to a specific project, hover over that project's header in the Threads Sidebar and click the `+` button, or use {#action agents_sidebar::NewThreadInGroup} from the keyboard. See [Creating New Threads](./agent-panel.md#new-thread) for the other entry points.
+Each thread runs independently, so you can send a prompt, open a second thread, and give it a different task while the first continues working. To scope a new thread to a specific project, hover over that project's header in the Threads Sidebar and click the `+` button, or use {#action agents_sidebar::NewThreadInGroup} from the keyboard. If the project is open, the `+` button shows a menu where you choose the folder or worktree. The menu also shows which agent or [agent pool](./external-agents.md#agent-pools) the thread will use. Hover over that line to choose another one for this thread. See [Creating New Threads](./agent-panel.md#new-thread) for the other entry points.
 
 Each thread can use a different agent, so you can run Zed's built-in agent in one thread and an [External Agent](./external-agents.md) like Claude Code or Codex in another.
 

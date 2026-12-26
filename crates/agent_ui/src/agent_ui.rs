@@ -22,6 +22,7 @@ mod mode_selector;
 mod model_search;
 mod model_selector;
 mod model_selector_popover;
+pub mod new_entry_menu;
 mod profile_selector;
 mod remote_access;
 mod system_notifications;

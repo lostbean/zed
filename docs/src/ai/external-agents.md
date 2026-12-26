@@ -144,7 +144,7 @@ If you have several subscriptions of one provider, you can put them in a pool. S
 
 First add one agent per account, for example two Claude agents that each use their own configuration folder, and sign in to each. Then open [Agent Settings](./agent-settings.md), go to the **External Agents** page, click `Add Agent`, and choose `Add Agent Pool`. Give the pool a name and check its agents. A pool should hold accounts of one provider, but Zed doesn't check this. Check your provider's terms before you share work between several accounts.
 
-The pool appears in the new-thread menu with the number of accounts that can be used. Hover over it to see each account and which one Zed would pick now.
+The pool appears in the new-thread menu with the number of accounts that can be used. Hover over it to see its accounts in the order in which Zed would use them, with what is left of each one. The `+` button of a project in the [Threads Sidebar](./parallel-agents.md#running-multiple-threads) shows the same list below the pool that a new thread will use.
 
 Zed picks the account like this:
 

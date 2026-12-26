@@ -93,7 +93,7 @@ fn project_of_entry(entry: &ProjectAgentContent) -> Option<(PathList, String)> {
 
 /// What a new thread was started from.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AgentChoice {
+pub enum AgentChoice {
     Agent(Agent),
     Pool(SharedString),
 }
@@ -771,43 +771,81 @@ impl ChosenAgent {
     }
 }
 
-/// The name of a pool in the new-thread menu, with how many of its accounts can be used.
-pub(crate) fn menu_label(pool: &str, pick: Option<&Pick>, missing: usize) -> SharedString {
-    let candidates = pick
-        .map(|pick| pick.candidates.as_slice())
-        .unwrap_or_default();
-    let usable = candidates.iter().filter(|it| it.is_usable()).count();
-    let total = candidates.len() + missing;
+/// The name of a pool in a menu, with how many of its accounts can be used.
+pub(crate) fn menu_label(pool: &str, project: &Entity<Project>, cx: &App) -> SharedString {
+    let accounts = Standing::in_pool(pool, project, cx);
+    let usable = accounts
+        .iter()
+        .filter(|account| account.allowance.unusable.is_none())
+        .count();
+    let total = accounts.len() + missing_accounts(pool, project, cx).len();
     format!("{pool} · {usable} of {total} available").into()
 }
 
-/// One line for each account, which marks the one that would be picked now.
-pub(crate) fn describe_accounts(
-    pick: Option<&Pick>,
-    missing: &[AgentId],
+/// What a menu says about one account of a choice.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AccountLine {
+    pub name: SharedString,
+    pub status: SharedString,
+    /// Whether the pool would pick this account now.
+    pub is_next: bool,
+}
+
+impl AccountLine {
+    fn new(name: SharedString, standing: &Standing, project: &Entity<Project>, cx: &App) -> Self {
+        let key = AccountKey::new(standing.account.clone(), project, cx);
+        let is_reading = AccountUsageStore::try_global(cx)
+            .is_some_and(|store| store.read(cx).is_refreshing(&key));
+        let mut status = account_usage::describe_allowance(&standing.allowance, is_reading);
+        if standing.running > 0 {
+            status.push_str(&format!(" · {} running", standing.running));
+        }
+        Self {
+            name,
+            status: status.into(),
+            is_next: false,
+        }
+    }
+}
+
+/// The accounts that a new thread can get, in the order in which they would be used. Their number
+/// doesn't depend on what is known about them, so that a menu doesn't move while they are read.
+pub(crate) fn describe_choice(
+    choice: &AgentChoice,
     project: &Entity<Project>,
     cx: &App,
-) -> Vec<SharedString> {
-    let Some(pick) = pick else {
-        return vec!["None of its agents are available in this project.".into()];
+) -> Vec<AccountLine> {
+    let pool = match choice {
+        AgentChoice::Pool(pool) => pool,
+        AgentChoice::Agent(Agent::Custom { id }) => {
+            let standing = Standing::of_account(id.clone(), project, cx);
+            return vec![AccountLine::new(
+                "Weekly limit".into(),
+                &standing,
+                project,
+                cx,
+            )];
+        }
+        AgentChoice::Agent(_) => return Vec::new(),
     };
-    pick.candidates
+    Standing::in_pool(pool, project, cx)
         .iter()
-        .map(|candidate| {
-            let id = AgentId::new(candidate.account.clone());
-            let name = account_name(&id, project, cx);
-            let key = AccountKey::new(id.clone(), project, cx);
-            let label = account_usage::menu_label(name, &key, cx);
-            if id == pick.account && pick.blocked.is_none() {
-                format!("{label} (next)").into()
-            } else {
-                label
+        .enumerate()
+        .map(|(rank, standing)| {
+            let name = account_name(&standing.account, project, cx);
+            AccountLine {
+                is_next: rank == 0 && standing.allowance.unusable.is_none(),
+                ..AccountLine::new(name, standing, project, cx)
             }
         })
         .chain(
-            missing
-                .iter()
-                .map(|id| format!("{id} · not found in this project").into()),
+            missing_accounts(pool, project, cx)
+                .into_iter()
+                .map(|id| AccountLine {
+                    name: id.0,
+                    status: "not found in this project".into(),
+                    is_next: false,
+                }),
         )
         .collect()
 }

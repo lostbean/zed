@@ -5,6 +5,9 @@ use action_log::DiffStats;
 use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
+use agent_ui::new_entry_menu::{
+    AgentChoice, NewEntry, NewEntryChooser, rebuild_when_usage_changes,
+};
 use agent_ui::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, terminal_title_prefix,
 };
@@ -63,10 +66,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
-    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, Divider, GradientFade,
-    HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle, ProjectEmptyState, ScrollAxes,
-    Scrollbars, Tab, ThreadItem, ThreadItemWorktreeInfo, TintColor, Tooltip, WithScrollbar,
-    prelude::*, render_modifiers, right_click_menu,
+    AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, ContextMenuSubmenu,
+    Divider, DocumentationSide, GradientFade, HighlightedLabel, KeyBinding, PopoverMenu,
+    PopoverMenuHandle, ProjectEmptyState, ScrollAxes, Scrollbars, Tab, ThreadItem,
+    ThreadItemWorktreeInfo, TintColor, Tooltip, WithScrollbar, prelude::*, render_modifiers,
+    right_click_menu,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
@@ -82,7 +86,9 @@ use workspace::{
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
 use git_ui_core::worktree_picker::WorktreePicker;
-use git_ui_core::worktree_service::{RemoteBranchName, worktree_create_targets};
+use git_ui_core::worktree_service::{
+    CreatedWorktreeWorkspace, RemoteBranchName, worktree_create_targets,
+};
 use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::{CreateWorktree, NewWorktreeBranchTarget, OpenRecent};
 
@@ -971,10 +977,10 @@ fn create_worktree_in_workspace(
     branch_target: NewWorktreeBranchTarget,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
     workspace.update(cx, |workspace, cx| {
         let focused_dock = workspace.focused_dock_position(window, cx);
-        git_ui_core::worktree_service::handle_create_worktree(
+        git_ui_core::worktree_service::create_worktree_and_switch(
             workspace,
             &CreateWorktree {
                 worktree_name: None,
@@ -983,8 +989,8 @@ fn create_worktree_in_workspace(
             window,
             focused_dock,
             cx,
-        );
-    });
+        )
+    })
 }
 
 pub fn init(cx: &mut App) {
@@ -2955,158 +2961,186 @@ impl Sidebar {
                 .map(|workspace| workspace_menu_worktree_labels(workspace, cx))
                 .collect();
 
-            Some(ContextMenu::build(
-                window,
-                cx,
-                move |mut menu, _window, cx| {
-                    menu = menu.header("New Thread In…");
+            let aside_side = match AgentSettings::get_global(cx).sidebar_side() {
+                SidebarSide::Left => DocumentationSide::Right,
+                SidebarSide::Right => DocumentationSide::Left,
+            };
+            let chooser = active_workspace
+                .iter()
+                .filter(|workspace| open_workspaces.contains(workspace))
+                .chain(&open_workspaces)
+                .find_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
+                .map(|panel| NewEntryChooser::new(&panel, aside_side, cx));
 
-                    for (workspace_index, (workspace, labels)) in open_workspaces
-                        .iter()
-                        .cloned()
-                        .zip(workspace_labels.iter().cloned())
-                        .enumerate()
-                    {
-                        let is_active_workspace = active_workspace.as_ref() == Some(&workspace);
-                        let tooltip = root_paths_tooltip(&workspace.read(cx).root_paths(cx));
-                        menu = menu.custom_entry(
-                            move |_window, _cx| {
-                                h_flex()
-                                    .w_full()
-                                    .gap_2()
-                                    .justify_between()
-                                    .child(
-                                        h_flex()
-                                            .id(("new-thread-worktree", workspace_index))
-                                            .min_w_0()
-                                            .gap_1()
-                                            .children(labels.iter().enumerate().map(
-                                                |(label_ix, label)| {
-                                                    h_flex()
-                                                        .gap_1()
-                                                        .when(label_ix > 0, |this| {
-                                                            this.child(Label::new("•").alpha(0.25))
-                                                        })
-                                                        .child(label.render())
-                                                        .into_any_element()
-                                                },
-                                            ))
-                                            .tooltip(Tooltip::text(tooltip.clone())),
+            let menu = ContextMenu::build_persistent(window, cx, move |mut menu, _window, cx| {
+                menu = menu.keep_open_on_confirm(false);
+                if let Some(chooser) = &chooser {
+                    menu = chooser.add_to_menu(menu, cx);
+                }
+                menu = menu.header("New Thread In…");
+
+                for (workspace_index, (workspace, labels)) in open_workspaces
+                    .iter()
+                    .cloned()
+                    .zip(workspace_labels.iter().cloned())
+                    .enumerate()
+                {
+                    let is_active_workspace = active_workspace.as_ref() == Some(&workspace);
+                    let tooltip = root_paths_tooltip(&workspace.read(cx).root_paths(cx));
+                    menu = menu.custom_entry(
+                        move |_window, _cx| {
+                            h_flex()
+                                .debug_selector(|| format!("NEW_THREAD_IN-{workspace_index}"))
+                                .w_full()
+                                .gap_2()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .id(("new-thread-worktree", workspace_index))
+                                        .min_w_0()
+                                        .gap_1()
+                                        .children(labels.iter().enumerate().map(
+                                            |(label_ix, label)| {
+                                                h_flex()
+                                                    .gap_1()
+                                                    .when(label_ix > 0, |this| {
+                                                        this.child(Label::new("•").alpha(0.25))
+                                                    })
+                                                    .child(label.render())
+                                                    .into_any_element()
+                                            },
+                                        ))
+                                        .tooltip(Tooltip::text(tooltip.clone())),
+                                )
+                                .when(is_active_workspace, |this| {
+                                    this.child(
+                                        Icon::new(IconName::Check)
+                                            .size(IconSize::Small)
+                                            .color(Color::Accent),
                                     )
-                                    .when(is_active_workspace, |this| {
-                                        this.child(
-                                            Icon::new(IconName::Check)
-                                                .size(IconSize::Small)
-                                                .color(Color::Accent),
-                                        )
-                                    })
-                                    .into_any_element()
-                            },
-                            {
-                                let this = this.clone();
-                                let key = key.clone();
-                                move |window, cx| {
-                                    this.update(cx, |sidebar, cx| {
-                                        sidebar.set_group_expanded(&key, true, cx);
-                                        sidebar.selection = None;
-                                        sidebar.create_new_entry(&workspace, window, cx);
-                                    })
-                                    .ok();
-                                }
+                                })
+                                .into_any_element()
+                        },
+                        {
+                            let this = this.clone();
+                            let key = key.clone();
+                            let chooser = chooser.clone();
+                            move |window, cx| {
+                                let entry = chooser
+                                    .as_ref()
+                                    .and_then(|chooser| chooser.entry_for(&workspace, cx));
+                                this.update(cx, |sidebar, cx| {
+                                    sidebar.set_group_expanded(&key, true, cx);
+                                    sidebar.selection = None;
+                                    sidebar.create_entry(&workspace, entry, window, cx);
+                                })
+                                .ok();
+                            }
+                        },
+                    );
+                }
+
+                let base_workspaces = worktree_creation_base_workspaces(
+                    &key,
+                    active_workspace.as_ref(),
+                    &open_workspaces,
+                    cx,
+                );
+                let mut has_creation_submenu = false;
+                for (base_workspace, is_named) in base_workspaces {
+                    // Only offer worktree creation when the base project can
+                    // actually create one; otherwise the submenu would expand to
+                    // nothing. Mirrors the picker's `creation_blocked_reason`.
+                    let creation_blocked = {
+                        let project = base_workspace.read(cx).project().read(cx);
+                        project.is_via_collab() || project.repositories(cx).is_empty()
+                    };
+                    if creation_blocked {
+                        continue;
+                    }
+                    let submenu_label = open_workspaces
+                        .iter()
+                        .position(|workspace| *workspace == base_workspace)
+                        .and_then(|workspace_index| workspace_labels.get(workspace_index))
+                        .filter(|_| is_named)
+                        .map_or_else(
+                            || "Create New Worktree…".to_string(),
+                            |labels| {
+                                format!(
+                                    "Create New Worktree in {}…",
+                                    labels.iter().map(|label| label.text()).join(" • ")
+                                )
                             },
                         );
+                    if !has_creation_submenu {
+                        menu = menu.separator();
+                        has_creation_submenu = true;
                     }
+                    let this = this.clone();
+                    let chooser = chooser.clone();
+                    let submenu_id = ("create-worktree", base_workspace.entity_id());
+                    let submenu = ContextMenuSubmenu::new(submenu_label, {
+                        move |mut submenu, _window, submenu_cx| {
+                            let project = base_workspace.read(submenu_cx).project().clone();
+                            let project_ref = project.read(submenu_cx);
+                            let has_multiple_repositories =
+                                project_ref.repositories(submenu_cx).len() > 1;
+                            let current_branch =
+                                project_ref.active_repository(submenu_cx).and_then(|repo| {
+                                    repo.read(submenu_cx)
+                                        .branch
+                                        .as_ref()
+                                        .map(|branch| branch.name().to_string())
+                                });
+                            let default_branch = this
+                                .read_with(submenu_cx, |sidebar, cx| {
+                                    sidebar.worktree_default_branch(&base_workspace, cx)
+                                })
+                                .ok()
+                                .flatten();
 
-                    let base_workspaces = worktree_creation_base_workspaces(
-                        &key,
-                        active_workspace.as_ref(),
-                        &open_workspaces,
-                        cx,
-                    );
-                    let mut has_creation_submenu = false;
-                    for (base_workspace, is_named) in base_workspaces {
-                        // Only offer worktree creation when the base project can
-                        // actually create one; otherwise the submenu would expand to
-                        // nothing. Mirrors the picker's `creation_blocked_reason`.
-                        let creation_blocked = {
-                            let project = base_workspace.read(cx).project().read(cx);
-                            project.is_via_collab() || project.repositories(cx).is_empty()
-                        };
-                        if creation_blocked {
-                            continue;
-                        }
-                        let submenu_label = open_workspaces
-                            .iter()
-                            .position(|workspace| *workspace == base_workspace)
-                            .and_then(|workspace_index| workspace_labels.get(workspace_index))
-                            .filter(|_| is_named)
-                            .map_or_else(
-                                || "Create New Worktree…".to_string(),
-                                |labels| {
-                                    format!(
-                                        "Create New Worktree in {}…",
-                                        labels.iter().map(|label| label.text()).join(" • ")
-                                    )
-                                },
+                            let targets = worktree_create_targets(
+                                has_multiple_repositories,
+                                default_branch,
+                                current_branch.as_deref(),
                             );
-                        if !has_creation_submenu {
-                            menu = menu.separator();
-                            has_creation_submenu = true;
-                        }
-                        let this = this.clone();
-                        menu = menu.submenu(submenu_label, {
-                            move |mut submenu, _window, submenu_cx| {
-                                let project = base_workspace.read(submenu_cx).project().clone();
-                                let project_ref = project.read(submenu_cx);
-                                let has_multiple_repositories =
-                                    project_ref.repositories(submenu_cx).len() > 1;
-                                let current_branch =
-                                    project_ref.active_repository(submenu_cx).and_then(|repo| {
-                                        repo.read(submenu_cx)
-                                            .branch
-                                            .as_ref()
-                                            .map(|branch| branch.name().to_string())
-                                    });
-                                let default_branch = this
-                                    .read_with(submenu_cx, |sidebar, cx| {
-                                        sidebar.worktree_default_branch(&base_workspace, cx)
-                                    })
-                                    .ok()
-                                    .flatten();
-
-                                let targets = worktree_create_targets(
-                                    has_multiple_repositories,
-                                    default_branch,
-                                    current_branch.as_deref(),
+                            for target in targets {
+                                let label = format!(
+                                    "Based on {}",
+                                    target.branch_label(
+                                        has_multiple_repositories,
+                                        current_branch.as_deref(),
+                                    )
                                 );
-                                for target in targets {
-                                    let label = format!(
-                                        "Based on {}",
-                                        target.branch_label(
-                                            has_multiple_repositories,
-                                            current_branch.as_deref(),
-                                        )
-                                    );
-                                    let branch_target = target.branch_target();
-                                    let workspace = base_workspace.clone();
-                                    submenu = submenu.entry(label, None, move |window, cx| {
-                                        create_worktree_in_workspace(
+                                let branch_target = target.branch_target();
+                                let workspace = base_workspace.clone();
+                                let this = this.clone();
+                                let chooser = chooser.clone();
+                                submenu = submenu.entry(label, None, move |window, cx| {
+                                    let entry = chooser.as_ref().and_then(NewEntryChooser::chosen);
+                                    this.update(cx, |_, cx| {
+                                        Self::create_worktree_with_entry(
                                             &workspace,
                                             branch_target.clone(),
+                                            entry,
                                             window,
                                             cx,
                                         );
-                                    });
-                                }
-
-                                submenu
+                                    })
+                                    .log_err();
+                                });
                             }
-                        });
-                    }
 
-                    menu
-                },
-            ))
+                            submenu
+                        }
+                    });
+                    menu = menu.item(submenu.id(submenu_id));
+                }
+
+                menu
+            });
+            rebuild_when_usage_changes(&menu, window, cx);
+            Some(menu)
         })
         .anchor(gpui::Anchor::TopRight)
         .offset(gpui::Point {
@@ -3114,6 +3148,33 @@ impl Sidebar {
             y: px(1.),
         })
         .into_any_element()
+    }
+
+    /// Creates a worktree and starts what the user chose there. Without a choice, the new
+    /// worktree takes over what the agent panel of the base workspace shows.
+    fn create_worktree_with_entry(
+        base_workspace: &Entity<Workspace>,
+        branch_target: NewWorktreeBranchTarget,
+        entry: Option<NewEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(entry, Some(NewEntry::Thread(_)))
+            && let Some(panel) = base_workspace.read(cx).panel::<AgentPanel>(cx)
+        {
+            panel.update(cx, |panel, cx| panel.prefer_threads(cx));
+        }
+        let creation = create_worktree_in_workspace(base_workspace, branch_target, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let created = creation.await?;
+            if entry.is_some() {
+                this.update_in(cx, |this, window, cx| {
+                    this.create_entry(&created.workspace, entry, window, cx);
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     /// Only linked worktrees are matched by branch. Every thread of a main checkout would
@@ -7897,14 +7958,26 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if workspace_path_list(workspace, cx).paths().is_empty() {
-            return;
-        }
+        self.create_entry(workspace, None, window, cx);
+    }
 
-        if self.should_create_terminal_for_workspace(workspace, cx) {
-            self.create_new_terminal(workspace, window, cx);
-        } else {
-            self.create_new_thread(workspace, window, cx);
+    /// Without an entry, the workspace decides what it starts.
+    fn create_entry(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        entry: Option<NewEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry {
+            Some(NewEntry::Terminal) => self.create_new_terminal(workspace, window, cx),
+            Some(NewEntry::Thread(choice)) => {
+                self.create_new_thread_from(workspace, Some(choice), window, cx)
+            }
+            None if self.should_create_terminal_for_workspace(workspace, cx) => {
+                self.create_new_terminal(workspace, window, cx)
+            }
+            None => self.create_new_thread(workspace, window, cx),
         }
     }
 
@@ -7925,6 +7998,16 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_new_thread_from(workspace, None, window, cx);
+    }
+
+    fn create_new_thread_from(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        choice: Option<AgentChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if workspace_path_list(workspace, cx).paths().is_empty() {
             return;
         }
@@ -7940,7 +8023,11 @@ impl Sidebar {
         let draft_id = workspace.update(cx, |workspace, cx| {
             let panel = workspace.panel::<AgentPanel>(cx)?;
             let draft_id = panel.update(cx, |panel, cx| {
-                panel.activate_new_thread(true, AgentThreadSource::Sidebar, window, cx);
+                let source = AgentThreadSource::Sidebar;
+                match choice {
+                    Some(choice) => panel.new_thread_from(choice, source, window, cx),
+                    None => panel.activate_new_thread(true, source, window, cx),
+                }
                 panel.active_thread_id(cx)
             });
             workspace.focus_panel::<AgentPanel>(window, cx);
