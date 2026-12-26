@@ -103,6 +103,11 @@
       #feed { padding-bottom: env(safe-area-inset-bottom); }
       .post { display: block; width: 100%; padding: 0.875rem 1rem; border-bottom: 1px solid var(--line); text-align: left; }
       .post:active { background: var(--raised); }
+      /* Touch screens have it in the details instead. */
+      .row { position: relative; }
+      .archive { display: none; position: absolute; top: 0.25rem; right: 0.25rem; width: 2.25rem; height: 2.25rem; border-radius: 0.5rem; background: var(--background); color: var(--muted); }
+      .archive svg { width: 1.125rem; height: 1.125rem; }
+      .post[aria-current] + .archive { background: var(--raised); }
       .post:disabled { opacity: 1; }
       .meta { display: flex; gap: 0.375rem; color: var(--muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
       .meta b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-weight: 600; }
@@ -122,7 +127,7 @@
       /* Sub-threads hang below the thread that created them, like replies. */
       .family { position: relative; padding-bottom: 0.5rem; border-bottom: 1px solid var(--line); }
       .family .post { border-bottom: 0; }
-      .family > .post:first-child { padding-bottom: 0.5rem; }
+      .family > .row:first-child .post { padding-bottom: 0.5rem; }
       .post.nested { position: relative; padding: 0.4375rem 1rem 0.4375rem calc(1rem + var(--depth) * 1rem); }
       .post.nested::before { content: ""; position: absolute; inset: 0 auto 0 1.25rem; width: calc(var(--depth) * 1rem - 0.875rem); background: repeating-linear-gradient(to right, var(--line) 0 2px, transparent 2px 1rem); }
       .post.nested h2 { margin: 0; font-size: 0.9375rem; }
@@ -267,6 +272,7 @@
       .problem { color: var(--error); white-space: pre-wrap; }
       .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
       .actions button { flex: 1 1 8rem; }
+      #archive button { flex-basis: 12rem; }
       .secondary { min-height: 2.75rem; padding: 0.5rem 1.125rem; border-radius: 1.375rem; background: var(--raised); font-weight: 600; }
       summary { display: flex; align-items: center; min-height: 2.75rem; color: var(--accent); cursor: pointer; }
       .field { min-width: 0; padding: 0; border: 0; }
@@ -337,6 +343,8 @@
       }
       @media (hover: hover) {
         .post:not([aria-current]):hover h2 { text-decoration: underline; text-underline-offset: 2px; }
+        .row:hover .archive, .row:focus-within .archive { display: grid; }
+        .archive:hover { color: var(--text); }
       }
 
       #pair { padding: 4rem 1rem; }
@@ -425,6 +433,7 @@
         <button id="send" class="primary" disabled>Send</button>
       </form>
     </div>
+    <template id="archive-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v5H3zM5 9v11h14V9M10 13h4" /></svg></template>
     <dialog id="details" class="bottom-sheet" aria-labelledby="details-title">
       <div class="sheet">
         <div class="sheet-bar">
@@ -439,6 +448,10 @@
         <section id="usage"></section>
         <section id="plan"></section>
         <section id="pull-requests"></section>
+        <section id="archive" class="actions" aria-label="Archive" hidden>
+          <button id="archive-one" type="button" class="secondary" data-live disabled>Archive thread</button>
+          <button id="archive-all" type="button" class="secondary" data-live disabled hidden>Archive with sub-threads</button>
+        </section>
       </div>
     </dialog>
     <dialog id="starter" class="bottom-sheet" aria-labelledby="starter-title">

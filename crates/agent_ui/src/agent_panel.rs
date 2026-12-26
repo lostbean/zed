@@ -18486,6 +18486,50 @@ mod tests {
             known: HashMap::default(),
         };
         assert!(call(unknown, &mut cx).await.is_err());
+
+        let archive = |thread_id: &str| Action::ArchiveThread {
+            thread_id: thread_id.into(),
+            with_sub_threads: false,
+        };
+        assert!(call(archive("unknown"), &mut cx).await.is_err());
+        TestAppContext::update(&mut cx, |cx| {
+            cx.set_global(remote_access::ThreadArchiver(|_, _, _| {
+                anyhow::bail!("It is still running.")
+            }))
+        });
+        let error = call(archive(&id), &mut cx).await.expect_err("refused");
+        assert_eq!(error.to_string(), "It is still running.");
+
+        TestAppContext::update(&mut cx, |cx| {
+            cx.set_global(remote_access::ThreadArchiver(|thread_id, _, _| {
+                Ok(vec![thread_id])
+            }))
+        });
+        let error = call(archive(&id), &mut cx).await.expect_err("never done");
+        assert!(error.to_string().contains("isn't archived yet"), "{error}");
+
+        TestAppContext::update(&mut cx, |cx| {
+            cx.set_global(remote_access::ThreadArchiver(|thread_id, _, cx| {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    cx.update(|cx| {
+                        ThreadMetadataStore::global(cx)
+                            .update(cx, |store, cx| store.archive(thread_id, None, cx))
+                    });
+                })
+                .detach();
+                Ok(vec![thread_id])
+            }))
+        });
+        for _ in 0..2 {
+            let reply = call(archive(&id), &mut cx)
+                .await
+                .expect("archive, or notice that it already is");
+            assert_eq!(reply, json!({ "archived": [id] }));
+        }
+        let list = call(Action::ListThreads, &mut cx).await.expect("list");
+        assert_eq!(list["threads"], json!([]));
+        assert!(call(read(HashMap::default()), &mut cx).await.is_err());
     }
 
     #[gpui::test]

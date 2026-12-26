@@ -1646,6 +1646,152 @@ async fn test_sub_threads_are_nested_below_their_creator(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_archive_remotely(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (_sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_n_test_threads(3, &project, cx).await;
+    let [parent, child, other] =
+        ["thread-0", "thread-1", "thread-2"].map(|id| thread_id_for_session(id, cx));
+    let connection = StubAgentConnection::new();
+    open_thread_with_connection(&panel, connection.clone(), cx);
+    send_message(&panel, cx);
+    let open_session = active_session_id(&panel, cx);
+    save_test_thread_metadata(&open_session, &project, cx).await;
+    let open = thread_id_for_session(&open_session.0, cx);
+    set_creator(child, parent, cx);
+    set_creator(open, parent, cx);
+    cx.update(|_, cx| init(cx));
+    let archive = |thread_id, with_sub_threads, cx: &mut VisualTestContext| {
+        let result = TestAppContext::update(cx, |cx| {
+            let archive = cx.global::<ThreadArchiver>().0;
+            archive(thread_id, with_sub_threads, cx)
+        });
+        cx.run_until_parked();
+        result
+    };
+    let archived = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            [parent, child, open, other].map(|id| store.entry(id).expect("saved thread").archived)
+        })
+    };
+
+    let error = archive(parent, true, cx).expect_err("a sub-thread is still running");
+    assert!(error.to_string().contains("is still running"), "{error}");
+    assert_eq!(archived(cx), [false; 4]);
+
+    connection.end_turn(open_session, acp_v1::StopReason::EndTurn);
+    cx.run_until_parked();
+    assert_eq!(archive(child, false, cx).expect("archive"), [child]);
+    assert_eq!(archived(cx), [false, true, false, false]);
+    assert_eq!(archive(parent, true, cx).expect("archive"), [parent, open]);
+    assert_eq!(archived(cx), [true, true, true, false]);
+}
+
+#[gpui::test]
+async fn test_archive_remotely_removes_worktree_of_collapsed_project(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/project",
+        serde_json::json!({
+            ".git": {
+                "worktrees": {
+                    "feature-a": {
+                        "commondir": "../../",
+                        "HEAD": "ref: refs/heads/feature-a",
+                    },
+                },
+            },
+            "src": {},
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        "/worktrees/project/feature-a/project",
+        serde_json::json!({
+            ".git": "gitdir: /project/.git/worktrees/feature-a",
+            "src": {},
+        }),
+    )
+    .await;
+    fs.add_linked_worktree_for_repo(
+        Path::new("/project/.git"),
+        false,
+        git::repository::Worktree {
+            path: PathBuf::from("/worktrees/project/feature-a/project"),
+            ref_name: Some("refs/heads/feature-a".into()),
+            sha: "aaa".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    agent_ui::test_support::record_zed_created_worktree(
+        fs.as_ref(),
+        Path::new("/worktrees/project/feature-a/project"),
+        None,
+        cx,
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+    let main_project = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+    main_project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+
+    let worktree_folder_paths =
+        PathList::new(&[PathBuf::from("/worktrees/project/feature-a/project")]);
+    save_thread_metadata_with_main_paths(
+        "worktree-thread",
+        "Worktree Thread",
+        worktree_folder_paths,
+        PathList::new(&[PathBuf::from("/project")]),
+        chrono::TimeZone::with_ymd_and_hms(&Utc, 2024, 1, 1, 0, 0, 0).unwrap(),
+        cx,
+    );
+    let project_group_key = main_project.read_with(cx, |project, cx| project.project_group_key(cx));
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.set_group_expanded(&project_group_key, false, cx);
+        sidebar.update_entries(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(visible_entries_as_strings(&sidebar, cx), ["> [project]"]);
+
+    let thread_id = thread_id_for_session("worktree-thread", cx);
+    TestAppContext::update(cx, |cx| Sidebar::archive_remotely(thread_id, false, cx))
+        .expect("archive");
+    for _ in 0..8 {
+        cx.run_until_parked();
+    }
+
+    let is_archived = cx.update(|_, cx| {
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        store.entry(thread_id).expect("saved thread").archived
+    });
+    assert!(is_archived);
+    assert!(
+        !fs.is_dir(Path::new("/worktrees/project/feature-a/project"))
+            .await,
+        "the worktree is removed although the sidebar doesn't list the thread"
+    );
+    assert_eq!(
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace
+            .workspaces()
+            .count()),
+        1
+    );
+}
+
+#[gpui::test]
 async fn test_archive_with_sub_threads(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =

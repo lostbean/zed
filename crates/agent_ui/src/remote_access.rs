@@ -40,6 +40,7 @@ use std::{
     io::Read as _,
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 use util::{ResultExt as _, truncate_and_trailoff};
@@ -54,6 +55,9 @@ const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 const MAX_PREVIEW_CHARS: usize = 200;
 const MAX_REMEMBERED_MESSAGES: usize = 500;
 const RECEIVED_MESSAGES_KEY: &str = "agent-remote-received-messages";
+/// Zed may ask about unsaved files before it closes the project of an archived thread.
+const MAX_ARCHIVE_WAIT: Duration = Duration::from_secs(30);
+const ARCHIVE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 const PAGE: &str = include_str!("remote_access/index.html");
 const SCRIPT: &str = include_str!("remote_access/app.js");
@@ -76,6 +80,15 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; \
     style-src 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; worker-src 'self'; \
     manifest-src 'self'; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'none'";
+
+/// Archives a thread, and those below it if asked to, like the user does in the sidebar. The
+/// sidebar is in a crate that depends on this one, so it registers this itself. Returns the
+/// threads that will be archived, which can take longer than this call.
+pub struct ThreadArchiver(
+    pub fn(ThreadId, with_sub_threads: bool, &mut App) -> Result<Vec<ThreadId>>,
+);
+
+impl Global for ThreadArchiver {}
 
 #[derive(Default)]
 struct RemoteAccess(State);
@@ -211,6 +224,10 @@ pub(crate) enum Action {
         answer: Answer,
     },
     StopThread(String),
+    ArchiveThread {
+        thread_id: String,
+        with_sub_threads: bool,
+    },
     UploadPiece {
         upload_id: String,
         offset: usize,
@@ -505,6 +522,19 @@ fn route(request: &mut Request, access_code: &str) -> Route {
         (Method::Post, ["api", "threads", id, "stop"]) => {
             Route::Call(Action::StopThread(id.to_string()))
         }
+        (Method::Post, ["api", "threads", id, "archive"]) => {
+            #[derive(Deserialize)]
+            struct Body {
+                with_sub_threads: bool,
+            }
+            match read_body::<Body>(request) {
+                Ok(body) => Route::Call(Action::ArchiveThread {
+                    thread_id: id.to_string(),
+                    with_sub_threads: body.with_sub_threads,
+                }),
+                Err(error) => error,
+            }
+        }
         (Method::Post, ["api", "threads", id, "messages"]) => {
             #[derive(Deserialize)]
             struct Body {
@@ -790,6 +820,13 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             })?;
             Ok(serde_json::json!({}))
         }
+        Action::ArchiveThread {
+            thread_id,
+            with_sub_threads,
+        } => {
+            let archived = archive_thread(&thread_id, with_sub_threads, cx).await?;
+            Ok(serde_json::json!({ "archived": archived }))
+        }
         Action::UploadPiece {
             upload_id,
             offset,
@@ -812,6 +849,51 @@ pub(crate) async fn handle(action: Action, cx: &mut AsyncApp) -> Result<serde_js
             }
         },
     }
+}
+
+async fn archive_thread(
+    thread_id: &str,
+    with_sub_threads: bool,
+    cx: &mut AsyncApp,
+) -> Result<Vec<String>> {
+    let (store, thread_ids) = cx.update(|cx| {
+        let store = ThreadMetadataStore::global(cx);
+        let metadata = store
+            .read(cx)
+            .entries()
+            .find(|metadata| metadata.thread_id.to_key_string() == thread_id)
+            .context("This thread was deleted.")?;
+        let thread_id = metadata.thread_id;
+        // The page may not have received the answer when it asked before.
+        if metadata.archived {
+            return Ok((store, vec![thread_id]));
+        }
+        anyhow::ensure!(
+            !metadata.is_draft(),
+            "This thread has no messages yet, so there is nothing to archive."
+        );
+        let archive = cx
+            .try_global::<ThreadArchiver>()
+            .context("Threads can't be archived in this version of Zed.")?
+            .0;
+        Ok((store, archive(thread_id, with_sub_threads, cx)?))
+    })?;
+    let executor = cx.background_executor().clone();
+    let deadline = executor.now() + MAX_ARCHIVE_WAIT;
+    while !store.read_with(cx, |store, _| {
+        thread_ids.iter().all(|thread_id| {
+            store
+                .entry(*thread_id)
+                .is_none_or(|metadata| metadata.archived)
+        })
+    }) {
+        anyhow::ensure!(
+            executor.now() < deadline,
+            "This isn't archived yet. Zed may be asking about unsaved files on your computer."
+        );
+        executor.timer(ARCHIVE_POLL_INTERVAL).await;
+    }
+    Ok(thread_ids.iter().map(ThreadId::to_key_string).collect())
 }
 
 pub(crate) async fn draw(picture: Picture, cx: &mut AsyncApp) -> Result<content::ImageFile> {
@@ -1228,6 +1310,7 @@ mod tests {
                 })
             );
             respond_json(call.request, Ok(serde_json::json!({ "ok": true })));
+            calls
         });
         let body = r#"{"id":"m1","text":"hi"}"#;
         let response = send(
@@ -1238,8 +1321,31 @@ mod tests {
                 body.len()
             ),
         );
-        answer.join().expect("answered");
+        let calls = answer.join().expect("answered");
         assert!(response.contains(r#"{"ok":true}"#), "{response}");
+
+        let archive = std::thread::spawn(move || {
+            let call = calls.recv_blocking().expect("a call");
+            assert_eq!(
+                call.operation,
+                Operation::Act(Action::ArchiveThread {
+                    thread_id: "7".into(),
+                    with_sub_threads: true,
+                })
+            );
+            respond_json(call.request, Ok(serde_json::json!({ "archived": ["7"] })));
+        });
+        let body = r#"{"with_sub_threads":true}"#;
+        let response = send(
+            port,
+            &format!(
+                "POST /api/threads/7/archive HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+                 Authorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        archive.join().expect("answered");
+        assert!(response.contains(r#"{"archived":["7"]}"#), "{response}");
 
         drop(listener);
     }

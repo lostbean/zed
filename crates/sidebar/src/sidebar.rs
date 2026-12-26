@@ -23,10 +23,11 @@ use agent_ui::threads_archive_view::{
 use agent_ui::{
     AcpThreadImportOnboarding, Agent, AgentPanel, AgentPanelEvent, AgentThreadSource,
     ArchiveSelectedThread, CrossChannelImportOnboarding, DEFAULT_THREAD_TITLE, NewTerminalThread,
-    NewThread, RenameSelectedThread, TerminalId, ThreadId, ThreadImportModal,
+    NewThread, RenameSelectedThread, TerminalId, ThreadArchiver, ThreadId, ThreadImportModal,
     ThreadTitleRegenerationResult, channels_with_threads, import_threads_from_other_channels,
 };
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
+use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use editor::Editor;
 use feature_flags::{
@@ -984,6 +985,10 @@ fn create_worktree_in_workspace(
             cx,
         );
     });
+}
+
+pub fn init(cx: &mut App) {
+    cx.set_global(ThreadArchiver(Sidebar::archive_remotely));
 }
 
 /// The sidebar re-derives its entire entry list from scratch on every
@@ -5874,6 +5879,94 @@ impl Sidebar {
         self.archive_idle_threads(thread_ids, window, cx);
     }
 
+    /// Lets the page for controlling threads from another device archive one. Its projects can
+    /// be in any window, or closed.
+    fn archive_remotely(
+        thread_id: ThreadId,
+        with_sub_threads: bool,
+        cx: &mut App,
+    ) -> anyhow::Result<Vec<ThreadId>> {
+        let metadata = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .cloned()
+            .context("This thread was deleted.")?;
+        let project_group_key = Self::project_group_key_for_thread(&metadata);
+        let active_window = cx.active_window();
+        let window = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| {
+                let multi_workspace = window.downcast::<MultiWorkspace>()?.read(cx).ok()?;
+                let is_open = multi_workspace
+                    .workspace_for_paths(
+                        metadata.folder_paths(),
+                        metadata.remote_connection.as_ref(),
+                        cx,
+                    )
+                    .is_some();
+                let is_listed = multi_workspace
+                    .project_group_keys()
+                    .contains(&project_group_key);
+                Some((window, (is_open, is_listed, Some(window) == active_window)))
+            })
+            .max_by_key(|(_, rank)| *rank)
+            .map(|(window, _)| window)
+            .context("Zed has no open window. Open this thread first, then archive it.")?;
+        let sidebar = window
+            .downcast::<MultiWorkspace>()
+            .and_then(|window| window.read(cx).ok()?.sidebar()?.to_any().downcast().ok())
+            .context("This window of Zed has no threads sidebar.")?;
+        window.update(cx, |_, window, cx| {
+            sidebar.update(cx, |sidebar: &mut Self, cx| {
+                let mut thread_ids = vec![thread_id];
+                if with_sub_threads {
+                    thread_ids.extend(Self::sub_threads_to_archive(thread_id, cx));
+                }
+                if let Some(problem) = sidebar.running_thread_problem(&thread_ids, cx) {
+                    anyhow::bail!(problem);
+                }
+                sidebar.archive_idle_threads(thread_ids.clone(), window, cx);
+                Ok(thread_ids)
+            })
+        })?
+    }
+
+    fn project_group_key_for_thread(metadata: &ThreadMetadata) -> ProjectGroupKey {
+        ProjectGroupKey::new(
+            metadata.remote_connection.clone(),
+            metadata.main_worktree_paths().clone(),
+        )
+    }
+
+    /// Why the threads can't be archived, if one of them is still running.
+    fn running_thread_problem(&self, thread_ids: &[ThreadId], cx: &App) -> Option<String> {
+        let running_sessions = self
+            .multi_workspace
+            .upgrade()?
+            .read(cx)
+            .workspaces()
+            .flat_map(|workspace| all_thread_infos_for_workspace(workspace, cx))
+            .filter(|info| is_running(info.status))
+            .map(|info| info.session_id)
+            .collect::<HashSet<_>>();
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        let running_thread =
+            thread_ids
+                .iter()
+                .filter_map(|id| store.entry(*id))
+                .find(|metadata| {
+                    metadata
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|session_id| running_sessions.contains(session_id))
+                })?;
+        let title = store.display_title(running_thread);
+        Some(format!(
+            "Nothing was archived, because \u{201c}{title}\u{201d} is still running."
+        ))
+    }
+
     /// Archives the threads, or none of them if one is still running.
     fn archive_idle_threads(
         &mut self,
@@ -5884,31 +5977,9 @@ impl Sidebar {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
-        let running_sessions = multi_workspace
-            .read(cx)
-            .workspaces()
-            .flat_map(|workspace| all_thread_infos_for_workspace(workspace, cx))
-            .filter(|info| is_running(info.status))
-            .map(|info| info.session_id)
-            .collect::<HashSet<_>>();
-        let store = ThreadMetadataStore::global(cx).read(cx);
-        let running_thread = thread_ids
-            .iter()
-            .filter_map(|id| store.entry(*id))
-            .find(|metadata| {
-                metadata
-                    .session_id
-                    .as_ref()
-                    .is_some_and(|session_id| running_sessions.contains(session_id))
-            })
-            .map(|metadata| store.display_title(metadata));
-        if let Some(title) = running_thread {
+        if let Some(problem) = self.running_thread_problem(&thread_ids, cx) {
             let workspace = multi_workspace.read(cx).workspace().clone();
-            Self::show_warning_toast(
-                workspace,
-                format!("Nothing was archived, because \u{201c}{title}\u{201d} is still running."),
-                cx,
-            );
+            Self::show_warning_toast(workspace, problem, cx);
             return;
         }
 
@@ -5938,6 +6009,12 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let (metadata, thread_entry) = self.thread_to_archive(session_id, cx);
+        // Threads in a collapsed project aren't listed, but can be archived from another device
+        // or along with the thread that created them.
+        let unlisted_workspace = match (&metadata, &thread_entry) {
+            (Some(metadata), None) => self.closed_workspace_for_thread(metadata, cx),
+            _ => None,
+        };
 
         if let (
             Some(metadata),
@@ -5947,7 +6024,10 @@ impl Sidebar {
             }),
         ) = (
             metadata.as_ref(),
-            thread_entry.as_ref().map(|thread| &thread.workspace),
+            thread_entry
+                .as_ref()
+                .map(|thread| &thread.workspace)
+                .or(unlisted_workspace.as_ref()),
         ) && self.should_load_closed_workspace_for_archive(
             folder_paths,
             project_group_key,
@@ -5978,6 +6058,30 @@ impl Sidebar {
         }
 
         self.archive_thread_in_loaded_workspace(session_id, metadata, thread_entry, window, cx);
+    }
+
+    /// Returns nothing if a project already has one of the thread's folders open, even along with
+    /// other folders.
+    fn closed_workspace_for_thread(
+        &self,
+        metadata: &ThreadMetadata,
+        cx: &App,
+    ) -> Option<ThreadEntryWorkspace> {
+        let host = metadata
+            .remote_connection
+            .as_ref()
+            .map(|options| options.identity());
+        let is_open = self.archive_workspaces(cx).iter().any(|workspace| {
+            let project = workspace.read(cx).project().read(cx);
+            project.remote_connection_identity(cx) == host
+                && project
+                    .visible_worktrees(cx)
+                    .any(|worktree| metadata.references_folder_path(&worktree.read(cx).abs_path()))
+        });
+        (!is_open).then(|| ThreadEntryWorkspace::Closed {
+            folder_paths: metadata.folder_paths().clone(),
+            project_group_key: Self::project_group_key_for_thread(metadata),
+        })
     }
 
     fn thread_to_archive(
