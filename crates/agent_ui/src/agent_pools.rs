@@ -7,7 +7,7 @@ use chrono::{DateTime, Local, TimeDelta, Utc};
 use collections::{HashMap, IndexMap, IndexSet};
 use fs::Fs;
 use futures::{StreamExt as _, channel::oneshot};
-use gpui::{App, Entity, FutureExt as _, Global, SharedString};
+use gpui::{App, Entity, FutureExt as _, Global, SharedString, Window};
 use itertools::Itertools as _;
 use project::{AgentId, Project};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ use util::path_list::PathList;
 
 use crate::{
     Agent,
-    account_usage::{self, AccountKey, AccountUsageStore, Allowance},
+    account_usage::{self, AccountKey, AccountUsageStore, Allowance, Obstacle, Unusable},
     conversation_view::ConversationView,
     thread_family::ThreadFamilies,
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
@@ -242,6 +242,16 @@ pub(crate) fn pool_names(project: &Entity<Project>, cx: &App) -> Vec<SharedStrin
         .collect()
 }
 
+pub(crate) fn open_settings(window: &mut Window, cx: &mut App) {
+    window.dispatch_action(
+        Box::new(zed_actions::OpenSettingsAt {
+            path: "agent_servers".to_string(),
+            target: None,
+        }),
+        cx,
+    );
+}
+
 /// The accounts of the pool that this project has, in the order of the settings.
 pub(crate) fn accounts(pool: &str, project: &Entity<Project>, cx: &App) -> Vec<AgentId> {
     if project.read(cx).is_via_collab() || !pool_names(project, cx).iter().any(|name| name == pool)
@@ -255,6 +265,23 @@ pub(crate) fn accounts(pool: &str, project: &Entity<Project>, cx: &App) -> Vec<A
         .into_iter()
         .flatten()
         .filter(|id| agents.external_agents().any(|known| known == *id))
+        .cloned()
+        .collect()
+}
+
+/// The agents in the settings of the pool that this project doesn't have, because they were
+/// removed, are misspelled, or are on another computer.
+pub(crate) fn missing_accounts(pool: &str, project: &Entity<Project>, cx: &App) -> Vec<AgentId> {
+    if project.read(cx).is_via_collab() {
+        return Vec::new();
+    }
+    let known = accounts(pool, project, cx);
+    AgentPoolsSettings::get_global(cx)
+        .pools
+        .get(pool)
+        .into_iter()
+        .flatten()
+        .filter(|id| !known.contains(id))
         .cloned()
         .collect()
 }
@@ -322,6 +349,15 @@ pub(crate) struct CandidateScore {
     /// `None` when the usage is unknown.
     pub score: Option<f64>,
     pub at_limit: bool,
+    /// What else than a limit kept the account from being used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obstacle: Option<String>,
+}
+
+impl CandidateScore {
+    pub(crate) fn is_usable(&self) -> bool {
+        !self.at_limit && self.obstacle.is_none()
+    }
 }
 
 struct Candidate {
@@ -342,13 +378,17 @@ impl Candidate {
 
     fn describe(&self, now: DateTime<Utc>) -> CandidateScore {
         let week = self.allowance.week.as_ref();
+        let obstacle = self.allowance.unusable.as_ref().map(|it| &it.obstacle);
         CandidateScore {
             account: self.account.0.to_string(),
             percent_left: week.map(|week| week.percent_left),
             resets_at: week.map(|week| week.resets_at),
             running: self.running,
             score: self.score(now),
-            at_limit: self.allowance.reached.is_some(),
+            at_limit: obstacle == Some(&Obstacle::Limit),
+            obstacle: obstacle
+                .filter(|obstacle| **obstacle != Obstacle::Limit)
+                .map(|obstacle| obstacle.label().to_string()),
         }
     }
 }
@@ -356,24 +396,82 @@ impl Candidate {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pick {
     pub account: AgentId,
-    /// Set when every account is at a limit. `account` is then the first one to be usable again.
+    /// Set when no account can be used. `account` is then the one that is easiest to use again.
     pub blocked: Option<Blocked>,
     pub candidates: Vec<CandidateScore>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Blocked {
-    pub usable_at: Option<DateTime<Utc>>,
+/// Why each account of a pool can't be used, in the order of their ranks.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Blocked(Vec<(AgentId, Unusable)>);
+
+impl Blocked {
+    pub(crate) fn describe(&self, pool: &str, project: &Entity<Project>, cx: &App) -> String {
+        self.describe_with(pool, project, cx, true, |usable_at| {
+            format!("on {}", account_usage::format_reset(usable_at, &Local))
+        })
+    }
+
+    /// Leaves out what the agents said, which can hold details of the account.
+    pub(crate) fn describe_for_agents(
+        &self,
+        pool: &str,
+        project: &Entity<Project>,
+        cx: &App,
+    ) -> String {
+        self.describe_with(pool, project, cx, false, |usable_at| {
+            format!("at {}", account_usage::format_timestamp(usable_at))
+        })
+    }
+
+    fn describe_with(
+        &self,
+        pool: &str,
+        project: &Entity<Project>,
+        cx: &App,
+        show_errors: bool,
+        format_time: impl Fn(DateTime<Utc>) -> String,
+    ) -> String {
+        let is_limit = |unusable: &Unusable| unusable.obstacle == Obstacle::Limit;
+        if self.0.iter().all(|(_, unusable)| is_limit(unusable)) {
+            let mut message = format!("Every account in {pool} is at its limit.");
+            // The others can only be used later than the first one.
+            if let Some((account, unusable)) = self.0.first()
+                && let Some(usable_at) = unusable.usable_at
+            {
+                let name = account_name(account, project, cx);
+                message.push_str(&format!(
+                    " {name} is usable again {}.",
+                    format_time(usable_at)
+                ));
+            }
+            return message;
+        }
+        let mut message = format!("No account in {pool} can be used now.");
+        for (account, unusable) in &self.0 {
+            let reason = match (&unusable.obstacle, unusable.usable_at) {
+                (Obstacle::Limit, Some(usable_at)) => {
+                    format!("is usable again {}", format_time(usable_at))
+                }
+                (Obstacle::Limit, None) => "is at its limit".into(),
+                (Obstacle::NeedsSignIn, _) => "needs a sign-in".into(),
+                (Obstacle::FailedToStart(error), _) if show_errors => {
+                    format!("couldn't start: {error}")
+                }
+                (Obstacle::FailedToStart(_), _) => "couldn't start".into(),
+            };
+            let name = account_name(account, project, cx);
+            message.push_str(&format!(" {name} {reason}."));
+        }
+        message
+    }
 }
 
 impl Pick {
     pub(crate) fn into_record(self, pool: SharedString, reason: PickReason) -> PoolPick {
-        match self.blocked {
+        match &self.blocked {
             None => log::info!("{pool} picked {}: {:?}", self.account, self.candidates),
-            Some(blocked) => log::info!(
-                "Every account in {pool} is at its limit, the first until {:?}",
-                blocked.usable_at
-            ),
+            Some(blocked) => log::info!("No account in {pool} can be used: {blocked:?}"),
         }
         PoolPick {
             pool,
@@ -385,35 +483,51 @@ impl Pick {
     }
 }
 
-/// The order in which a pool would use its accounts. Those at a limit come last, the first one to
-/// be usable again before the others.
+/// The order in which a pool would use its accounts. Those that can't be used come last: first
+/// the ones that the user can do something about, then those at a limit by when it ends.
 fn rank(candidates: &[Candidate], now: DateTime<Utc>) -> Vec<&Candidate> {
     let mut ranked = candidates.iter().collect::<Vec<_>>();
     // The sort is stable, so equal candidates stay in the order of the pool.
-    ranked.sort_by(|a, b| match (&a.allowance.reached, &b.allowance.reached) {
-        (None, None) => match (a.score(now), b.score(now)) {
-            (Some(a), Some(b)) => b.total_cmp(&a),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => a.running.cmp(&b.running),
+    ranked.sort_by(
+        |a, b| match (&a.allowance.unusable, &b.allowance.unusable) {
+            (None, None) => match (a.score(now), b.score(now)) {
+                (Some(a), Some(b)) => b.total_cmp(&a),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a.running.cmp(&b.running),
+            },
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => {
+                let key = |unusable: &Unusable| {
+                    let obstacle = match unusable.obstacle {
+                        Obstacle::NeedsSignIn => 0,
+                        Obstacle::FailedToStart(_) => 1,
+                        Obstacle::Limit => 2,
+                    };
+                    (obstacle, unusable.usable_at.is_none(), unusable.usable_at)
+                };
+                key(a).cmp(&key(b))
+            }
         },
-        (None, Some(_)) => Ordering::Less,
-        (Some(_), None) => Ordering::Greater,
-        (Some(a), Some(b)) => {
-            (a.usable_at.is_none(), a.usable_at).cmp(&(b.usable_at.is_none(), b.usable_at))
-        }
-    });
+    );
     ranked
 }
 
 /// `None` without candidates.
 fn pick(candidates: &[Candidate], now: DateTime<Utc>) -> Option<Pick> {
-    let best = *rank(candidates, now).first()?;
+    let ranked = rank(candidates, now);
+    let best = *ranked.first()?;
+    let blocked = best.allowance.unusable.is_some().then(|| {
+        let accounts = ranked.iter().filter_map(|candidate| {
+            let unusable = candidate.allowance.unusable.clone()?;
+            Some((candidate.account.clone(), unusable))
+        });
+        Blocked(accounts.collect())
+    });
     Some(Pick {
         account: best.account.clone(),
-        blocked: best.allowance.reached.as_ref().map(|reached| Blocked {
-            usable_at: reached.usable_at,
-        }),
+        blocked,
         candidates: candidates.iter().map(|it| it.describe(now)).collect(),
     })
 }
@@ -507,11 +621,11 @@ fn candidate(
 
 fn allowance(account: &AccountKey, now: DateTime<Utc>, cx: &App) -> Allowance {
     AccountUsageStore::try_global(cx)
-        .and_then(|store| Some(store.read(cx).usage(account)?.allowance(now)))
+        .map(|store| store.read(cx).allowance(account, now))
         .unwrap_or_default()
 }
 
-/// Whether a draft was started from a pool and its account can't be used right now.
+/// Whether a draft was started from a pool and its account is at a limit right now.
 pub(crate) fn is_draft_at_limit(
     thread_id: ThreadId,
     account: &AgentId,
@@ -519,7 +633,9 @@ pub(crate) fn is_draft_at_limit(
     cx: &App,
 ) -> bool {
     let key = AccountKey::new(account.clone(), project, cx);
-    allowance(&key, Utc::now(), cx).reached.is_some()
+    allowance(&key, Utc::now(), cx)
+        .unusable
+        .is_some_and(|unusable| unusable.obstacle == Obstacle::Limit)
         && pool_of_thread(thread_id, project, cx).is_some()
 }
 
@@ -533,12 +649,7 @@ pub(crate) fn describe_blocked_pool(
     // A thread view asks for this while it's drawn, when running threads can't be counted. They
     // don't matter for a pool without usable accounts.
     let pick = pick_with(&pool, project, cx, |_| 0)?;
-    let mut message = format!("Every account in {pool} is at its limit.");
-    if let Some(usable_at) = pick.blocked?.usable_at {
-        message.push(' ');
-        message.push_str(&describe_reset(&pick.account, usable_at, project, cx));
-    }
-    Some(message.into())
+    Some(pick.blocked?.describe(&pool, project, cx).into())
 }
 
 /// How to go on after a turn that failed because of a usage limit. `None` for other errors, and
@@ -555,26 +666,19 @@ pub(crate) fn describe_way_on(
     let pool = pool_of_thread(thread_id, project, cx)?;
     let key = AccountKey::new(account.clone(), project, cx);
     let usable_at = allowance(&key, Utc::now(), cx)
-        .reached
-        .and_then(|reached| reached.usable_at);
+        .unusable
+        .and_then(|unusable| unusable.usable_at);
     let mut message = usable_at
-        .map(|usable_at| describe_reset(account, usable_at, project, cx) + " ")
+        .map(|usable_at| {
+            let name = account_name(account, project, cx);
+            let usable_at = account_usage::format_reset(usable_at, &Local);
+            format!("{name} is usable again on {usable_at}. ")
+        })
         .unwrap_or_default();
     message.push_str(&format!(
         "To go on now, start a new thread from {pool} and mention this one."
     ));
     Some(message)
-}
-
-fn describe_reset(
-    account: &AgentId,
-    usable_at: DateTime<Utc>,
-    project: &Entity<Project>,
-    cx: &App,
-) -> String {
-    let name = account_name(account, project, cx);
-    let usable_at = account_usage::format_reset(usable_at, &Local);
-    format!("{name} is usable again on {usable_at}.")
 }
 
 pub(crate) fn account_name(account: &AgentId, project: &Entity<Project>, cx: &App) -> SharedString {
@@ -668,47 +772,50 @@ impl ChosenAgent {
 }
 
 /// The name of a pool in the new-thread menu, with how many of its accounts can be used.
-pub(crate) fn menu_label(pool: &str, pick: Option<&Pick>) -> SharedString {
+pub(crate) fn menu_label(pool: &str, pick: Option<&Pick>, missing: usize) -> SharedString {
     let candidates = pick
         .map(|pick| pick.candidates.as_slice())
         .unwrap_or_default();
-    let usable = candidates.iter().filter(|it| !it.at_limit).count();
-    format!("{pool} · {usable} of {} available", candidates.len()).into()
+    let usable = candidates.iter().filter(|it| it.is_usable()).count();
+    let total = candidates.len() + missing;
+    format!("{pool} · {usable} of {total} available").into()
 }
 
 /// One line for each account, which marks the one that would be picked now.
 pub(crate) fn describe_accounts(
     pick: Option<&Pick>,
+    missing: &[AgentId],
     project: &Entity<Project>,
     cx: &App,
 ) -> Vec<SharedString> {
     let Some(pick) = pick else {
         return vec!["None of its agents are available in this project.".into()];
     };
-    let usage_store = AccountUsageStore::try_global(cx);
     pick.candidates
         .iter()
         .map(|candidate| {
             let id = AgentId::new(candidate.account.clone());
             let name = account_name(&id, project, cx);
             let key = AccountKey::new(id.clone(), project, cx);
-            let usage = usage_store
-                .as_ref()
-                .and_then(|store| store.read(cx).usage(&key));
-            let label = account_usage::menu_label(name, usage);
+            let label = account_usage::menu_label(name, &key, cx);
             if id == pick.account && pick.blocked.is_none() {
                 format!("{label} (next)").into()
             } else {
                 label
             }
         })
+        .chain(
+            missing
+                .iter()
+                .map(|id| format!("{id} · not found in this project").into()),
+        )
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_usage::{Reached, WeekLeft};
+    use crate::account_usage::WeekLeft;
 
     fn time(timestamp: &str) -> DateTime<Utc> {
         timestamp.parse().expect("timestamp")
@@ -731,19 +838,25 @@ mod tests {
             account: AgentId::new(account.to_string()),
             allowance: Allowance {
                 week,
-                reached: None,
+                unusable: None,
             },
             running,
         }
     }
 
     fn blocked(account: &str, usable_at: Option<&str>) -> Candidate {
+        set_aside(account, Obstacle::Limit, usable_at)
+    }
+
+    fn set_aside(account: &str, obstacle: Obstacle, usable_at: Option<&str>) -> Candidate {
         Candidate {
             account: AgentId::new(account.to_string()),
             allowance: Allowance {
                 week: week(90., time("2026-12-30T07:00:00Z")),
-                reached: Some(Reached {
+                unusable: Some(Unusable {
+                    obstacle,
                     usable_at: usable_at.map(time),
+                    retry_at: None,
                 }),
             },
             running: 0,
@@ -792,7 +905,9 @@ mod tests {
     fn accounts_rank_by_score_then_unknown_then_blocked() {
         let candidates = [
             blocked("later", Some("2026-12-24T10:00:00Z")),
+            set_aside("broken", Obstacle::FailedToStart("no network".into()), None),
             candidate("unknown", None, 0),
+            set_aside("signed out", Obstacle::NeedsSignIn, None),
             blocked("earlier", Some("2026-12-23T22:00:00Z")),
             candidate("low", week(10., now() + TimeDelta::days(5)), 0),
             candidate("high", week(90., now() + TimeDelta::days(5)), 1),
@@ -801,7 +916,18 @@ mod tests {
             .into_iter()
             .map(|candidate| candidate.account.0.to_string())
             .collect::<Vec<_>>();
-        assert_eq!(ranked, ["high", "low", "unknown", "earlier", "later"]);
+        assert_eq!(
+            ranked,
+            [
+                "high",
+                "low",
+                "unknown",
+                "signed out",
+                "broken",
+                "earlier",
+                "later"
+            ]
+        );
     }
 
     #[test]
@@ -863,16 +989,20 @@ mod tests {
         ];
         let result = pick(&candidates, now()).expect("candidates");
         assert_eq!(*result.account.0, *"earlier");
+        let reasons = result.blocked.expect("blocked").0;
+        let reasons = reasons
+            .iter()
+            .map(|(account, unusable)| (account.0.as_ref(), unusable.usable_at))
+            .collect::<Vec<_>>();
         assert_eq!(
-            result.blocked,
-            Some(Blocked {
-                usable_at: Some(time(earlier))
-            })
+            reasons,
+            [
+                ("earlier", Some(time(earlier))),
+                ("later", Some(time(later))),
+                ("unknown", None)
+            ]
         );
         assert!(result.candidates.iter().all(|candidate| candidate.at_limit));
-
-        let result = pick(&candidates[..1], now()).expect("candidates");
-        assert_eq!(result.blocked, Some(Blocked { usable_at: None }));
         assert_eq!(pick(&[], now()), None);
     }
 }

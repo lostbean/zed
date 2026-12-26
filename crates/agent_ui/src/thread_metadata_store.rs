@@ -4486,6 +4486,7 @@ mod tests {
                 running: 1,
                 score: Some(13.2),
                 at_limit: false,
+                obstacle: None,
             }],
         };
         store.update(cx, |store, cx| {

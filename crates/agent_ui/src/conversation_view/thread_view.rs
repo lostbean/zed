@@ -13732,7 +13732,17 @@ impl ThreadView {
                 let protocol_version = acp_error_code
                     .as_ref()
                     .and_then(|_| self.thread.read(cx).connection().protocol_version());
-                self.render_any_thread_error(message.clone(), protocol_version, window, cx)
+                let is_limit = acp_error_code.as_ref().is_some_and(|code| {
+                    code.parse() == Ok(i32::from(acp_v2::ErrorCode::QuotaExceeded))
+                });
+                let pool = self
+                    .project
+                    .upgrade()
+                    .filter(|_| is_limit)
+                    .and_then(|project| {
+                        agent_pools::pool_of_thread(self.root_thread_id, &project, cx)
+                    });
+                self.render_any_thread_error(message.clone(), protocol_version, pool, window, cx)
             }
             ThreadError::Refusal => self.render_refusal_error(cx),
             ThreadError::DataRetentionConsentRequired => {
@@ -14175,6 +14185,7 @@ impl ThreadView {
         &mut self,
         error: SharedString,
         protocol_version: Option<ProtocolVersion>,
+        pool: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Callout {
@@ -14212,9 +14223,32 @@ impl ThreadView {
                                 })),
                         )
                     })
+                    .when_some(pool, |this, pool| {
+                        this.child(
+                            Button::new("new-pool-thread", format!("New Thread from {pool}"))
+                                .label_size(LabelSize::Small)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_pool_thread(pool.clone(), window, cx);
+                                })),
+                        )
+                    })
                     .child(self.create_copy_button(error.to_string())),
             )
             .dismiss_action(self.dismiss_error_button(cx))
+    }
+
+    pub(crate) fn start_pool_thread(
+        &self,
+        pool: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(panel) = ThreadFamilies::panel_of(self.root_thread_id, cx) {
+            // The panel reads this view, which is in an update here.
+            window.defer(cx, move |window, cx| {
+                panel.update(cx, |panel, cx| panel.new_pool_thread(pool, window, cx));
+            });
+        }
     }
 
     fn render_markdown(

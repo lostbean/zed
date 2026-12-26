@@ -4,9 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use acp_thread::{AcpThread, AgentConnection, LoadError, ProtocolErrorInfo};
+use acp_thread::{AcpThread, AgentConnection, AuthRequired, LoadError, ProtocolErrorInfo};
 use agent_client_protocol::v2::schema as acp_v2;
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local, SecondsFormat, TimeDelta, TimeZone, Utc};
 use collections::HashMap;
 use db::{
@@ -18,18 +18,22 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, FutureExt as _, Global, SharedString, Task,
     WeakEntity,
 };
+use itertools::Itertools as _;
 use project::{AgentId, Project};
 use remote::RemoteConnectionIdentity;
 use ui::prelude::*;
 
 use crate::agent_connection_store::AgentConnectedState;
-use util::ResultExt as _;
+use util::{ResultExt as _, truncate_and_trailoff};
 
 /// Providers report slightly different reset times for one window.
 const RESET_TOLERANCE: TimeDelta = TimeDelta::minutes(5);
 const WEEK: TimeDelta = TimeDelta::days(7);
 pub(crate) const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an account isn't picked when nothing says when it can be used again.
+const SET_ASIDE_TIME: TimeDelta = TimeDelta::minutes(10);
+const MAX_ERROR_LENGTH: usize = 200;
 
 /// One provider login. An agent on a remote host can be signed in to another subscription than
 /// the same agent on this machine.
@@ -48,6 +52,10 @@ impl AccountKey {
                 .remote_connection_identity(cx)
                 .map(|identity| identity.into_owned()),
         }
+    }
+
+    pub(crate) fn agent_id(&self) -> &AgentId {
+        &self.agent_id
     }
 }
 
@@ -289,8 +297,8 @@ impl PoolUsage {
 pub(crate) struct Allowance {
     /// `None` when unknown.
     pub week: Option<WeekLeft>,
-    /// Set while the account is at a limit.
-    pub reached: Option<Reached>,
+    /// Set while the account can't be used.
+    pub unusable: Option<Unusable>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -313,9 +321,60 @@ impl WeekLeft {
     }
 }
 
+/// Why an account can't be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Obstacle {
+    Limit,
+    NeedsSignIn,
+    /// Holds what the agent said about it.
+    FailedToStart(SharedString),
+}
+
+impl Obstacle {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Limit => "Limit reached",
+            Self::NeedsSignIn => "Needs sign-in",
+            Self::FailedToStart(_) => "Couldn't start",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Reached {
+pub(crate) struct Unusable {
+    pub obstacle: Obstacle,
+    /// When the provider said that the account can be used again.
     pub usable_at: Option<DateTime<Utc>>,
+    /// When Zed picks the account again although nothing says that it can be used by then.
+    pub retry_at: Option<DateTime<Utc>>,
+}
+
+/// What a start or a turn showed about an account, whatever its usage says.
+#[derive(Clone, Debug, PartialEq)]
+struct SetAside {
+    obstacle: Obstacle,
+    until: DateTime<Utc>,
+    /// Whether the provider named this time.
+    is_reported: bool,
+}
+
+impl SetAside {
+    fn new(obstacle: Obstacle, usable_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Self {
+        let usable_at = usable_at.filter(|usable_at| *usable_at > now);
+        Self {
+            obstacle,
+            until: usable_at.unwrap_or(now + SET_ASIDE_TIME),
+            is_reported: usable_at.is_some(),
+        }
+    }
+
+    fn unusable(&self, now: DateTime<Utc>) -> Option<Unusable> {
+        (now < self.until).then(|| Unusable {
+            obstacle: self.obstacle.clone(),
+            usable_at: self.is_reported.then_some(self.until),
+            retry_at: (!self.is_reported).then_some(self.until),
+        })
+    }
 }
 
 /// The last known usage of one account.
@@ -464,10 +523,20 @@ impl AccountUsage {
         let weekly = plan.limits.iter().find(|limit| limit.window == Some(WEEK));
         Allowance {
             week: weekly.and_then(|limit| limit.week_left(now)),
-            reached: plan.is_reached(now).then(|| Reached {
+            unusable: plan.is_reached(now).then(|| Unusable {
+                obstacle: Obstacle::Limit,
                 usable_at: plan.latest_reached_reset(now),
+                retry_at: None,
             }),
         }
+    }
+
+    fn received_at(&self) -> Option<DateTime<Utc>> {
+        self.pools
+            .iter()
+            .flat_map(|pool| &pool.limits)
+            .map(|limit| limit.received_at)
+            .min()
     }
 
     fn limits_for_agents(&self, now: DateTime<Utc>) -> Vec<agent::AgentUsageLimit> {
@@ -538,7 +607,7 @@ impl AccountUsage {
                 }
             })
             .collect::<Vec<_>>();
-        match limits().map(|limit| limit.received_at).min() {
+        match self.received_at() {
             Some(received_at) => lines.push(format!("Received {}", format_age(now - received_at))),
             None => lines.push("Usage is not available".into()),
         }
@@ -749,8 +818,19 @@ struct Attempt {
     ended_at: DateTime<Utc>,
 }
 
+/// A read that failed after the numbers that are known were received.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReadFailure {
+    pub error: SharedString,
+    pub numbers_from: Option<DateTime<Utc>>,
+}
+
 struct AccountRecord {
     usage: AccountUsage,
+    set_aside: Option<SetAside>,
+    read_error: Option<SharedString>,
+    /// Whether Zed would ask the user to sign in when the agent says that nobody is.
+    can_sign_in: bool,
     connections: Vec<ObservedConnection>,
     refresh: Option<Task<()>>,
     refresh_again: bool,
@@ -763,6 +843,9 @@ impl AccountRecord {
     fn new() -> Self {
         Self {
             usage: AccountUsage::default(),
+            set_aside: None,
+            read_error: None,
+            can_sign_in: false,
             connections: Vec::new(),
             refresh: None,
             refresh_again: false,
@@ -802,6 +885,110 @@ impl AccountUsageStore {
         Some(&self.accounts.get(key)?.usage)
     }
 
+    pub(crate) fn allowance(&self, key: &AccountKey, now: DateTime<Utc>) -> Allowance {
+        let Some(record) = self.accounts.get(key) else {
+            return Allowance::default();
+        };
+        let mut allowance = record.usage.allowance(now);
+        let set_aside = record.set_aside.as_ref().and_then(|it| it.unusable(now));
+        allowance.unusable = match (allowance.unusable, set_aside) {
+            // A limit with a reported end says more than one without.
+            (Some(limit), Some(set_aside))
+                if set_aside.obstacle == Obstacle::Limit
+                    && set_aside.usable_at <= limit.usable_at =>
+            {
+                Some(limit)
+            }
+            (limit, set_aside) => set_aside.or(limit),
+        };
+        allowance
+    }
+
+    pub(crate) fn read_failure(&self, key: &AccountKey) -> Option<ReadFailure> {
+        let record = self.accounts.get(key)?;
+        Some(ReadFailure {
+            error: record.read_error.clone()?,
+            numbers_from: record.usage.received_at(),
+        })
+    }
+
+    /// Groups the accounts that are signed in to the same subscription.
+    pub(crate) fn shared_logins<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a AccountKey>,
+    ) -> Vec<Vec<&'a AccountKey>> {
+        let mut groups: Vec<(&Login, Vec<&AccountKey>)> = Vec::new();
+        for key in keys {
+            let login = self
+                .accounts
+                .get(key)
+                .and_then(|record| record.usage.login.as_ref())
+                .filter(|login| login.email.is_some());
+            let Some(login) = login else {
+                continue;
+            };
+            match groups.iter_mut().find(|(known, _)| *known == login) {
+                Some((_, group)) => group.push(key),
+                None => groups.push((login, vec![key])),
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(_, group)| group)
+            .filter(|group| group.len() > 1)
+            .collect()
+    }
+
+    /// Keeps pools from picking the account until `usable_at`, or for a while if that isn't known.
+    pub(crate) fn set_aside(
+        &mut self,
+        key: &AccountKey,
+        obstacle: Obstacle,
+        usable_at: Option<DateTime<Utc>>,
+        cx: &mut Context<Self>,
+    ) {
+        if key.agent_id == *agent::ZED_AGENT_ID {
+            return;
+        }
+        let now = Utc::now();
+        let new = SetAside::new(obstacle, usable_at, now);
+        let record = self
+            .accounts
+            .entry(key.clone())
+            .or_insert_with(AccountRecord::new);
+        let is_at_later_limit = record
+            .set_aside
+            .as_ref()
+            .is_some_and(|known| known.obstacle == Obstacle::Limit && known.until > new.until);
+        if !is_at_later_limit {
+            log::info!("Not picking {} for now: {new:?}", key.agent_id);
+            record.set_aside = Some(new);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn failed_to_start(
+        &mut self,
+        key: &AccountKey,
+        error: &impl Display,
+        cx: &mut Context<Self>,
+    ) {
+        let obstacle = Obstacle::FailedToStart(short_error(error));
+        self.set_aside(key, obstacle, None, cx);
+    }
+
+    /// The account is signed in and starts, which says nothing about its limits.
+    pub(crate) fn started(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+        if let Some(record) = self.accounts.get_mut(key)
+            && record
+                .set_aside
+                .take_if(|it| it.obstacle != Obstacle::Limit)
+                .is_some()
+        {
+            cx.notify();
+        }
+    }
+
     /// `None` until the agent has connected.
     pub(crate) fn reports_quota(&self, key: &AccountKey) -> Option<bool> {
         self.accounts.get(key)?.reports_quota
@@ -821,6 +1008,23 @@ impl AccountUsageStore {
                 .as_ref()
                 .map(|attempt| format_timestamp(attempt.ended_at)),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sign_in_for_test(&mut self, key: &AccountKey, email: &str) {
+        if let Some(record) = self.accounts.get_mut(key) {
+            record.usage.login = Some(Login {
+                email: Some(email.to_string()),
+                organization: None,
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_read_for_test(&mut self, key: &AccountKey, error: &str) {
+        if let Some(record) = self.accounts.get_mut(key) {
+            record.read_error = Some(error.to_string().into());
+        }
     }
 
     #[cfg(test)]
@@ -850,6 +1054,10 @@ impl AccountUsageStore {
             .or_insert_with(AccountRecord::new);
         let quota = connection.quota_status();
         record.reports_quota = Some(quota.is_some());
+        record.can_sign_in = connection
+            .auth_methods()
+            .iter()
+            .any(acp_thread::auth_methods::is_supported);
         let Some(mut quota) = quota else {
             return;
         };
@@ -923,6 +1131,12 @@ impl AccountUsageStore {
             return;
         };
         let account_changed = login.is_some_and(|login| record.usage.observe_login(login));
+        if account_changed {
+            record.set_aside = None;
+        }
+        if snapshot.is_some() {
+            record.read_error = None;
+        }
         if let Some(snapshot) = snapshot {
             let now = Utc::now();
             let before = record.usage.weeks();
@@ -947,7 +1161,26 @@ impl AccountUsageStore {
                 self.refresh_connected_account(key, cx);
             }
         }
+        match login.map(|login| &login.state) {
+            Some(acp_v2::AuthState::Authenticated) => {
+                if let Some(record) = self.accounts.get_mut(key) {
+                    record
+                        .set_aside
+                        .take_if(|it| it.obstacle == Obstacle::NeedsSignIn);
+                }
+            }
+            Some(acp_v2::AuthState::Unauthenticated) => self.needs_sign_in(key, cx),
+            _ => {}
+        }
         cx.notify();
+    }
+
+    /// The agent says that nobody is signed in. Some agents work anyway, for example with a key
+    /// from the environment, and can't be signed in to from Zed.
+    fn needs_sign_in(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+        if self.accounts.get(key).is_some_and(|it| it.can_sign_in) {
+            self.set_aside(key, Obstacle::NeedsSignIn, None, cx);
+        }
     }
 
     fn quota_exceeded(
@@ -956,18 +1189,22 @@ impl AccountUsageStore {
         error: &acp_v2::QuotaExceededErrorData,
         cx: &mut Context<Self>,
     ) {
-        let Some(record) = self.accounts.get_mut(key) else {
-            return;
-        };
-        if record.usage.mark_reached(error) {
+        let names_known_limit = self
+            .accounts
+            .get_mut(key)
+            .is_some_and(|record| record.usage.mark_reached(error));
+        if names_known_limit {
             cx.notify();
         } else {
+            let usable_at = error.resets_at.as_deref().and_then(parse_timestamp);
+            self.set_aside(key, Obstacle::Limit, usable_at, cx);
             self.refresh_connected_account_if_due(key, cx);
         }
     }
 
     /// Reads the usage of the given agents whose last read is older than `max_age`, and connects
-    /// the ones that aren't connected yet.
+    /// the ones that aren't connected yet. Without a `max_age`, pools can also pick accounts again
+    /// that were set aside.
     pub fn refresh_agents(
         &mut self,
         agent_ids: impl IntoIterator<Item = AgentId>,
@@ -981,9 +1218,13 @@ impl AccountUsageStore {
         }
         for agent_id in agent_ids {
             let key = AccountKey::new(agent_id.clone(), project, cx);
-            self.accounts
+            let record = self
+                .accounts
                 .entry(key.clone())
                 .or_insert_with(AccountRecord::new);
+            if max_age.is_zero() {
+                record.set_aside = None;
+            }
             if self.is_refresh_due(&key, max_age, cx) {
                 let connecting = connect(agent_id, cx);
                 self.start_refresh(&key, project.clone(), connecting, cx);
@@ -1064,14 +1305,11 @@ impl AccountUsageStore {
             let read = Self::read_usage(this.clone(), &key, project, connecting, cx.clone())
                 .with_timeout(REFRESH_TIMEOUT, cx.background_executor())
                 .await;
-            match read {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    log::warn!("Failed to read the usage of {}: {error:#}", key.agent_id)
-                }
-                Err(_) => log::warn!("Reading the usage of {} timed out", key.agent_id),
+            let read = read.unwrap_or_else(|_| Err(anyhow!("the agent didn't answer in time")));
+            if let Err(error) = &read {
+                log::warn!("Failed to read the usage of {}: {error:#}", key.agent_id);
             }
-            this.update(cx, |this, cx| this.finish_refresh(&key, cx))
+            this.update(cx, |this, cx| this.finish_refresh(&key, read, cx))
                 .log_err();
         }));
         cx.notify();
@@ -1085,7 +1323,13 @@ impl AccountUsageStore {
         mut cx: AsyncApp,
     ) -> Result<()> {
         let cx = &mut cx;
-        let AgentConnectedState { connection } = connecting.await?;
+        let AgentConnectedState { connection } = match connecting.await {
+            Ok(connected) => connected,
+            Err(error) => {
+                this.update(cx, |this, cx| this.failed_to_start(key, &error, cx))?;
+                return Err(error.into());
+            }
+        };
         if connection.quota_status().is_none() {
             return Ok(());
         }
@@ -1127,12 +1371,19 @@ impl AccountUsageStore {
             })
     }
 
-    fn finish_refresh(&mut self, key: &AccountKey, cx: &mut Context<Self>) {
+    fn finish_refresh(&mut self, key: &AccountKey, read: Result<()>, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let Some(record) = self.accounts.get_mut(key) else {
             return;
         };
         record.refresh = None;
+        record.read_error = read.err().map(|error| short_error(&format!("{error:#}")));
+        // An unchanged status isn't reported again.
+        let is_signed_out = record.connections.iter().rev().find_map(|observed| {
+            let mut status = observed.connection.upgrade()?.auth_status()?;
+            let status = status.borrow();
+            Some(status.as_ref()?.state == acp_v2::AuthState::Unauthenticated)
+        });
         record.last_attempt = Some(Attempt {
             ended: now,
             ended_at: Utc::now(),
@@ -1140,41 +1391,75 @@ impl AccountUsageStore {
         if std::mem::take(&mut record.refresh_again) {
             self.refresh_connected_account(key, cx);
         }
+        if is_signed_out == Some(true) {
+            self.needs_sign_in(key, cx);
+        }
         cx.notify();
     }
 }
 
-/// Records which limit a failed turn reached. It has to run before the error is converted for
-/// display, because that drops the error's data.
+/// Records what a failed turn says about its account. It has to run before the error is converted
+/// for display, because that drops the error's data.
 pub fn record_turn_error(thread: &Entity<AcpThread>, error: &anyhow::Error, cx: &mut App) {
+    let Some(store) = AccountUsageStore::try_global(cx) else {
+        return;
+    };
+    let key = {
+        let thread = thread.read(cx);
+        AccountKey::new(thread.connection().agent_id(), thread.project(), cx)
+    };
+    if AuthRequired::from_error(error).is_some() {
+        store.update(cx, |store, cx| {
+            store.set_aside(&key, Obstacle::NeedsSignIn, None, cx)
+        });
+        return;
+    }
     let Some(error) = ProtocolErrorInfo::from_error(error)
         .filter(|error| error.code == i32::from(acp_v2::ErrorCode::QuotaExceeded))
     else {
-        return;
-    };
-    let Some(store) = AccountUsageStore::try_global(cx) else {
         return;
     };
     let data = error
         .data
         .and_then(|data| serde_json::from_value(data.clone()).log_err())
         .unwrap_or_default();
-    let key = {
-        let thread = thread.read(cx);
-        AccountKey::new(thread.connection().agent_id(), thread.project(), cx)
-    };
     store.update(cx, |store, cx| store.quota_exceeded(&key, &data, cx));
 }
 
-/// The name of an agent in the new-thread menu, with what is left of its weekly limit.
-pub fn menu_label(name: SharedString, usage: Option<&AccountUsage>) -> SharedString {
-    match usage.and_then(|usage| usage.menu_suffix(Utc::now(), &Local)) {
+/// Errors can hold the whole output of a process.
+fn short_error(error: &impl Display) -> SharedString {
+    let line = error.to_string().split_whitespace().join(" ");
+    truncate_and_trailoff(line.trim_end_matches('.'), MAX_ERROR_LENGTH).into()
+}
+
+/// The name of an agent in the new-thread menu, with what is left of its weekly limit or why it
+/// can't be used.
+pub(crate) fn menu_label(name: SharedString, key: &AccountKey, cx: &App) -> SharedString {
+    let Some(store) = AccountUsageStore::try_global(cx) else {
+        return name;
+    };
+    let store = store.read(cx);
+    let now = Utc::now();
+    let unusable = store.allowance(key, now).unusable;
+    let suffix = match unusable.map(|unusable| (unusable.obstacle, unusable.usable_at)) {
+        Some((Obstacle::NeedsSignIn, _)) => Some("needs sign-in".into()),
+        Some((Obstacle::FailedToStart(_), _)) => Some("couldn't start".into()),
+        Some((Obstacle::Limit, Some(usable_at))) => Some(format!(
+            "limit reached, resets {}",
+            format_reset(usable_at, &Local)
+        )),
+        Some((Obstacle::Limit, None)) => Some("limit reached".into()),
+        None => store
+            .usage(key)
+            .and_then(|usage| usage.menu_suffix(now, &Local)),
+    };
+    match suffix {
         Some(suffix) => format!("{name} · {suffix}").into(),
         None => name,
     }
 }
 
-pub fn render_details(usage: Option<&AccountUsage>) -> AnyElement {
+pub(crate) fn render_details(usage: Option<&AccountUsage>) -> AnyElement {
     let unknown = AccountUsage::default();
     v_flex()
         .gap_1()
@@ -1453,7 +1738,7 @@ mod tests {
                 allowance
                     .week
                     .map(|week| (week.percent_left, format_timestamp(week.resets_at))),
-                allowance.reached,
+                allowance.unusable.and_then(|unusable| unusable.usable_at),
             )
         };
         let next_friday = || format_timestamp(friday + WEEK);
@@ -1485,20 +1770,13 @@ mod tests {
         )])]);
         assert_eq!(
             allowance(&both, now()).1,
-            Some(Reached {
-                usable_at: Some(time("2026-12-24T15:00:00Z"))
-            })
+            Some(time("2026-12-24T15:00:00Z"))
         );
         let both = usage(&[snapshot(vec![(
             "plan",
             vec![weekly(100., FRIDAY), five_hour],
         )])]);
-        assert_eq!(
-            allowance(&both, now()).1,
-            Some(Reached {
-                usable_at: Some(friday)
-            })
-        );
+        assert_eq!(allowance(&both, now()).1, Some(friday));
         let model = usage(&[snapshot(vec![
             ("plan", vec![weekly(10., FRIDAY)]),
             ("seven_day_opus", vec![weekly(100., FRIDAY)]),
@@ -1654,6 +1932,7 @@ mod tests {
         temporary_reads: Rc<Cell<usize>>,
         has_open_session: Rc<Cell<bool>>,
         hangs: Rc<Cell<bool>>,
+        auth_methods: Vec<acp_v2::AuthMethod>,
     }
 
     impl QuotaConnection {
@@ -1666,11 +1945,21 @@ mod tests {
                 temporary_reads: Rc::default(),
                 has_open_session: Rc::default(),
                 hangs: Rc::default(),
+                auth_methods: vec![acp_v2::AuthMethod::Agent(acp_v2::AuthMethodAgent::new(
+                    "login", "Log in",
+                ))],
             }
         }
 
         fn report(&self, snapshot: QuotaStatusResponse) {
             self.quota.borrow_mut().send(Some(snapshot)).ok();
+        }
+
+        fn sign_out(&self) {
+            self.login
+                .borrow_mut()
+                .send(Some(AuthStatusResponse::new(AuthState::Unauthenticated)))
+                .ok();
         }
 
         fn sign_in(&self, email: &str) {
@@ -1700,7 +1989,7 @@ mod tests {
         }
 
         fn auth_methods(&self) -> &[acp_v2::AuthMethod] {
-            self.stub.auth_methods()
+            &self.auth_methods
         }
 
         fn authenticate(
@@ -1898,6 +2187,16 @@ mod tests {
         connected: Result<Rc<dyn AgentConnection>, LoadError>,
         cx: &mut TestAppContext,
     ) -> usize {
+        refresh_older_than(REFRESH_INTERVAL, store, project, connected, cx)
+    }
+
+    fn refresh_older_than(
+        max_age: Duration,
+        store: &Entity<AccountUsageStore>,
+        project: &Entity<Project>,
+        connected: Result<Rc<dyn AgentConnection>, LoadError>,
+        cx: &mut TestAppContext,
+    ) -> usize {
         let connects = Cell::new(0);
         store.update(cx, |store, cx| {
             let agent_server_store = project.read(cx).agent_server_store().clone();
@@ -1905,7 +2204,7 @@ mod tests {
             store.refresh_agents(
                 agent_ids.collect::<Vec<_>>(),
                 project,
-                REFRESH_INTERVAL,
+                max_age,
                 |_, _| {
                     connects.set(connects.get() + 1);
                     let connected = connected.clone();
@@ -1976,6 +2275,135 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(refresh(&store, &project, Ok(connection), cx), 0);
         assert_eq!(used(&store, &key(None), cx), Some(40.));
+    }
+
+    fn unusable(store: &Entity<AccountUsageStore>, cx: &TestAppContext) -> Option<Unusable> {
+        store.read_with(cx, |store, _| {
+            store.allowance(&key(None), Utc::now()).unusable
+        })
+    }
+
+    fn obstacle(store: &Entity<AccountUsageStore>, cx: &TestAppContext) -> Option<Obstacle> {
+        unusable(store, cx).map(|unusable| unusable.obstacle)
+    }
+
+    #[test]
+    fn an_account_is_set_aside_for_a_while() {
+        let unknown = SetAside::new(Obstacle::NeedsSignIn, None, now());
+        let end = now() + SET_ASIDE_TIME;
+        assert_eq!(
+            unknown.unusable(end - TimeDelta::seconds(1)),
+            Some(Unusable {
+                obstacle: Obstacle::NeedsSignIn,
+                usable_at: None,
+                retry_at: Some(end),
+            })
+        );
+        assert_eq!(unknown.unusable(end), None);
+
+        let known = SetAside::new(Obstacle::Limit, Some(time(FRIDAY)), now());
+        let known = known.unusable(now()).expect("unusable");
+        assert_eq!(
+            (known.usable_at, known.retry_at),
+            (Some(time(FRIDAY)), None)
+        );
+        // A time that has passed says nothing.
+        let passed = SetAside::new(Obstacle::Limit, Some(now()), now());
+        assert_eq!(passed.until, end);
+    }
+
+    #[gpui::test]
+    async fn every_limit_error_sets_the_account_aside(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        let resets_at = format_timestamp(Utc::now() + TimeDelta::days(2));
+        for (pool, reset) in [(None, None), (Some("extra_usage"), Some(resets_at))] {
+            agent.report(plan(weekly(40., NEXT_FRIDAY)));
+            cx.run_until_parked();
+            assert_eq!(unusable(&store, cx), None);
+            let error = exceeded(pool, None).resets_at(reset.clone());
+            store.update(cx, |store, cx| store.quota_exceeded(&key(None), &error, cx));
+            // Numbers that don't show the limit don't end it.
+            agent.report(plan(weekly(40., NEXT_FRIDAY)));
+            cx.run_until_parked();
+            let found = unusable(&store, cx).expect("limit");
+            assert_eq!(found.obstacle, Obstacle::Limit);
+            assert_eq!(found.usable_at.map(format_timestamp), reset);
+            store.update(cx, |store, cx| store.started(&key(None), cx));
+            assert_eq!(obstacle(&store, cx), Some(Obstacle::Limit));
+
+            pass_refresh_interval(cx);
+            refresh(&store, &project, Ok(connection.clone()), cx);
+            cx.run_until_parked();
+            assert_eq!(obstacle(&store, cx), Some(Obstacle::Limit));
+            refresh_older_than(Duration::ZERO, &store, &project, Ok(connection.clone()), cx);
+            assert_eq!(unusable(&store, cx), None, "the user asked to read again");
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn a_signed_out_account_is_set_aside_until_it_signs_in(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        agent.sign_out();
+        cx.run_until_parked();
+        assert_eq!(obstacle(&store, cx), Some(Obstacle::NeedsSignIn));
+        refresh_older_than(Duration::ZERO, &store, &project, Ok(connection.clone()), cx);
+        cx.run_until_parked();
+        assert_eq!(
+            obstacle(&store, cx),
+            Some(Obstacle::NeedsSignIn),
+            "reading again doesn't sign in"
+        );
+        agent.sign_in("first@example.com");
+        cx.run_until_parked();
+        assert_eq!(obstacle(&store, cx), None);
+    }
+
+    #[gpui::test]
+    async fn an_agent_that_fails_to_connect_is_set_aside(cx: &mut TestAppContext) {
+        let project = test_project(cx).await;
+        install_claude(cx);
+        let (store, agent, connection) = observe(key(None), &project, cx);
+        agent.report(plan(weekly(40., NEXT_FRIDAY)));
+        cx.run_until_parked();
+        let failure =
+            |cx: &TestAppContext| store.read_with(cx, |store, _| store.read_failure(&key(None)));
+
+        let offline = Err(LoadError::Other("offline\nsecond line".into()));
+        refresh(&store, &project, offline, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            obstacle(&store, cx),
+            Some(Obstacle::FailedToStart("offline second line".into()))
+        );
+        let found = failure(cx).expect("failure");
+        assert_eq!(found.error, "offline second line");
+        assert!(found.numbers_from.is_some());
+        store.update(cx, |store, cx| store.started(&key(None), cx));
+        assert_eq!(obstacle(&store, cx), None);
+
+        pass_refresh_interval(cx);
+        agent.hangs.set(true);
+        refresh(&store, &project, Ok(connection.clone()), cx);
+        cx.run_until_parked();
+        cx.executor().advance_clock(REFRESH_TIMEOUT);
+        cx.run_until_parked();
+        assert_eq!(
+            failure(cx).expect("failure").error,
+            "the agent didn't answer in time"
+        );
+        assert_eq!(
+            obstacle(&store, cx),
+            None,
+            "a slow read isn't a failed start"
+        );
+        agent.report(plan(weekly(50., NEXT_FRIDAY)));
+        cx.run_until_parked();
+        assert_eq!(failure(cx), None);
     }
 
     #[test]

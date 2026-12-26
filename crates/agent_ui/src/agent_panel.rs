@@ -59,7 +59,7 @@ use crate::{
     ResetFastModeWarnings, ResetTrialEndUpsell, ResetTrialUpsell, ShowAllSidebarThreadMetadata,
     ShowThreadMetadata, ToggleNewThreadMenu, ToggleOptionsMenu,
     conversation_view::{
-        AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
+        AcpThreadViewEvent, RootThreadUpdated, StartFailed, ThreadView, reset_fast_mode_warnings,
     },
     ui::EndTrialUpsell,
 };
@@ -2084,6 +2084,28 @@ impl AgentPanel {
         );
     }
 
+    /// Shows a new thread on this account, which offers the sign-in that it needs.
+    pub(crate) fn sign_in_to(
+        &mut self,
+        account: AgentId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    if let Some(panel) = workspace.focus_panel::<Self>(window, cx) {
+                        panel.update(cx, |panel, cx| {
+                            let action = NewExternalAgentThread { agent: account };
+                            panel.new_external_agent_thread(&action, window, cx)
+                        });
+                    }
+                })
+                .log_err();
+        });
+    }
+
     /// Reads the usage of the pool's accounts that weren't read recently.
     fn refresh_pool(&self, pool: &str, cx: &mut App) -> Vec<AccountKey> {
         let accounts = agent_pools::accounts(pool, &self.project, cx);
@@ -2152,6 +2174,11 @@ impl AgentPanel {
         let Some(pick) = agent_pools::pick_account(&old_pick.pool, &self.project, cx) else {
             return;
         };
+        // The user may be busy with the error or the sign-in that is shown there.
+        let has_failed = matches!(draft.read(cx).start_result(), Some(Err(_)));
+        if draft.read(cx).is_signing_in() || (has_failed && pick.blocked.is_some()) {
+            return;
+        }
         let agent = Agent::from(pick.account.clone());
         let pick = pick.into_record(old_pick.pool, old_pick.reason);
         self.save_pool_pick(thread_id, Some(pick), cx);
@@ -2184,6 +2211,64 @@ impl AgentPanel {
             cx,
         );
         self.replace_draft_view(draft.entity_id(), new_draft, window, cx);
+    }
+
+    /// Starts a new thread on another account of its pool, when its own one didn't start. The
+    /// failed account was set aside by then, so this ends when no account is left.
+    fn move_failed_start(
+        &mut self,
+        failed: &Entity<ConversationView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let thread_id = failed.read(cx).thread_id;
+        if self.open_view(thread_id, cx) != Some(failed) {
+            return;
+        }
+        let store = ThreadMetadataStore::global(cx).read(cx);
+        let Some(old_pick) = store.pool_pick(thread_id).cloned() else {
+            return;
+        };
+        let Some(pick) = agent_pools::pick_account(&old_pick.pool, &self.project, cx)
+            .filter(|pick| pick.blocked.is_none() && pick.account != old_pick.account)
+        else {
+            return;
+        };
+        let Some(unstarted) = failed.update(cx, |failed, _| failed.take_unstarted()) else {
+            return;
+        };
+
+        let will_run = matches!(
+            unstarted.content,
+            Some(AgentInitialContent::ContentBlock {
+                auto_submit: true,
+                ..
+            })
+        );
+        let account = AccountKey::new(pick.account.clone(), &self.project, cx);
+        let new_view = self.build_conversation_view(
+            pick.account.clone().into(),
+            None,
+            thread_id,
+            None,
+            unstarted.work_dirs,
+            unstarted.title,
+            unstarted.content,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        new_view.update(cx, |view, cx| {
+            for selection in unstarted.selections {
+                view.insert_selection(selection, window, cx);
+            }
+        });
+        let pick = pick.into_record(old_pick.pool, old_pick.reason);
+        self.save_pool_pick(thread_id, Some(pick), cx);
+        if will_run {
+            Place::reserve(account, cx).hold_until_first_turn(&new_view, cx);
+        }
+        self.replace_draft_view(failed.entity_id(), new_view, window, cx);
     }
 
     /// Usage that was read long ago says little about which account is the best one now.
@@ -2327,9 +2412,26 @@ impl AgentPanel {
 
         let draft = draft.downgrade();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let new_account = pick.account.clone();
-            let moved =
-                Self::start_draft_on(&this, &draft, thread_id, new_account.clone(), cx).await;
+            let mut pick = pick;
+            let mut tried = vec![old_account.clone()];
+            let (new_account, moved) = loop {
+                let account = pick.account.clone();
+                let moved =
+                    Self::start_draft_on(&this, &draft, thread_id, account.clone(), cx).await;
+                tried.push(account.clone());
+                let next = moved.is_err().then(|| {
+                    this.read_with(cx, |this, cx| {
+                        agent_pools::pick_account(&pick.pool, &this.project, cx)
+                    })
+                    .log_err()
+                    .flatten()
+                    .filter(|next| next.blocked.is_none() && !tried.contains(&next.account))
+                });
+                match next.flatten() {
+                    Some(next) => pick = next.into_record(pick.pool, pick.reason),
+                    None => break (account, moved),
+                }
+            };
             this.update_in(cx, |this, window, cx| {
                 // This is the task itself, which must not be cancelled before it ends.
                 if let Some(task) = this.account_switches.remove(&thread_id) {
@@ -2405,7 +2507,7 @@ impl AgentPanel {
             let thread = draft.thread.read(cx);
             let (work_dirs, title) = (thread.work_dirs().cloned(), thread.title());
             let new_view = this.build_conversation_view(
-                account.into(),
+                account.clone().into(),
                 None,
                 thread_id,
                 None,
@@ -2433,12 +2535,22 @@ impl AgentPanel {
         }
         .with_timeout(ACCOUNT_SWITCH_TIMEOUT, &executor)
         .await;
-        let new_draft = started.unwrap_or_else(|_| {
-            Err(anyhow!(
-                "it didn't start within {} seconds",
-                ACCOUNT_SWITCH_TIMEOUT.as_secs()
-            ))
-        })?;
+        let new_draft = match started {
+            Ok(started) => started?,
+            Err(_) => {
+                let error = format!(
+                    "it didn't start within {} seconds",
+                    ACCOUNT_SWITCH_TIMEOUT.as_secs()
+                );
+                this.update(cx, |this, cx| {
+                    if let Some(store) = AccountUsageStore::try_global(cx) {
+                        let key = AccountKey::new(account, &this.project, cx);
+                        store.update(cx, |store, cx| store.failed_to_start(&key, &error, cx));
+                    }
+                })?;
+                return Err(anyhow!(error));
+            }
+        };
 
         let options = cx.update(|_, cx| {
             let wanted = draft.upgrade()?.read(cx).session_options(cx)?;
@@ -2835,7 +2947,12 @@ impl AgentPanel {
         self.new_thread_from(choice, window, cx);
     }
 
-    fn new_pool_thread(&mut self, pool: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn new_pool_thread(
+        &mut self,
+        pool: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.has_open_project(cx) {
             return;
         }
@@ -2858,15 +2975,7 @@ impl AgentPanel {
                             workspace::notifications::NotificationId::unique::<EmptyPoolToast>(),
                             message,
                         )
-                        .on_click("Open Settings", |window, cx| {
-                            window.dispatch_action(
-                                Box::new(zed_actions::OpenSettingsAt {
-                                    path: "agent_servers".to_string(),
-                                    target: None,
-                                }),
-                                cx,
-                            );
-                        }),
+                        .on_click("Open Settings", agent_pools::open_settings),
                         cx,
                     );
                 })
@@ -5815,6 +5924,13 @@ impl AgentPanel {
         )
         .detach();
 
+        cx.subscribe_in(
+            conversation_view,
+            window,
+            |this, view, _: &StartFailed, window, cx| this.move_failed_start(view, window, cx),
+        )
+        .detach();
+
         // Try installing the host eagerly as well, in case the connection is
         // already established by the time the observe fires.
         self.ensure_sibling_host_installed(conversation_view, window, cx);
@@ -5997,18 +6113,10 @@ impl AgentPanelSiblingHost {
                 format!("None of the agents in {pool} are available in this project")
             })?;
             let name = agent_pools::account_name(&pick.account, project, cx);
-            let blocked = pick.blocked;
+            let blocked = pick.blocked.clone();
             let pick = pick.into_record(pool, reason);
             if let Some(blocked) = blocked {
-                let usable_again = blocked.usable_at.map(|usable_at| {
-                    let usable_at = account_usage::format_timestamp(usable_at);
-                    format!(" {name} is usable again at {usable_at}.")
-                });
-                anyhow::bail!(
-                    "Every account in {} is at its limit.{}",
-                    pick.pool,
-                    usable_again.unwrap_or_default()
-                );
+                anyhow::bail!(blocked.describe_for_agents(&pick.pool, project, cx));
             }
             let account = AccountKey::new(pick.account.clone(), project, cx);
             Ok(ChosenAgent {
@@ -7529,11 +7637,17 @@ impl AgentPanel {
                             }
                             for pool in pools {
                                 let pick = agent_pools::pick_account(&pool, &project, cx);
-                                let details =
-                                    agent_pools::describe_accounts(pick.as_ref(), &project, cx);
+                                let missing = agent_pools::missing_accounts(&pool, &project, cx);
+                                let details = agent_pools::describe_accounts(
+                                    pick.as_ref(),
+                                    &missing,
+                                    &project,
+                                    cx,
+                                );
                                 let entry = ContextMenuEntry::new(agent_pools::menu_label(
                                     &pool,
                                     pick.as_ref(),
+                                    missing.len(),
                                 ))
                                 .documentation_aside(aside_side, move |_| {
                                     v_flex()
@@ -7571,13 +7685,14 @@ impl AgentPanel {
                                 menu = menu.separator().header("External Agents");
                             }
                             for item in &agent_items {
-                                let usage = usage_store.as_ref().and_then(|store| {
-                                    let key = AccountKey::new(item.id.clone(), &project, cx);
-                                    store.read(cx).usage(&key).cloned()
-                                });
+                                let key = AccountKey::new(item.id.clone(), &project, cx);
+                                let usage = usage_store
+                                    .as_ref()
+                                    .and_then(|store| store.read(cx).usage(&key).cloned());
                                 let mut entry = ContextMenuEntry::new(account_usage::menu_label(
                                     item.display_name.clone(),
-                                    usage.as_ref(),
+                                    &key,
+                                    cx,
                                 ))
                                 .documentation_aside(aside_side, move |_| {
                                     account_usage::render_details(usage.as_ref())
@@ -8652,7 +8767,10 @@ mod tests {
             panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("MENU_ITEM-claude").is_some());
+        assert!(
+            cx.debug_bounds("MENU_ITEM-claude · couldn't start")
+                .is_some()
+        );
 
         cx.update(|_, cx| {
             let key = AccountKey::new(AgentId::new("claude"), &panel.read(cx).project, cx);
@@ -8665,10 +8783,12 @@ mod tests {
             )]);
             AccountUsageStore::try_global(cx)
                 .expect("store")
-                .update(cx, |store, cx| store.report_for_test(key, &snapshot, cx));
+                .update(cx, |store, cx| {
+                    store.started(&key, cx);
+                    store.report_for_test(key, &snapshot, cx)
+                });
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("MENU_ITEM-claude").is_none());
         assert!(
             cx.debug_bounds("MENU_ITEM-claude · 55% left this week")
                 .is_some()
@@ -9043,6 +9163,255 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// Lets pools pick accounts again that were set aside.
+    fn read_again(panel: &Entity<AgentPanel>, cx: &mut VisualTestContext) {
+        panel.update(cx, |panel, cx| panel.refresh_usage(Duration::ZERO, cx));
+        cx.run_until_parked();
+    }
+
+    fn blocked_pool_message(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> Option<String> {
+        cx.update(|_, cx| {
+            let panel = panel.read(cx);
+            let thread_id = panel.active_thread_id(cx)?;
+            agent_pools::describe_blocked_pool(thread_id, &panel.project, cx)
+                .map(|message| message.to_string())
+        })
+    }
+
+    #[gpui::test]
+    async fn test_pool_draft_leaves_an_account_that_does_not_start(cx: &mut TestAppContext) {
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        for start in [Start::Fails, Start::NeedsSignIn] {
+            read_again(&panel, cx);
+            *accounts[0].start.lock() = start;
+            start_pool_thread(&panel, cx);
+            assert_eq!(active_agent(&panel, cx), custom(SECOND), "{start:?}");
+            assert_eq!(
+                active_pick(&panel, cx).expect("pick").account.0.as_ref(),
+                SECOND
+            );
+            assert_eq!(blocked_pool_message(&panel, cx), None);
+
+            // The next thread doesn't try the account again.
+            *accounts[0].start.lock() = Start::Ready;
+            send_message(&panel, cx);
+            start_pool_thread(&panel, cx);
+            assert_eq!(active_agent(&panel, cx), custom(SECOND), "{start:?}");
+            send_message(&panel, cx);
+        }
+
+        // A thread that starts on the account ends this.
+        panel.update_in(cx, |panel, window, cx| {
+            let agent = AgentId::new(FIRST);
+            panel.new_external_agent_thread(&NewExternalAgentThread { agent }, window, cx);
+        });
+        cx.run_until_parked();
+        send_message(&panel, cx);
+        start_pool_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+    }
+
+    #[gpui::test]
+    async fn test_pool_without_an_account_that_starts_says_why(cx: &mut TestAppContext) {
+        use agent::SiblingThreadHost as _;
+
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        *accounts[0].start.lock() = Start::Fails;
+        *accounts[1].start.lock() = Start::NeedsSignIn;
+        start_pool_thread(&panel, cx);
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        assert_eq!(
+            blocked_pool_message(&panel, cx).expect("message"),
+            format!(
+                "No account in Claude Pool can be used now. {SECOND} needs a sign-in. \
+                 {FIRST} couldn't start: no network."
+            )
+        );
+
+        let error = sibling_host(&panel, cx)
+            .create_sibling_thread(
+                None,
+                sub_thread_request(Some("Claude Pool")),
+                &mut cx.to_async(),
+            )
+            .await
+            .expect_err("no account");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "No account in Claude Pool can be used now. {SECOND} needs a sign-in. \
+                 {FIRST} couldn't start."
+            )
+        );
+
+        // An account that the user opened stays on screen, also when others can be used.
+        read_again(&panel, cx);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.sign_in_to(AgentId::new(SECOND), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+        assert_eq!(blocked_pool_message(&panel, cx), None);
+    }
+
+    #[gpui::test]
+    async fn test_failed_start_keeps_the_prompt(cx: &mut TestAppContext) {
+        use agent::SiblingThreadHost as _;
+
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        start_pool_thread(&panel, cx);
+        *accounts[0].start.lock() = Start::Fails;
+        for (prompt, auto_submit) in [("submitted", true), ("only written", false)] {
+            read_again(&panel, cx);
+            let content = AgentInitialContent::ContentBlock {
+                blocks: vec![acp_v2::ContentBlock::from(prompt.to_string())],
+                auto_submit,
+            };
+            panel.update_in(cx, |panel, window, cx| {
+                panel.external_thread(
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(content),
+                    true,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            assert_eq!(active_agent(&panel, cx), custom(SECOND), "{prompt}");
+        }
+        assert_eq!(accounts[1].prompts(), ["submitted"]);
+        assert_eq!(draft_text(&panel, cx), "only written");
+
+        read_again(&panel, cx);
+        let created = sibling_host(&panel, cx)
+            .create_sibling_thread(
+                None,
+                sub_thread_request(Some("Claude Pool")),
+                &mut cx.to_async(),
+            )
+            .await
+            .expect("create thread");
+        assert_eq!(created.agent_id, FIRST);
+        cx.run_until_parked();
+        assert_eq!(accounts[1].prompts(), ["submitted", "Do the work"]);
+        assert_eq!(accounts[0].prompts(), Vec::<String>::new());
+        assert_eq!(places(&panel, cx), [0, 0]);
+    }
+
+    #[gpui::test]
+    async fn test_limit_error_without_details_sets_the_account_aside(cx: &mut TestAppContext) {
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        start_pool_thread(&panel, cx);
+        report_week(&panel, FIRST, 40., cx);
+        report_week(&panel, SECOND, 90., cx);
+        assert_eq!(active_agent(&panel, cx), custom(FIRST));
+        *accounts[0].next_error.lock() = Some(acp_v2::Error::quota_exceeded());
+        send_message(&panel, cx);
+
+        active_draft(&panel, cx).update_in(cx, |thread, window, cx| {
+            thread.start_pool_thread("Claude Pool".into(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(active_agent(&panel, cx), custom(SECOND));
+    }
+
+    #[gpui::test]
+    async fn test_usage_page_shows_what_is_wrong(cx: &mut TestAppContext) {
+        use crate::agent_usage_page::AgentUsagePage;
+
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| set_pool("Claude Pool", Some(&[FIRST, SECOND, "claude-tset"]), cx));
+        report_week(&panel, FIRST, 80., cx);
+        report_week(&panel, SECOND, 30., cx);
+        let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().expect("open"));
+        workspace.update_in(cx, AgentUsagePage::open);
+        cx.run_until_parked();
+        let page = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<AgentUsagePage>(cx)
+                .next()
+                .expect("page")
+        });
+        let report = |cx: &mut VisualTestContext| {
+            let mut pools = page.read_with(cx, |page, cx| page.report(cx)).pools;
+            let pool = pools.remove(0);
+            let rows = pool
+                .accounts
+                .iter()
+                .map(|account| format!("{}: {}", account.name, account.left))
+                .collect::<Vec<_>>();
+            (pool.available, rows, pool.warnings)
+        };
+        let (available, rows, warnings) = report(cx);
+        assert_eq!(available, 2);
+        assert_eq!(
+            rows,
+            [
+                format!("{SECOND}: 70%"),
+                format!("{FIRST}: 20%"),
+                "claude-tset: Not found".to_string()
+            ]
+        );
+        assert_eq!(warnings, Vec::<SharedString>::new());
+
+        cx.update(|_, cx| {
+            let project = panel.read(cx).project.clone();
+            let store = AccountUsageStore::try_global(cx).expect("store");
+            store.update(cx, |store, cx| {
+                for id in [FIRST, SECOND] {
+                    let key = AccountKey::new(AgentId::new(id), &project, cx);
+                    store.sign_in_for_test(&key, "someone@example.com");
+                }
+                let key = AccountKey::new(AgentId::new(FIRST), &project, cx);
+                store.fail_read_for_test(&key, "offline");
+            });
+        });
+        let (_, _, warnings) = report(cx);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(&format!(
+                "The last read of {FIRST} failed, so its numbers are from "
+            )) && warnings[0].ends_with(": offline."),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            warnings[1],
+            format!("{SECOND} and {FIRST} use the same login, so they share one allowance.")
+        );
+
+        *accounts[0].start.lock() = Start::Fails;
+        *accounts[1].start.lock() = Start::NeedsSignIn;
+        start_pool_thread(&panel, cx);
+        let (available, rows, warnings) = report(cx);
+        assert_eq!(available, 0);
+        assert_eq!(
+            rows,
+            [
+                format!("{SECOND}: Needs sign-in"),
+                format!("{FIRST}: Couldn't start"),
+                "claude-tset: Not found".to_string()
+            ]
+        );
+        assert!(
+            warnings[0].starts_with(&format!(
+                "{FIRST} couldn't start: no network. The pool picks it again after "
+            )),
+            "{warnings:?}"
+        );
+    }
+
     #[gpui::test]
     async fn test_empty_pool_draft_moves_once_after_refresh(cx: &mut TestAppContext) {
         let (panel, accounts, mut cx) = setup_accounts(cx).await;
@@ -9202,6 +9571,7 @@ mod tests {
             (Start::NeedsSignIn, "it needs you to sign in"),
             (Start::Waits, "it didn't start within 20 seconds"),
         ] {
+            read_again(&panel, cx);
             *accounts[1].start.lock() = start;
             send_draft(&panel, cx);
             cx.executor()
@@ -9220,6 +9590,7 @@ mod tests {
             assert!(accounts.iter().all(|account| account.prompts().is_empty()));
         }
 
+        read_again(&panel, cx);
         *accounts[1].start.lock() = Start::Ready;
         send_draft(&panel, cx);
         assert_eq!(accounts[1].prompts(), ["hello"]);
@@ -9583,11 +9954,13 @@ mod tests {
         assert_eq!(accounts[0].prompts(), ["Do the work"]);
         assert_eq!(places(&panel, cx), [0, 0]);
 
+        *accounts[0].start.lock() = Start::Ready;
         for (start, wait) in [
             (Start::Fails, 0),
             (Start::NeedsSignIn, 0),
             (Start::Waits, 61),
         ] {
+            read_again(&panel, cx);
             *accounts[1].start.lock() = start;
             let chosen = host.choose_agent(None, pool, &mut cx.to_async()).await;
             assert_eq!(create(chosen.expect("choice"), cx).await, SECOND);

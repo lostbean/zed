@@ -9,6 +9,7 @@ use gpui::{
 use itertools::Itertools as _;
 use project::{AgentId, Project};
 use ui::{Chip, ColumnWidthConfig, Table, Tooltip, WithScrollbar as _, prelude::*};
+use util::ResultExt as _;
 use workspace::{
     Workspace,
     item::{Item, ItemEvent},
@@ -16,7 +17,7 @@ use workspace::{
 
 use crate::{
     AgentPanel, ThreadId,
-    account_usage::{self, AccountKey, AccountUsageStore, format_reset},
+    account_usage::{self, AccountKey, AccountUsageStore, Obstacle, format_reset},
     agent_pools::{self, CandidateScore, PoolPick, Standing},
     thread_metadata_store::ThreadMetadataStore,
 };
@@ -99,6 +100,7 @@ impl AgentUsagePage {
 pub(crate) struct Report {
     pub pools: Vec<PoolReport>,
     pub other_agents: Vec<AccountRow>,
+    pub other_warnings: Vec<SharedString>,
     pub picks: Vec<PickRow>,
     pub is_reading: bool,
 }
@@ -107,8 +109,10 @@ pub(crate) struct Report {
 pub(crate) struct PoolReport {
     pub name: SharedString,
     pub available: usize,
-    /// In the order in which the pool would use them.
+    /// In the order in which the pool would use them. Agents that this project doesn't have are
+    /// last.
     pub accounts: Vec<AccountRow>,
+    pub warnings: Vec<SharedString>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,7 +124,8 @@ pub(crate) struct AccountRow {
     pub running: usize,
     pub pace: SharedString,
     pub score: SharedString,
-    pub at_limit: bool,
+    pub is_usable: bool,
+    pub needs_sign_in: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,14 +148,19 @@ impl Report {
         let pools = agent_pools::pool_names(project, cx)
             .into_iter()
             .map(|name| {
-                let accounts = Standing::in_pool(&name, project, cx)
+                let standings = Standing::in_pool(&name, project, cx);
+                let warnings = describe_warnings(&standings, true, project, cx);
+                let missing = agent_pools::missing_accounts(&name, project, cx);
+                let accounts = standings
                     .into_iter()
                     .map(row)
+                    .chain(missing.into_iter().map(AccountRow::missing))
                     .collect::<Vec<_>>();
                 PoolReport {
-                    available: accounts.iter().filter(|account| !account.at_limit).count(),
+                    available: accounts.iter().filter(|account| account.is_usable).count(),
                     name,
                     accounts,
+                    warnings,
                 }
             })
             .collect::<Vec<_>>();
@@ -159,10 +169,15 @@ impl Report {
             .flat_map(|pool| pool.accounts.iter().map(|account| account.id.clone()))
             .collect::<HashSet<_>>();
         let agents = project.read(cx).agent_server_store().read(cx);
-        let other_agents = agents
+        let other_standings = agents
             .external_agents()
             .filter(|id| !in_pools.contains(*id))
-            .map(|id| row(Standing::of_account(id.clone(), project, cx)))
+            .map(|id| Standing::of_account(id.clone(), project, cx))
+            .collect::<Vec<_>>();
+        let other_warnings = describe_warnings(&other_standings, false, project, cx);
+        let other_agents = other_standings
+            .into_iter()
+            .map(row)
             .sorted_by_cached_key(|account| account.name.to_lowercase())
             .collect();
         let is_reading = AccountUsageStore::try_global(cx).is_some_and(|store| {
@@ -174,6 +189,7 @@ impl Report {
         Self {
             pools,
             other_agents,
+            other_warnings,
             picks: recent_picks(project, cx),
             is_reading,
         }
@@ -183,28 +199,28 @@ impl Report {
 impl AccountRow {
     fn new(standing: Standing, now: DateTime<Utc>, project: &Entity<Project>, cx: &App) -> Self {
         let week = standing.allowance.week.as_ref();
-        let reached = standing.allowance.reached.as_ref();
+        let unusable = standing.allowance.unusable.as_ref();
         let reports_quota = AccountUsageStore::try_global(cx).and_then(|store| {
             let key = AccountKey::new(standing.account.clone(), project, cx);
             store.read(cx).reports_quota(&key)
         });
-        let left = match (reached, week) {
-            (Some(_), _) => "Limit reached".into(),
+        let left = match (unusable, week) {
+            (Some(unusable), _) => unusable.obstacle.label().into(),
             (None, Some(week)) => format!("{:.0}%", week.percent_left.floor()).into(),
             (None, None) if reports_quota == Some(false) => "Not reported".into(),
             (None, None) => "Not known".into(),
         };
-        let resets_at = match reached {
+        let resets_at = match unusable {
             // Another limit than the weekly one can be the one that was reached.
-            Some(reached) => reached.usable_at,
+            Some(unusable) => unusable.usable_at,
             None => week
                 .filter(|week| !week.is_assumed)
                 .map(|week| week.resets_at),
         };
         let pace = week
-            .filter(|_| reached.is_none())
+            .filter(|_| unusable.is_none())
             .and_then(|week| week.pace(now));
-        let score = standing.score.filter(|_| reached.is_none());
+        let score = standing.score.filter(|_| unusable.is_none());
         Self {
             name: agent_pools::account_name(&standing.account, project, cx),
             left,
@@ -212,10 +228,83 @@ impl AccountRow {
             running: standing.running,
             pace: pace.map_or(UNKNOWN.into(), describe_pace),
             score: score.map_or(UNKNOWN.into(), describe_score),
-            at_limit: reached.is_some(),
+            is_usable: unusable.is_none(),
+            needs_sign_in: unusable.is_some_and(|it| it.obstacle == Obstacle::NeedsSignIn),
             id: standing.account,
         }
     }
+
+    fn missing(id: AgentId) -> Self {
+        Self {
+            name: id.0.clone(),
+            left: "Not found".into(),
+            resets: UNKNOWN.into(),
+            running: 0,
+            pace: UNKNOWN.into(),
+            score: UNKNOWN.into(),
+            is_usable: false,
+            needs_sign_in: false,
+            id,
+        }
+    }
+}
+
+/// What the numbers of these accounts don't show.
+fn describe_warnings(
+    standings: &[Standing],
+    is_pool: bool,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Vec<SharedString> {
+    let Some(store) = AccountUsageStore::try_global(cx) else {
+        return Vec::new();
+    };
+    let store = store.read(cx);
+    let name = |id: &AgentId| agent_pools::account_name(id, project, cx);
+    let format_time = |time| format_reset(time, &Local);
+    let mut warnings = Vec::new();
+    let mut keys = Vec::new();
+    for standing in standings {
+        let key = AccountKey::new(standing.account.clone(), project, cx);
+        let name = name(&standing.account);
+        let unusable = standing.allowance.unusable.as_ref();
+        let retry = unusable
+            .and_then(|unusable| unusable.retry_at)
+            .map(|retry_at| format!(" The pool picks it again after {}.", format_time(retry_at)))
+            .filter(|_| is_pool)
+            .unwrap_or_default();
+        match unusable.map(|unusable| &unusable.obstacle) {
+            Some(Obstacle::FailedToStart(error)) => {
+                warnings.push(format!("{name} couldn't start: {error}.{retry}"));
+            }
+            Some(Obstacle::Limit) if !retry.is_empty() => warnings.push(format!(
+                "{name} reached a limit, but the agent didn't say until when.{retry}"
+            )),
+            Some(Obstacle::Limit | Obstacle::NeedsSignIn) => {}
+            None => {
+                if let Some(failure) = store.read_failure(&key) {
+                    let error = failure.error;
+                    warnings.push(match failure.numbers_from {
+                        Some(time) => format!(
+                            "The last read of {name} failed, so its numbers are from {}: {error}.",
+                            format_time(time)
+                        ),
+                        None => format!("The last read of {name} failed: {error}."),
+                    });
+                }
+            }
+        }
+        keys.push(key);
+    }
+    if is_pool {
+        for group in store.shared_logins(&keys) {
+            let names = group.iter().map(|key| name(key.agent_id())).join(" and ");
+            warnings.push(format!(
+                "{names} use the same login, so they share one allowance."
+            ));
+        }
+    }
+    warnings.into_iter().map(SharedString::from).collect()
 }
 
 fn describe_pace(pace: f64) -> SharedString {
@@ -265,19 +354,21 @@ fn describe_candidates(
     candidates: &[CandidateScore],
     name: impl Fn(&AgentId) -> SharedString,
 ) -> SharedString {
-    let usable_score = |candidate: &CandidateScore| candidate.score.filter(|_| !candidate.at_limit);
+    let usable_score =
+        |candidate: &CandidateScore| candidate.score.filter(|_| candidate.is_usable());
     candidates
         .iter()
         .sorted_by(|a, b| {
             let score = |candidate| usable_score(candidate).unwrap_or(f64::NEG_INFINITY);
-            (a.at_limit.cmp(&b.at_limit)).then(score(b).total_cmp(&score(a)))
+            (b.is_usable().cmp(&a.is_usable())).then(score(b).total_cmp(&score(a)))
         })
         .map(|candidate| {
             let name = name(&AgentId::new(candidate.account.clone()));
-            match usable_score(candidate) {
-                Some(score) => format!("{name} {}", describe_score(score)),
-                None if candidate.at_limit => format!("{name} at limit"),
-                None => format!("{name} not known"),
+            match (usable_score(candidate), &candidate.obstacle) {
+                (Some(score), _) => format!("{name} {}", describe_score(score)),
+                (None, Some(obstacle)) => format!("{name} {}", obstacle.to_lowercase()),
+                (None, None) if candidate.at_limit => format!("{name} at limit"),
+                (None, None) => format!("{name} not known"),
             }
         })
         .join(" · ")
@@ -348,30 +439,40 @@ impl Render for AgentUsagePage {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll_handle)
-                    .child(
-                        v_flex()
-                            .p_4()
-                            .gap_6()
-                            .child(header)
-                            .children(render_report(&report, &self.project)),
-                    ),
+                    .child(v_flex().p_4().gap_6().child(header).children(render_report(
+                        &report,
+                        &self.panel,
+                        &self.project,
+                    ))),
             )
             .vertical_scrollbar_for(&self.scroll_handle, window, cx)
     }
 }
 
-fn render_report(report: &Report, project: &Entity<Project>) -> Vec<AnyElement> {
+fn render_report(
+    report: &Report,
+    panel: &WeakEntity<AgentPanel>,
+    project: &Entity<Project>,
+) -> Vec<AnyElement> {
     let mut sections = Vec::new();
     for pool in &report.pools {
         let note = format!("{} of {} available", pool.available, pool.accounts.len());
+        let edit = Button::new(format!("edit-{}", pool.name), "Edit Pool")
+            .label_size(LabelSize::Small)
+            .style(ButtonStyle::Outlined)
+            .on_click(|_, window, cx| agent_pools::open_settings(window, cx));
         let content = if pool.accounts.is_empty() {
-            Label::new("None of its agents are available in this project.")
+            Label::new("This pool has no agents.")
                 .color(Color::Muted)
                 .into_any_element()
         } else {
-            render_accounts(&pool.accounts, true, project)
+            render_accounts(&pool.accounts, true, panel, project)
         };
-        sections.push(section(pool.name.clone(), note, content));
+        let content = v_flex()
+            .gap_2()
+            .child(content)
+            .children(render_warnings(&pool.warnings));
+        sections.push(section(pool.name.clone(), note, Some(edit), content));
     }
     if !report.other_agents.is_empty() {
         let title = if report.pools.is_empty() {
@@ -379,8 +480,11 @@ fn render_report(report: &Report, project: &Entity<Project>) -> Vec<AnyElement> 
         } else {
             "Agents in No Pool"
         };
-        let content = render_accounts(&report.other_agents, false, project);
-        sections.push(section(title, "", content));
+        let content = v_flex()
+            .gap_2()
+            .child(render_accounts(&report.other_agents, false, panel, project))
+            .children(render_warnings(&report.other_warnings));
+        sections.push(section(title, "", None, content));
     }
     if sections.is_empty() {
         sections.push(
@@ -391,7 +495,7 @@ fn render_report(report: &Report, project: &Entity<Project>) -> Vec<AnyElement> 
     }
     if !report.picks.is_empty() {
         let content = render_picks(&report.picks);
-        sections.push(section("Recent Picks", "In all projects", content));
+        sections.push(section("Recent Picks", "In all projects", None, content));
     }
     sections
 }
@@ -399,7 +503,8 @@ fn render_report(report: &Report, project: &Entity<Project>) -> Vec<AnyElement> 
 fn section(
     title: impl Into<SharedString>,
     note: impl Into<SharedString>,
-    content: AnyElement,
+    action: Option<Button>,
+    content: impl IntoElement,
 ) -> AnyElement {
     v_flex()
         .gap_2()
@@ -407,10 +512,32 @@ fn section(
             h_flex()
                 .gap_2()
                 .child(Headline::new(title).size(HeadlineSize::Small))
-                .child(Label::new(note).color(Color::Muted)),
+                .child(Label::new(note).color(Color::Muted))
+                .children(action),
         )
         .child(content)
         .into_any_element()
+}
+
+fn render_warnings(warnings: &[SharedString]) -> impl Iterator<Item = impl IntoElement> {
+    warnings.iter().map(|warning| {
+        h_flex()
+            .gap_2()
+            .items_start()
+            .child(
+                h_flex().h_5().child(
+                    Icon::new(IconName::Warning)
+                        .size(IconSize::Small)
+                        .color(Color::Warning),
+                ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(warning.clone()).color(Color::Muted)),
+            )
+    })
 }
 
 fn header_cell(title: &'static str, explanation: &'static str) -> AnyElement {
@@ -426,6 +553,7 @@ fn header_cell(title: &'static str, explanation: &'static str) -> AnyElement {
 fn render_accounts(
     accounts: &[AccountRow],
     is_pool: bool,
+    panel: &WeakEntity<AgentPanel>,
     project: &Entity<Project>,
 ) -> AnyElement {
     let ids = accounts
@@ -453,7 +581,7 @@ fn render_accounts(
             "Percent left per day until the reset, divided by the running threads plus one. The \
              pool uses the highest first.",
         ));
-        widths = vec![0.26, 0.15, 0.2, 0.11, 0.16, 0.12];
+        widths = vec![0.23, 0.18, 0.21, 0.11, 0.15, 0.12];
     }
     let project = project.clone();
     let table = accounts.iter().enumerate().fold(
@@ -463,23 +591,44 @@ fn render_accounts(
             ))
             .header(headers),
         |table, (index, account)| {
-            let color = if account.at_limit {
-                Color::Muted
-            } else {
+            let color = if account.is_usable {
                 Color::Default
+            } else {
+                Color::Muted
             };
             let cell = |text: SharedString| Label::new(text).color(color).into_any_element();
             let name = h_flex()
                 .gap_2()
                 .child(Label::new(account.name.clone()).color(color).truncate())
-                .when(is_pool && index == 0 && !account.at_limit, |this| {
+                .when(is_pool && index == 0 && account.is_usable, |this| {
                     this.child(Chip::new("Next").label_color(Color::Accent))
                 })
                 .into_any_element();
+            let resets = if account.needs_sign_in {
+                let panel = panel.clone();
+                let id = account.id.clone();
+                // A cell stretches what is in it.
+                h_flex()
+                    .child(
+                        Button::new(format!("sign-in-{}", account.id), "Sign In")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Outlined)
+                            .on_click(move |_, window, cx| {
+                                panel
+                                    .update(cx, |panel, cx| {
+                                        panel.sign_in_to(id.clone(), window, cx)
+                                    })
+                                    .log_err();
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                cell(account.resets.clone())
+            };
             let mut cells = vec![
                 name,
                 cell(account.left.clone()),
-                cell(account.resets.clone()),
+                resets,
                 cell(account.running.to_string().into()),
                 cell(account.pace.clone()),
             ];
@@ -587,16 +736,21 @@ mod tests {
             running: 0,
             score,
             at_limit,
+            obstacle: None,
         };
         let candidates = [
             candidate("full", Some(30.), true),
             candidate("unknown", None, false),
             candidate("low", Some(6.7), false),
             candidate("high", Some(20.), false),
+            CandidateScore {
+                obstacle: Some("Needs sign-in".into()),
+                ..candidate("signed out", Some(40.), false)
+            },
         ];
         assert_eq!(
             describe_candidates(&candidates, |id| id.0.clone()),
-            "high 20.0 · low 6.7 · unknown not known · full at limit"
+            "high 20.0 · low 6.7 · unknown not known · full at limit · signed out needs sign-in"
         );
         assert_eq!(describe_candidates(&[], |id| id.0.clone()), "");
     }

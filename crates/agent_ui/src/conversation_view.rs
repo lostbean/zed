@@ -81,10 +81,12 @@ use super::config_options::ConfigOptionsView;
 use super::entry_view_state::EntryViewState;
 use crate::ModeSelector;
 use crate::ModelSelectorPopover;
+use crate::account_usage::{AccountKey, AccountUsageStore, Obstacle};
 use crate::agent_connection_store::{
     AgentConnectedState, AgentConnectionEntry, AgentConnectionEntryEvent, AgentConnectionStore,
 };
 use crate::agent_diff::AgentDiff;
+use crate::agent_pools;
 use crate::completion_provider::{AgentContextSelection, AvailableSkill};
 use crate::entry_view_state::{EntryViewEvent, ViewEvent};
 use crate::message_editor::{InputAttempt, MessageEditor, MessageEditorEvent};
@@ -781,6 +783,19 @@ pub struct StateChange;
 
 impl EventEmitter<StateChange> for ConversationView {}
 
+/// A new thread has no session, because its agent didn't start or needs a sign-in.
+pub(crate) struct StartFailed;
+
+impl EventEmitter<StartFailed> for ConversationView {}
+
+/// What a new thread was created with, until it has a session that holds it.
+pub(crate) struct Unstarted {
+    pub content: Option<AgentInitialContent>,
+    pub work_dirs: Option<PathList>,
+    pub title: Option<SharedString>,
+    pub selections: Vec<AgentContextSelection>,
+}
+
 fn resolve_outcome_from_selection(
     options: &PermissionOptions,
     selection: Option<&thread_view::PermissionSelection>,
@@ -883,6 +898,7 @@ pub struct ConversationView {
     recovery: Option<ThreadRecovery>,
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
+    unstarted: Option<Unstarted>,
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
     notification_for_action: bool,
@@ -1342,6 +1358,12 @@ impl ConversationView {
         .detach();
 
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
+        let unstarted = existing_session.is_none().then(|| Unstarted {
+            content: initial_content.clone(),
+            work_dirs: work_dirs.clone(),
+            title: title.clone(),
+            selections: Vec::new(),
+        });
 
         Self {
             agent: agent.clone(),
@@ -1373,6 +1395,7 @@ impl ConversationView {
             recovery: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
+            unstarted,
             notification_tag: None,
             notification_for_action: false,
             notification_subscriptions: Vec::new(),
@@ -1609,7 +1632,9 @@ impl ConversationView {
                 Ok(AgentConnectedState { connection, .. }) => connection,
                 Err(err) => {
                     this.update_in(cx, |this, window, cx| {
+                        this.record_failed_start(&err, cx);
                         this.handle_load_error(err, window, cx);
+                        this.emit_start_failed(cx);
                         cx.notify();
                     })
                     .log_err();
@@ -1692,6 +1717,8 @@ impl ConversationView {
             this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(thread) => {
+                        this.unstarted = None;
+                        this.update_account_usage(cx, |store, key, cx| store.started(key, cx));
                         if let Some(recovery) = &this.recovery {
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);
@@ -1760,11 +1787,16 @@ impl ConversationView {
                         }
                     }
                     Err(err) => {
+                        // A saved session can be missing while new ones would start.
+                        if this.unstarted.is_some() {
+                            this.record_failed_start(&err, cx);
+                        }
                         this.handle_load_error(
                             LoadError::Other(err.to_string().into()),
                             window,
                             cx,
                         );
+                        this.emit_start_failed(cx);
                     }
                 };
             })
@@ -2068,6 +2100,9 @@ impl ConversationView {
         cx: &mut App,
     ) {
         this.update(cx, |this, cx| {
+            this.update_account_usage(cx, |store, key, cx| {
+                store.set_aside(key, Obstacle::NeedsSignIn, None, cx)
+            });
             let description = err
                 .description
                 .map(|desc| agent_error_markdown(desc.into(), connection.protocol_version(), cx));
@@ -2118,10 +2153,43 @@ impl ConversationView {
                     }),
                     cx,
                 );
+                this.emit_start_failed(cx);
             }
             cx.notify();
         })
         .ok();
+    }
+
+    fn update_account_usage(
+        &self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut AccountUsageStore, &AccountKey, &mut Context<AccountUsageStore>),
+    ) {
+        if let Some(store) = AccountUsageStore::try_global(cx) {
+            let key = AccountKey::new(self.connection_key.id(), &self.project, cx);
+            store.update(cx, |store, cx| update(store, &key, cx));
+        }
+    }
+
+    fn record_failed_start(&self, error: &impl std::fmt::Display, cx: &mut Context<Self>) {
+        self.update_account_usage(cx, |store, key, cx| store.failed_to_start(key, error, cx));
+    }
+
+    fn emit_start_failed(&self, cx: &mut Context<Self>) {
+        if self.unstarted.is_some() {
+            cx.emit(StartFailed);
+        }
+    }
+
+    /// Hands over what this thread was created with, so that another account can start it.
+    pub(crate) fn take_unstarted(&mut self) -> Option<Unstarted> {
+        let mut unstarted = self.unstarted.take()?;
+        unstarted.selections = std::mem::take(&mut self.pending_selections);
+        Some(unstarted)
+    }
+
+    pub(crate) fn is_signing_in(&self) -> bool {
+        self.auth_task.is_some()
     }
 
     fn handle_load_error(&mut self, err: LoadError, window: &mut Window, cx: &mut Context<Self>) {
@@ -2846,6 +2914,7 @@ impl ConversationView {
     }
 
     fn authentication_succeeded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_account_usage(cx, |store, key, cx| store.started(key, cx));
         if let Some(connected) = self.as_connected_mut() {
             connected.connection.refresh_auth_status(cx);
             if let Some(deferred) = &mut connected.deferred_start {
@@ -3600,6 +3669,18 @@ impl ConversationView {
             )
     }
 
+    /// Why the pool of this thread has no other account for it.
+    fn render_blocked_pool(&self, cx: &App) -> Option<Callout> {
+        self.unstarted.as_ref()?;
+        let title = agent_pools::describe_blocked_pool(self.thread_id, &self.project, cx)?;
+        Some(
+            Callout::new()
+                .severity(Severity::Warning)
+                .icon(IconName::Warning)
+                .title(title),
+        )
+    }
+
     fn render_load_error(
         &self,
         e: &LoadError,
@@ -4288,6 +4369,7 @@ impl Render for ConversationView {
                 .size_full()
                 .items_center()
                 .justify_end()
+                .children(self.render_blocked_pool(cx))
                 .child(self.render_load_error(e, window, cx))
                 .into_any(),
             ServerState::Connected(ConnectedServerState {
@@ -4302,6 +4384,7 @@ impl Render for ConversationView {
                 .flex_1()
                 .size_full()
                 .justify_end()
+                .children(self.render_blocked_pool(cx))
                 .child(self.render_auth_required_state(
                     connection,
                     description.as_ref(),
@@ -8525,9 +8608,7 @@ pub(crate) mod tests {
                 }
             }
             cx.run_until_parked();
-            let label = store.read_with(cx, |store, _| {
-                account_usage::menu_label("Agent".into(), store.usage(&key))
-            });
+            let label = cx.update(|_, cx| account_usage::menu_label("Agent".into(), &key, cx));
             let expected = match route {
                 Route::SupersededSend => "Agent · 60% left this week",
                 Route::Send | Route::StoppedTurn => "Agent · limit reached",

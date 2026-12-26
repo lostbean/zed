@@ -593,6 +593,7 @@ impl Agent {
 }
 
 /// Content to initialize new external agent with.
+#[derive(Clone)]
 pub enum AgentInitialContent {
     ThreadSummary {
         session_id: acp_v2::SessionId,
