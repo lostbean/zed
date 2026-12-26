@@ -39,6 +39,8 @@ Clone the [Zed repository](https://github.com/zed-industries/zed).
 Release bundling with `script/bundle-mac` requires the macOS 26 SDK or newer, provided by Xcode 26 or newer.
 The bundled app requires macOS 12.0 (Monterey) or later.
 
+To build and install the app for your own Mac only, run `script/bundle-mac-local -i`. It needs Xcode, but not `rustup` or the Metal Toolchain. If `cargo` or `protoc` is missing, it gets both from [Nix](https://nixos.org).
+
 ## Building Zed from Source
 
 Once you have the dependencies installed, you can build Zed using [Cargo](https://doc.rust-lang.org/cargo/).
