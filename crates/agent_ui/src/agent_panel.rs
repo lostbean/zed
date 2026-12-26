@@ -42,7 +42,8 @@ use crate::agent_connection_store::AgentConnectionStore;
 use crate::agent_pools::{self, AgentChoice, ChosenAgent, PickReason, Place, PoolPick};
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::new_entry_menu::{
-    NewEntry, choice_entry_with_icon, display_name, rebuild_when_usage_changes,
+    NewEntry, choice_entry_with_icon, display_name, external_agents_header,
+    rebuild_when_usage_changes,
 };
 use crate::remote_access;
 use crate::system_notifications::NotificationTag;
@@ -7573,7 +7574,6 @@ impl AgentPanel {
                 let selected_choice = selected_choice.clone();
                 let project = project.clone();
                 let menu = ContextMenu::build_persistent(window, cx, move |menu, _window, cx| {
-                    let aside_side = crate::ui::documentation_aside_side(cx);
                     menu.keep_open_on_confirm(false)
                         .context(focus_handle.clone())
                         .item(
@@ -7654,7 +7654,6 @@ impl AgentPanel {
                                 let entry = choice_entry_with_icon(
                                     &AgentChoice::Pool(pool.clone()),
                                     &project,
-                                    aside_side,
                                     cx,
                                 )
                                 .when(
@@ -7680,41 +7679,39 @@ impl AgentPanel {
                             }
 
                             if !agent_ids.is_empty() {
-                                menu = menu.separator().header("External Agents");
+                                menu = external_agents_header(menu.separator());
                             }
                             for agent_id in agent_ids {
                                 let choice = AgentChoice::Agent(Agent::Custom {
                                     id: agent_id.clone(),
                                 });
-                                let entry =
-                                    choice_entry_with_icon(&choice, &project, aside_side, cx)
-                                        .when(
-                                            !showing_terminal && selected_choice == choice,
-                                            |this| this.action(Box::new(NewThread)),
-                                        )
-                                        .disabled(is_via_collab)
-                                        .handler({
-                                            let workspace = workspace.clone();
-                                            move |window, cx| {
-                                                if let Some(workspace) = workspace.upgrade() {
-                                                    workspace.update(cx, |workspace, cx| {
-                                                        if let Some(panel) =
-                                                            workspace.panel::<AgentPanel>(cx)
-                                                        {
-                                                            panel.update(cx, |panel, cx| {
-                                                                panel.new_external_agent_thread(
-                                                                    &NewExternalAgentThread {
-                                                                        agent: agent_id.clone(),
-                                                                    },
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    });
-                                                }
+                                let entry = choice_entry_with_icon(&choice, &project, cx)
+                                    .when(!showing_terminal && selected_choice == choice, |this| {
+                                        this.action(Box::new(NewThread))
+                                    })
+                                    .disabled(is_via_collab)
+                                    .handler({
+                                        let workspace = workspace.clone();
+                                        move |window, cx| {
+                                            if let Some(workspace) = workspace.upgrade() {
+                                                workspace.update(cx, |workspace, cx| {
+                                                    if let Some(panel) =
+                                                        workspace.panel::<AgentPanel>(cx)
+                                                    {
+                                                        panel.update(cx, |panel, cx| {
+                                                            panel.new_external_agent_thread(
+                                                                &NewExternalAgentThread {
+                                                                    agent: agent_id.clone(),
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                });
                                             }
-                                        });
+                                        }
+                                    });
 
                                 menu = menu.item(entry);
                             }
@@ -8736,10 +8733,7 @@ mod tests {
             panel.toggle_new_thread_menu(&ToggleNewThreadMenu, window, cx)
         });
         cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("MENU_ITEM-claude · couldn't start")
-                .is_some()
-        );
+        assert!(cx.debug_bounds("CHOICE_DETAILS-couldn't start").is_some());
 
         cx.update(|_, cx| {
             let key = AccountKey::new(AgentId::new("claude"), &panel.read(cx).project, cx);
@@ -8758,10 +8752,7 @@ mod tests {
                 });
         });
         cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("MENU_ITEM-claude · 55% left this week")
-                .is_some()
-        );
+        assert!(cx.debug_bounds("CHOICE_DETAILS-55% left").is_some());
 
         let zed_agent = cx.debug_bounds("MENU_ITEM-Zed Agent").expect("Zed Agent");
         cx.simulate_click(zed_agent.center(), Modifiers::default());
@@ -10615,8 +10606,12 @@ mod tests {
         });
         cx.run_until_parked();
         let entry = cx
-            .debug_bounds("MENU_ITEM-Claude Pool · 1 of 2 available")
+            .debug_bounds("MENU_ITEM-Claude Pool")
             .expect("pool entry");
+        assert!(
+            cx.debug_bounds("CHOICE_DETAILS-1 of 2 · next: Claude Dash")
+                .is_some()
+        );
         cx.simulate_click(entry.center(), Modifiers::default());
         cx.run_until_parked();
         assert_eq!(active_agent(&panel, &cx), custom(SECOND));
@@ -10632,7 +10627,8 @@ mod tests {
                 agent_pools::describe_choice(&choice, &panel.read(cx).project, cx)
                     .into_iter()
                     .map(|line| {
-                        let status = line.status.split(", resets").next().unwrap_or_default();
+                        let status = line.usage.describe();
+                        let status = status.split(", resets").next().unwrap_or_default();
                         (line.name.to_string(), status.to_string(), line.is_next)
                     })
                     .collect::<Vec<_>>()
@@ -10642,7 +10638,7 @@ mod tests {
         let line = |name: &str, status: &str, is_next: bool| {
             (name.to_string(), status.to_string(), is_next)
         };
-        let gone = || line("gone", "not found in this project", false);
+        let gone = || line("gone", "not found", false);
 
         report_week(&panel, FIRST, 70., cx);
         assert_eq!(

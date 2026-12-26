@@ -2,19 +2,21 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{DismissEvent, Entity, WeakEntity};
+use gpui::{DismissEvent, Div, Entity, WeakEntity};
 use project::{AgentId, Project};
-use ui::{ContextMenu, ContextMenuEntry, ContextMenuSubmenu, DocumentationSide, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, ContextMenuSubmenu, prelude::*};
 use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::{
     Agent, AgentPanel,
-    account_usage::{self, AccountKey, AccountUsageStore},
+    account_usage::{AccountUsageStore, MenuUsage},
     agent_pools::{self, AccountLine},
 };
 
 pub use crate::agent_pools::AgentChoice;
+
+const EXTERNAL_AGENTS: &str = "External Agents";
 
 /// What a new entry of the agent panel is.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +38,6 @@ impl NewEntry {
 #[derive(Clone)]
 pub struct NewEntryChooser {
     panel: WeakEntity<AgentPanel>,
-    aside_side: DocumentationSide,
     chosen: Rc<RefCell<Option<NewEntry>>>,
     change_project_default: Rc<dyn Fn(&mut Window, &mut App)>,
 }
@@ -45,14 +46,12 @@ impl NewEntryChooser {
     /// Also reads usage that is old, as opening the panel's own menu does.
     pub fn new(
         panel: &Entity<AgentPanel>,
-        aside_side: DocumentationSide,
         change_project_default: impl Fn(&mut Window, &mut App) + 'static,
         cx: &mut App,
     ) -> Self {
         AgentPanel::refresh_old_usage(panel, cx);
         Self {
             panel: panel.downgrade(),
-            aside_side,
             chosen: Rc::default(),
             change_project_default: Rc::new(change_project_default),
         }
@@ -180,17 +179,22 @@ impl NewEntryChooser {
                 NewEntry::Terminal => (None, ContextMenuEntry::new("Terminal")),
                 NewEntry::Thread(choice) => (
                     match choice {
-                        AgentChoice::Agent(Agent::Custom { .. }) => Some("External Agents"),
+                        AgentChoice::Agent(Agent::Custom { .. }) => Some(EXTERNAL_AGENTS),
                         AgentChoice::Agent(_) => None,
                         AgentChoice::Pool(_) => Some("Pools"),
                     },
-                    choice_entry(choice, project, self.aside_side, cx),
+                    choice_entry(choice, project, cx),
                 ),
             };
             if let Some(header) = header
                 && last_header != Some(header)
             {
-                menu = menu.separator().header(header);
+                menu = menu.separator();
+                menu = if header == EXTERNAL_AGENTS {
+                    external_agents_header(menu)
+                } else {
+                    menu.header(header)
+                };
                 last_header = Some(header);
             }
             let chosen = self.chosen.clone();
@@ -251,42 +255,45 @@ impl ChoiceIcon {
 }
 
 /// An agent or pool in a menu, with what is left of its allowance.
-fn choice_entry(
-    choice: &AgentChoice,
-    project: &Entity<Project>,
-    aside_side: DocumentationSide,
-    cx: &App,
-) -> ContextMenuEntry {
+fn choice_entry(choice: &AgentChoice, project: &Entity<Project>, cx: &App) -> ContextMenuEntry {
     match choice {
         AgentChoice::Pool(pool) => {
-            let lines = agent_pools::describe_choice(choice, project, cx);
-            ContextMenuEntry::new(agent_pools::menu_label(pool, project, cx))
-                .documentation_aside(aside_side, move |_| render_lines(&lines))
+            let description = agent_pools::describe_pool(pool, project, cx);
+            ContextMenuEntry::new(pool.clone()).details(description.clone(), move |_, _| {
+                muted(description.clone())
+                    .debug_selector(|| format!("CHOICE_DETAILS-{description}"))
+                    .into_any_element()
+            })
         }
         AgentChoice::Agent(Agent::Custom { id }) => {
-            let key = AccountKey::new(id.clone(), project, cx);
-            let usage = AccountUsageStore::try_global(cx)
-                .and_then(|store| store.read(cx).usage(&key).cloned());
-            ContextMenuEntry::new(account_usage::menu_label(
-                display_name(id, project, cx),
-                &key,
-                cx,
-            ))
-            .documentation_aside(aside_side, move |_| {
-                account_usage::render_details(usage.as_ref())
-            })
+            let usage = agent_pools::usage_of_agent(id, project, cx);
+            ContextMenuEntry::new(display_name(id, project, cx))
+                .details(usage.describe(), move |_, _| {
+                    render_usage(&usage).into_any_element()
+                })
         }
         AgentChoice::Agent(_) => ContextMenuEntry::new("Zed Agent"),
     }
 }
 
+/// Names the columns that `choice_entry` fills.
+pub(crate) fn external_agents_header(menu: ContextMenu) -> ContextMenu {
+    menu.custom_row(|_, _| {
+        h_flex()
+            .w_full()
+            .justify_between()
+            .child(muted(EXTERNAL_AGENTS))
+            .child(render_columns("Left".into(), Some("Resets".into())))
+            .into_any_element()
+    })
+}
+
 pub(crate) fn choice_entry_with_icon(
     choice: &AgentChoice,
     project: &Entity<Project>,
-    aside_side: DocumentationSide,
     cx: &App,
 ) -> ContextMenuEntry {
-    let entry = choice_entry(choice, project, aside_side, cx);
+    let entry = choice_entry(choice, project, cx);
     match ChoiceIcon::new(choice, project, cx) {
         ChoiceIcon::Named(icon) => entry.icon(icon),
         ChoiceIcon::External(path) => entry.custom_icon_svg(path),
@@ -305,16 +312,37 @@ pub(crate) fn display_name(id: &AgentId, project: &Entity<Project>, cx: &App) ->
         .unwrap_or_else(|| id.0.clone())
 }
 
+fn muted(text: impl Into<SharedString>) -> Div {
+    div()
+        .whitespace_nowrap()
+        .child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
+}
+
+/// The second column is as wide as the longest time, so that the first one lines up in every row.
+fn render_columns(left: SharedString, resets: Option<SharedString>) -> Div {
+    h_flex().flex_none().gap_3().child(muted(left)).child(
+        h_flex()
+            .w(rems(5.5))
+            .justify_end()
+            .child(muted(resets.unwrap_or("–".into()))),
+    )
+}
+
+fn render_usage(usage: &MenuUsage) -> Div {
+    let description = usage.describe();
+    match usage {
+        MenuUsage::Known { left, resets } => render_columns(left.clone(), resets.clone()),
+        MenuUsage::Message(message) => muted(message.clone()),
+        MenuUsage::Unknown => render_columns("–".into(), None),
+    }
+    .debug_selector(|| format!("CHOICE_DETAILS-{description}"))
+}
+
 fn render_lines(lines: &[AccountLine]) -> AnyElement {
     v_flex()
         .w_full()
         .gap_0p5()
         .children(lines.iter().map(|line| {
-            let name = if line.is_next {
-                format!("{} (next)", line.name).into()
-            } else {
-                line.name.clone()
-            };
             let color = if line.is_next {
                 Color::Default
             } else {
@@ -324,12 +352,26 @@ fn render_lines(lines: &[AccountLine]) -> AnyElement {
                 .w_full()
                 .gap_4()
                 .justify_between()
-                .child(Label::new(name).size(LabelSize::Small).color(color))
                 .child(
-                    Label::new(line.status.clone())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Label::new(line.name.clone())
+                                .size(LabelSize::Small)
+                                .color(color),
+                        )
+                        .when(line.is_next, |this| {
+                            this.child(
+                                Label::new("next")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Accent),
+                            )
+                        })
+                        .when(line.running > 0, |this| {
+                            this.child(muted(format!("{} running", line.running)))
+                        }),
                 )
+                .child(render_usage(&line.usage))
         }))
         .into_any_element()
 }

@@ -124,7 +124,7 @@ See [Poolside's Zed documentation](https://docs.poolside.ai/tools/zed) for more 
 
 Open the [Agent Panel](./agent-panel.md), then use the agent selector or the new-thread menu to start a thread with an installed External Agent.
 
-If an agent reports the limits of your subscription, the new-thread menu shows how much of the weekly limit is left next to the agent's name. Hover over the agent to see every limit, when it resets, and when it was last read. Opening the menu reads limits that are more than five minutes old, which can start agents that aren't running yet. No prompt is sent.
+If an agent reports the limits of your subscription, the new-thread menu shows how much of the weekly limit is left and when it resets next to the agent's name. If the agent can't be used, the menu shows why. To see every limit, open the [Agent Usage tab](#agent-pools) and hover over the agent. Opening the menu reads limits that are more than five minutes old, which can start agents that aren't running yet. No prompt is sent.
 
 Zed saves the last reading of each week in its local database, together with the email address and organization of the account if the agent reports them.
 
@@ -144,7 +144,7 @@ If you have several subscriptions of one provider, you can put them in a pool. S
 
 First add one agent per account, for example two Claude agents that each use their own configuration folder, and sign in to each. Then open [Agent Settings](./agent-settings.md), go to the **External Agents** page, click `Add Agent`, and choose `Add Agent Pool`. Give the pool a name and check its agents. A pool should hold accounts of one provider, but Zed doesn't check this. Check your provider's terms before you share work between several accounts.
 
-The pool appears in the new-thread menu with the number of accounts that can be used. Hover over it to see its accounts in the order in which Zed would use them, with what is left of each one. The `+` button of a project in the [Threads Sidebar](./parallel-agents.md#running-multiple-threads) shows the same list below the pool that a new thread will use.
+The pool appears in the new-thread menu with the account that it would use next. If some of its accounts can't be used, it also shows how many can. The `+` button of a project in the [Threads Sidebar](./parallel-agents.md#running-multiple-threads) lists all accounts of the pool that a new thread will use, in the order in which Zed would use them.
 
 Zed picks the account like this:
 

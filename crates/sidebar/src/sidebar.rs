@@ -67,10 +67,9 @@ use std::sync::Arc;
 use theme::{ActiveTheme, CLIENT_SIDE_DECORATION_ROUNDING};
 use ui::{
     AgentThreadStatus, CommonAnimationExt, ContextMenu, ContextMenuEntry, ContextMenuSubmenu,
-    Divider, DocumentationSide, GradientFade, HighlightedLabel, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, ScrollAxes, Scrollbars, Tab, ThreadItem,
-    ThreadItemWorktreeInfo, TintColor, Tooltip, WithScrollbar, prelude::*, render_modifiers,
-    right_click_menu,
+    Divider, GradientFade, HighlightedLabel, KeyBinding, PopoverMenu, PopoverMenuHandle,
+    ProjectEmptyState, ScrollAxes, Scrollbars, Tab, ThreadItem, ThreadItemWorktreeInfo, TintColor,
+    Tooltip, WithScrollbar, prelude::*, render_modifiers, right_click_menu,
 };
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::ResultExt as _;
@@ -2961,10 +2960,6 @@ impl Sidebar {
                 .map(|workspace| workspace_menu_worktree_labels(workspace, cx))
                 .collect();
 
-            let aside_side = match AgentSettings::get_global(cx).sidebar_side() {
-                SidebarSide::Left => DocumentationSide::Right,
-                SidebarSide::Right => DocumentationSide::Left,
-            };
             let chooser = active_workspace
                 .iter()
                 .filter(|workspace| open_workspaces.contains(workspace))
@@ -2983,7 +2978,7 @@ impl Sidebar {
                             .log_err();
                         }
                     };
-                    NewEntryChooser::new(&panel, aside_side, change_project_default, cx)
+                    NewEntryChooser::new(&panel, change_project_default, cx)
                 });
 
             let menu = ContextMenu::build_persistent(window, cx, move |mut menu, _window, cx| {

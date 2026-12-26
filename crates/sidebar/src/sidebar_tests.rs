@@ -3785,7 +3785,7 @@ async fn test_new_thread_menu_chooses_the_agent_for_one_thread(cx: &mut TestAppC
 
     open_new_thread_menu(&sidebar, cx);
     click("NEW_ENTRY_CHOOSER", cx);
-    click("MENU_ITEM-Claude Pool · 2 of 2 available", cx);
+    click("MENU_ITEM-Claude Pool", cx);
     assert!(
         cx.debug_bounds("NEW_THREAD_IN-0").is_some(),
         "the menu stays open after choosing"

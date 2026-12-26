@@ -98,6 +98,13 @@ pub struct ContextMenuEntry {
     end_slot_title: Option<SharedString>,
     end_slot_handler: Option<Rc<dyn Fn(Option<&FocusHandle>, &mut Window, &mut App)>>,
     show_end_slot_on_hover: bool,
+    details: Option<EntryDetails>,
+}
+
+#[derive(Clone)]
+struct EntryDetails {
+    description: SharedString,
+    render: Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>,
 }
 
 impl ContextMenuEntry {
@@ -120,6 +127,7 @@ impl ContextMenuEntry {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            details: None,
         }
     }
 
@@ -184,6 +192,20 @@ impl ContextMenuEntry {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Shows something at the right edge of the entry. Screen readers get the description after
+    /// the label.
+    pub fn details(
+        mut self,
+        description: impl Into<SharedString>,
+        render: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.details = Some(EntryDetails {
+            description: description.into(),
+            render: Rc::new(render),
+        });
         self
     }
 
@@ -639,6 +661,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            details: None,
         }));
         self
     }
@@ -670,6 +693,7 @@ impl ContextMenu {
             end_slot_title: Some(end_slot_title),
             end_slot_handler: Some(Rc::new(move |_, window, cx| end_slot_handler(window, cx))),
             show_end_slot_on_hover: false,
+            details: None,
         }));
         self
     }
@@ -701,6 +725,7 @@ impl ContextMenu {
             end_slot_title: Some(end_slot_title),
             end_slot_handler: Some(Rc::new(move |_, window, cx| end_slot_handler(window, cx))),
             show_end_slot_on_hover: true,
+            details: None,
         }));
         self
     }
@@ -745,6 +770,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            details: None,
         }));
         self
     }
@@ -839,6 +865,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            details: None,
         }));
         self
     }
@@ -872,6 +899,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            details: None,
         }));
         self
     }
@@ -907,6 +935,7 @@ impl ContextMenu {
             end_slot_title: None,
             end_slot_handler: None,
             show_end_slot_on_hover: false,
+            details: None,
         }));
         self
     }
@@ -1931,6 +1960,7 @@ impl ContextMenu {
             end_slot_title,
             end_slot_handler,
             show_end_slot_on_hover,
+            details,
             secondary_handler: _,
         } = entry;
         let this = cx.weak_entity();
@@ -2071,7 +2101,10 @@ impl ContextMenu {
                     })
                     .when_some(*toggle, |item, (_, checked)| item.aria_checked(checked))
                     .when(is_active_descendant, |item| item.aria_active_descendant())
-                    .aria_label(label.clone())
+                    .aria_label(match details {
+                        Some(details) => format!("{label}, {}", details.description).into(),
+                        None => label.clone(),
+                    })
                     .when_some(keyboard_shortcut, |item, keyboard_shortcut| {
                         item.aria_keyshortcuts(keyboard_shortcut)
                     })
@@ -2180,6 +2213,12 @@ impl ContextMenu {
                                         parent.invisible()
                                     })
                             }))
+                            // A shortcut stays next to the label, so that the details of all
+                            // entries line up.
+                            .when_some(details.as_ref(), |this, details| {
+                                this.child(div().flex_1().min_w_4())
+                                    .child((details.render)(window, cx))
+                            })
                             .when(*disabled && documentation_aside.is_some(), |parent| {
                                 parent.child(
                                     Icon::new(IconName::Info)

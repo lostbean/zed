@@ -18,7 +18,9 @@ use util::path_list::PathList;
 
 use crate::{
     Agent,
-    account_usage::{self, AccountKey, AccountUsageStore, Allowance, Obstacle, Unusable},
+    account_usage::{
+        self, AccountKey, AccountUsageStore, Allowance, MenuUsage, Obstacle, Unusable,
+    },
     conversation_view::ConversationView,
     thread_family::ThreadFamilies,
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
@@ -771,39 +773,50 @@ impl ChosenAgent {
     }
 }
 
-/// The name of a pool in a menu, with how many of its accounts can be used.
-pub(crate) fn menu_label(pool: &str, project: &Entity<Project>, cx: &App) -> SharedString {
+/// What a menu says next to the name of a pool: which account it would use now, and how many can be
+/// used when some can't.
+pub(crate) fn describe_pool(pool: &str, project: &Entity<Project>, cx: &App) -> SharedString {
     let accounts = Standing::in_pool(pool, project, cx);
     let usable = accounts
         .iter()
         .filter(|account| account.allowance.unusable.is_none())
         .count();
     let total = accounts.len() + missing_accounts(pool, project, cx).len();
-    format!("{pool} · {usable} of {total} available").into()
+    let next = accounts
+        .first()
+        .filter(|account| account.allowance.unusable.is_none())
+        .map(|next| account_name(&next.account, project, cx));
+    match next {
+        Some(next) if usable == total => format!("next: {next}").into(),
+        Some(next) => format!("{usable} of {total} · next: {next}").into(),
+        None => "none available".into(),
+    }
+}
+
+pub(crate) fn usage_of_agent(id: &AgentId, project: &Entity<Project>, cx: &App) -> MenuUsage {
+    let key = AccountKey::new(id.clone(), project, cx);
+    let allowance = allowance(&key, Utc::now(), cx);
+    MenuUsage::of_account(&key, &allowance, cx)
 }
 
 /// What a menu says about one account of a choice.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AccountLine {
     pub name: SharedString,
-    pub status: SharedString,
+    pub usage: MenuUsage,
     /// Whether the pool would pick this account now.
     pub is_next: bool,
+    pub running: usize,
 }
 
 impl AccountLine {
     fn new(name: SharedString, standing: &Standing, project: &Entity<Project>, cx: &App) -> Self {
         let key = AccountKey::new(standing.account.clone(), project, cx);
-        let is_reading = AccountUsageStore::try_global(cx)
-            .is_some_and(|store| store.read(cx).is_refreshing(&key));
-        let mut status = account_usage::describe_allowance(&standing.allowance, is_reading);
-        if standing.running > 0 {
-            status.push_str(&format!(" · {} running", standing.running));
-        }
         Self {
             name,
-            status: status.into(),
+            usage: MenuUsage::of_account(&key, &standing.allowance, cx),
             is_next: false,
+            running: standing.running,
         }
     }
 }
@@ -843,8 +856,9 @@ pub(crate) fn describe_choice(
                 .into_iter()
                 .map(|id| AccountLine {
                     name: id.0,
-                    status: "not found in this project".into(),
+                    usage: MenuUsage::Message("not found".into()),
                     is_next: false,
+                    running: 0,
                 }),
         )
         .collect()

@@ -8525,7 +8525,8 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_quota_errors_mark_the_limit_as_reached(cx: &mut TestAppContext) {
-        use crate::account_usage::{self, AccountKey, AccountUsageStore};
+        use crate::account_usage::{self, AccountKey, AccountUsageStore, MenuUsage};
+        use chrono::Utc;
 
         #[derive(Clone, Copy, Debug)]
         enum Route {
@@ -8608,10 +8609,14 @@ pub(crate) mod tests {
                 }
             }
             cx.run_until_parked();
-            let label = cx.update(|_, cx| account_usage::menu_label("Agent".into(), &key, cx));
+            let label = cx.update(|_, cx| {
+                let store = AccountUsageStore::try_global(cx).expect("store");
+                let allowance = store.read(cx).allowance(&key, Utc::now());
+                MenuUsage::of_account(&key, &allowance, cx).describe()
+            });
             let expected = match route {
-                Route::SupersededSend => "Agent · 60% left this week",
-                Route::Send | Route::StoppedTurn => "Agent · limit reached",
+                Route::SupersededSend => "60% left",
+                Route::Send | Route::StoppedTurn => "limit reached",
             };
             assert_eq!(label.as_ref(), expected, "{route:?}");
         }

@@ -497,27 +497,6 @@ impl AccountUsage {
             })
     }
 
-    fn menu_suffix<Zone: TimeZone>(&self, now: DateTime<Utc>, timezone: &Zone) -> Option<String>
-    where
-        Zone::Offset: Display,
-    {
-        let plan = self.plan_pool()?;
-        if plan.is_reached(now) {
-            return Some(match plan.latest_reached_reset(now) {
-                Some(resets_at) => format!(
-                    "limit reached, resets {}",
-                    format_reset(resets_at, timezone)
-                ),
-                None => "limit reached".into(),
-            });
-        }
-        let weekly = plan
-            .limits
-            .iter()
-            .find(|limit| limit.window == Some(WEEK))?;
-        Some(format!("{}% left this week", weekly.percent_left(now)?))
-    }
-
     pub(crate) fn allowance(&self, now: DateTime<Utc>) -> Allowance {
         let Some(plan) = self.plan_pool() else {
             return Allowance::default();
@@ -1441,51 +1420,71 @@ fn short_error(error: &impl Display) -> SharedString {
     truncate_and_trailoff(line.trim_end_matches('.'), MAX_ERROR_LENGTH).into()
 }
 
-/// The name of an agent in the new-thread menu, with what is left of its weekly limit or why it
-/// can't be used.
-pub(crate) fn menu_label(name: SharedString, key: &AccountKey, cx: &App) -> SharedString {
-    let Some(store) = AccountUsageStore::try_global(cx) else {
-        return name;
-    };
-    let store = store.read(cx);
-    let now = Utc::now();
-    let suffix = match store.allowance(key, now).unusable {
-        Some(unusable) => Some(describe_unusable(&unusable)),
-        None => store
-            .usage(key)
-            .and_then(|usage| usage.menu_suffix(now, &Local)),
-    };
-    match suffix {
-        Some(suffix) => format!("{name} · {suffix}").into(),
-        None => name,
-    }
+/// What a menu says about the allowance of an account, in as few words as possible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MenuUsage {
+    Known {
+        left: SharedString,
+        resets: Option<SharedString>,
+    },
+    /// Why nothing is known, or why the account can't be used.
+    Message(SharedString),
+    Unknown,
 }
 
-fn describe_unusable(unusable: &Unusable) -> String {
-    match (&unusable.obstacle, unusable.usable_at) {
-        (Obstacle::NeedsSignIn, _) => "needs sign-in".into(),
-        (Obstacle::FailedToStart(_), _) => "couldn't start".into(),
-        (Obstacle::Limit, Some(usable_at)) => {
-            format!("limit reached, resets {}", format_reset(usable_at, &Local))
+impl MenuUsage {
+    pub(crate) fn of_account(key: &AccountKey, allowance: &Allowance, cx: &App) -> Self {
+        let is_reading = AccountUsageStore::try_global(cx)
+            .is_some_and(|store| store.read(cx).is_refreshing(key));
+        Self::new(allowance, is_reading, Utc::now(), &Local)
+    }
+
+    fn new<Zone: TimeZone>(
+        allowance: &Allowance,
+        is_reading: bool,
+        now: DateTime<Utc>,
+        timezone: &Zone,
+    ) -> Self
+    where
+        Zone::Offset: Display,
+    {
+        let resets = |resets_at| format_short_reset(resets_at, now, timezone).into();
+        match (&allowance.unusable, &allowance.week) {
+            (Some(unusable), _) => match (&unusable.obstacle, unusable.usable_at) {
+                (Obstacle::NeedsSignIn, _) => Self::Message("needs sign-in".into()),
+                (Obstacle::FailedToStart(_), _) => Self::Message("couldn't start".into()),
+                (Obstacle::Limit, Some(usable_at)) => Self::Known {
+                    left: "limit reached".into(),
+                    resets: Some(resets(usable_at)),
+                },
+                (Obstacle::Limit, None) => Self::Message("limit reached".into()),
+            },
+            (None, Some(week)) => Self::Known {
+                left: format!("{:.0}%", week.percent_left.floor()).into(),
+                resets: (!week.is_assumed).then(|| resets(week.resets_at)),
+            },
+            (None, None) if is_reading => Self::Message("reading…".into()),
+            (None, None) => Self::Unknown,
         }
-        (Obstacle::Limit, None) => "limit reached".into(),
     }
-}
 
-/// What is left of an account's week and until when, or why it can't be used.
-pub(crate) fn describe_allowance(allowance: &Allowance, is_reading: bool) -> String {
-    match (&allowance.unusable, &allowance.week) {
-        (Some(unusable), _) => describe_unusable(unusable),
-        (None, Some(week)) => {
-            let left = format!("{:.0}% left", week.percent_left.floor());
-            if week.is_assumed {
-                left
-            } else {
-                format!("{left}, resets {}", format_reset(week.resets_at, &Local))
+    /// The same as a sentence, for screen readers.
+    pub(crate) fn describe(&self) -> SharedString {
+        match self {
+            Self::Known { left, resets } => {
+                let left = if left.ends_with('%') {
+                    format!("{left} left")
+                } else {
+                    left.to_string()
+                };
+                match resets {
+                    Some(resets) => format!("{left}, resets {resets}").into(),
+                    None => left.into(),
+                }
             }
+            Self::Message(message) => message.clone(),
+            Self::Unknown => "usage not known".into(),
         }
-        (None, None) if is_reading => "reading usage…".into(),
-        (None, None) => "usage not known".into(),
     }
 }
 
@@ -1511,6 +1510,25 @@ where
         .with_timezone(timezone)
         .format("%a %b %-d, %H:%M")
         .to_string()
+}
+
+/// The weekday is enough for the next six days. After that it would name today's weekday again.
+fn format_short_reset<Zone: TimeZone>(
+    resets_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    timezone: &Zone,
+) -> String
+where
+    Zone::Offset: Display,
+{
+    let resets_at = resets_at.with_timezone(timezone);
+    let days = resets_at.date_naive() - now.with_timezone(timezone).date_naive();
+    let format = if days < WEEK {
+        "%a %H:%M"
+    } else {
+        "%b %-d %H:%M"
+    };
+    resets_at.format(format).to_string()
 }
 
 fn format_age(age: TimeDelta) -> String {
@@ -1620,7 +1638,10 @@ mod tests {
     }
 
     fn label_at(usage: &AccountUsage, now: DateTime<Utc>) -> Option<String> {
-        usage.menu_suffix(now, &Utc)
+        match MenuUsage::new(&usage.allowance(now), false, now, &Utc) {
+            MenuUsage::Unknown => None,
+            usage => Some(usage.describe().to_string()),
+        }
     }
 
     fn label(usage: &AccountUsage) -> Option<String> {
@@ -1648,10 +1669,16 @@ mod tests {
     fn a_new_window_replaces_and_an_old_one_is_ignored() {
         let full = weekly(100., FRIDAY).status(QuotaMeterStatus::Exceeded);
         let mut usage = usage(&[plan(full.clone()), plan(weekly(5., NEXT_FRIDAY))]);
-        assert_eq!(label(&usage).as_deref(), Some("95% left this week"));
+        assert_eq!(
+            label(&usage).as_deref(),
+            Some("95% left, resets Jan 1 22:00")
+        );
         let later = now() + TimeDelta::minutes(1);
         usage.merge(&plan(full), later);
-        assert_eq!(label(&usage).as_deref(), Some("95% left this week"));
+        assert_eq!(
+            label(&usage).as_deref(),
+            Some("95% left, resets Jan 1 22:00")
+        );
         assert_eq!(usage.pools[0].limits[0].received_at, later);
     }
 
@@ -1677,7 +1704,7 @@ mod tests {
             plan(weekly(100., FRIDAY).status(QuotaMeterStatus::Exceeded)),
             plan(meter),
         ]);
-        assert_eq!(label(&usage).as_deref(), Some("80% left this week"));
+        assert_eq!(label(&usage).as_deref(), Some("80% left"));
     }
 
     #[test]
@@ -1696,12 +1723,12 @@ mod tests {
         let only_model = snapshot(vec![model]);
         assert_eq!(
             label(&usage(&[with_plan.clone(), only_model.clone()])).as_deref(),
-            Some("55% left this week")
+            Some("55% left, resets Fri 22:00")
         );
         assert_eq!(label(&usage(std::slice::from_ref(&only_model))), None);
         let usage = usage(&[only_model, with_plan]);
         assert_eq!(usage.pools[0].pool_id, QuotaPoolId::new("plan"));
-        assert_eq!(label(&usage).as_deref(), Some("55% left this week"));
+        assert_eq!(label(&usage).as_deref(), Some("55% left, resets Fri 22:00"));
     }
 
     #[test]
@@ -1727,13 +1754,13 @@ mod tests {
                 weekly(100., FRIDAY),
             ],
         )])]);
-        let reached = Some("limit reached, resets Fri Dec 25, 22:00");
+        let reached = Some("limit reached, resets Fri 22:00");
         assert_eq!(label(&usage).as_deref(), reached);
 
         // The state disappears with the limits that caused it, without a new snapshot.
         usage.pools[0].state = Some(QuotaPoolState::Exhausted);
         assert_eq!(label(&usage).as_deref(), reached);
-        assert_eq!(label_at(&usage, time(FRIDAY)), None);
+        assert_eq!(label_at(&usage, time(FRIDAY)).as_deref(), Some("100% left"));
     }
 
     #[test]
@@ -1749,7 +1776,7 @@ mod tests {
             weekly(100., FRIDAY).status(QuotaMeterStatus::Exceeded),
         )]);
         let after = time(FRIDAY) + TimeDelta::minutes(1);
-        assert_eq!(label_at(&usage, after), None);
+        assert_eq!(label_at(&usage, after).as_deref(), Some("100% left"));
         assert_eq!(
             usage.detail_lines(after, &Utc),
             [
@@ -1818,14 +1845,17 @@ mod tests {
     fn a_marked_limit_is_reached_until_its_reset() {
         let mut usage = usage(&[plan(weekly(90., FRIDAY))]);
         assert!(usage.mark_reached(&exceeded(Some("plan"), Some("seven_day"))));
-        let reached = Some("limit reached, resets Fri Dec 25, 22:00");
+        let reached = Some("limit reached, resets Fri 22:00");
         assert_eq!(label(&usage).as_deref(), reached);
         usage.merge(&plan(weekly(91., FRIDAY)), now());
         assert_eq!(label(&usage).as_deref(), reached);
-        assert_eq!(label_at(&usage, time(FRIDAY)), None);
+        assert_eq!(label_at(&usage, time(FRIDAY)).as_deref(), Some("100% left"));
 
         usage.merge(&plan(weekly(1., NEXT_FRIDAY)), now());
-        assert_eq!(label(&usage).as_deref(), Some("99% left this week"));
+        assert_eq!(
+            label(&usage).as_deref(),
+            Some("99% left, resets Jan 1 22:00")
+        );
     }
 
     #[test]
@@ -1836,18 +1866,18 @@ mod tests {
         usage.merge(&snapshot(vec![]), now());
         assert_eq!(label(&usage).as_deref(), Some("limit reached"));
         usage.merge(&plan(weekly(90., FRIDAY)), now());
-        assert_eq!(label(&usage).as_deref(), Some("10% left this week"));
+        assert_eq!(label(&usage).as_deref(), Some("10% left, resets Fri 22:00"));
 
         let with_reset = exceeded(Some("plan"), None).resets_at("2026-12-24T15:00:00Z".to_string());
         assert!(usage.mark_reached(&with_reset));
         usage.merge(&plan(weekly(90., FRIDAY)), now());
         assert_eq!(
             label(&usage).as_deref(),
-            Some("limit reached, resets Thu Dec 24, 15:00")
+            Some("limit reached, resets Thu 15:00")
         );
         assert_eq!(
             label_at(&usage, time("2026-12-24T15:00:00Z")).as_deref(),
-            Some("10% left this week")
+            Some("10% left, resets Fri 22:00")
         );
         assert!(!usage.mark_reached(&exceeded(None, None)));
         assert!(!usage.mark_reached(&exceeded(Some("other"), Some("seven_day"))));
@@ -1915,6 +1945,14 @@ mod tests {
             assert_eq!(cleared.last(), Some(&clears), "{statuses:?}");
             assert_eq!(usage.pools.is_empty(), clears, "{statuses:?}");
         }
+    }
+
+    #[test]
+    fn a_reset_names_the_weekday_until_it_repeats() {
+        let format = |timestamp| format_short_reset(time(timestamp), now(), &Utc);
+        assert_eq!(format("2026-12-24T15:00:00Z"), "Thu 15:00");
+        assert_eq!(format("2026-12-30T23:59:00Z"), "Wed 23:59");
+        assert_eq!(format("2026-12-31T04:00:00Z"), "Dec 31 04:00");
     }
 
     #[test]
