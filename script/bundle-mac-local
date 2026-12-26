@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+
+# Builds the app for this Mac only. Unlike script/bundle-mac, it doesn't need rustup, npm, or the
+# Metal Toolchain, and it makes no DMG.
+
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+help_info() {
+  echo "
+Usage: ${0##*/} [options]
+Build Zed for this Mac, in target/local-bundle.
+
+Options:
+  -i    Install the app into /Applications. This replaces an app with the same name.
+  -h    Display this help and exit.
+
+If cargo or protoc is missing, both come from Nix, in the versions that this repository pins.
+
+Without a certificate, macOS can ask for permissions again after every build. To avoid that, set
+MACOS_SIGNING_KEY to the name of one that 'security find-identity -v -p codesigning' lists.
+  "
+}
+
+install=false
+while getopts 'ih' flag; do
+    case "${flag}" in
+        i) install=true;;
+        h) help_info; exit 0;;
+        *) help_info; exit 1;;
+    esac
+done
+
+if ! command -v cargo > /dev/null || ! command -v protoc > /dev/null; then
+    if ! command -v nix > /dev/null; then
+        echo "This needs either cargo and protoc, or Nix." >&2
+        exit 1
+    fi
+    echo "Getting cargo and protoc from Nix"
+    # Reads the lock file directly, because evaluating the flake copies the whole repository.
+    nix_tools=$(nix build --no-link --print-out-paths --impure --expr '
+        let
+          root = builtins.getEnv "PWD";
+          nodes = (builtins.fromJSON (builtins.readFile "${root}/flake.lock")).nodes;
+          pkgs = import (builtins.fetchTree nodes.nixpkgs.locked) {
+            overlays = [ (import (builtins.fetchTree nodes.rust-overlay.locked)) ];
+          };
+        in
+        pkgs.symlinkJoin {
+          name = "zed-bundle-tools";
+          paths = [
+            (pkgs.rust-bin.fromRustupToolchainFile (/. + "${root}/rust-toolchain.toml"))
+            pkgs.protobuf
+          ];
+        }')
+    export PATH="$nix_tools/bin:$PATH"
+    export PROTOC="$nix_tools/bin/protoc"
+fi
+
+output="$PWD/target/local-bundle"
+mkdir -p "$output"
+
+SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+ZED_RELEASE_CHANNEL=$(<crates/zed/RELEASE_CHANNEL)
+export SDKROOT ZED_RELEASE_CHANNEL
+export MACOSX_DEPLOYMENT_TARGET=12.0
+export CXXFLAGS="-stdlib=libc++"
+export ZED_BUNDLE=true
+export CARGO_BUNDLE_SKIP_BUILD=true
+export CARGO_TARGET_DIR="$output/build"
+export CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_INCREMENTAL=0
+# Cargo's own Git client doesn't follow all Git settings, such as SSH for GitHub addresses.
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+
+# The version and checksums of the bundled Git.
+eval "$(grep -E '^GIT_[A-Z0-9_]+="[0-9a-z.]+"$' script/bundle-mac)"
+case "$(uname -m)" in
+    arm64) target_triple=aarch64-apple-darwin; git_arch=arm64; git_sha256=$GIT_ARM64_SHA256;;
+    x86_64) target_triple=x86_64-apple-darwin; git_arch=x64; git_sha256=$GIT_X64_SHA256;;
+    *) echo "Unsupported architecture $(uname -m)" >&2; exit 1;;
+esac
+
+if [[ ! -x "$output/tools/bin/cargo-bundle" ]]; then
+    cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy --root "$output/tools"
+fi
+export PATH="$output/tools/bin:$PATH"
+
+echo "Compiling"
+cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed --features gpui_platform/runtime_shaders --target "$target_triple" -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
+cargo --config .cargo/bundle-config.toml build --release --package cli --target "$target_triple"
+
+echo "Creating application bundle"
+work_dir=$(mktemp -d)
+cp crates/zed/Cargo.toml "$work_dir/Cargo.toml"
+trap 'cp "$work_dir/Cargo.toml" crates/zed/Cargo.toml; rm -rf "$work_dir"' EXIT
+sed "s/package.metadata.bundle-${ZED_RELEASE_CHANNEL}/package.metadata.bundle/" "$work_dir/Cargo.toml" > crates/zed/Cargo.toml
+bundle_path=$(cd crates/zed && cargo bundle --release --target "$target_triple" --select-workspace-root | tail -n 1 | xargs)
+cp "$work_dir/Cargo.toml" crates/zed/Cargo.toml
+
+app_name=$(basename "$bundle_path")
+app_path="$output/$app_name"
+rm -rf "$app_path"
+mv "$bundle_path" "$app_path"
+cp crates/zed/resources/Document.icns "$app_path/Contents/Resources/"
+binaries="$app_path/Contents/MacOS"
+cp "$CARGO_TARGET_DIR/$target_triple/release/zed" "$CARGO_TARGET_DIR/$target_triple/release/cli" "$binaries/"
+strip -x "$binaries/zed" "$binaries/cli"
+
+echo "Downloading git binary"
+curl --silent --show-error --fail --location --output "$work_dir/git.tar.gz" "https://github.com/desktop/dugite-native/releases/download/${GIT_VERSION}/dugite-native-${GIT_VERSION}-${GIT_VERSION_SHA}-macOS-${git_arch}.tar.gz"
+echo "$git_sha256  $work_dir/git.tar.gz" | shasum --algorithm 256 --check -
+mkdir "$work_dir/git"
+tar -xzf "$work_dir/git.tar.gz" -C "$work_dir/git"
+cp "$work_dir/git/bin/git" "$binaries/git"
+
+echo "Signing"
+codesign --force --deep --entitlements crates/zed/resources/zed.entitlements --sign "${MACOS_SIGNING_KEY:--}" "$app_path"
+codesign --verify --deep --strict "$app_path"
+
+if [[ "$install" = true ]]; then
+    installed_path="/Applications/$app_name"
+    # Copies first, so that a full disk doesn't leave a broken app behind.
+    staged_path="/Applications/.$app_name.new"
+    rm -rf "$staged_path"
+    cp -R "$app_path" "$staged_path"
+    rm -rf "$installed_path"
+    mv "$staged_path" "$installed_path"
+    echo "Installed $installed_path. If it is running, restart it to use the new version."
+else
+    echo "Created $app_path"
+fi
