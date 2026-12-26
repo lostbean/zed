@@ -227,7 +227,7 @@ With this setting on, you can also [reference any thread](./agent-panel.md#refer
 
 ## Controlling Threads from Another Device {#remote-access}
 
-Zed can serve a small page for controlling agent threads from a phone or another computer. You can start, read, message, and stop threads there, and answer their permission requests and questions. It is off by default. To turn it on, add this to your settings:
+Zed can serve a small page for controlling agent threads from a phone or another computer. You can start, read, message, stop, and archive threads there, and answer their permission requests and questions. It is off by default. To turn it on, add this to your settings:
 
 ```json [settings]
 {
@@ -256,6 +256,8 @@ Tap the name of a thread to see how full its context window is, what it cost, th
 In a wide window, the threads stay beside the conversation, and the details too when there is room. Press `j` or `k` for the next or previous thread, `n` for a new one, `/` to write a message, `Esc` to leave the message box, and `d` to show or hide the details. With a physical keyboard, `Enter` sends and `Shift-Enter` starts a new line.
 
 Your computer has to be awake with Zed running. When you open a thread or start one in a project that is closed, Zed opens the project beside the others, without changing what your computer shows. A folder that you never opened before starts in [Restricted Mode](../worktree-trust.md) until you trust it on your computer. Projects on [remote servers](../remote-development.md) have to be opened on your computer first.
+
+To archive a thread, open its details and choose **Archive thread**, or **Archive with sub-threads** to include the threads created from it. With a mouse, you can also point at a thread in the list and click its archive button. This works like [archiving in Zed](./parallel-agents.md): a running thread has to stop first, and a Git worktree that Zed created is saved and removed once no other thread uses it. Restore archived threads in Zed.
 
 The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.
 

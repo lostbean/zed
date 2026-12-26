@@ -194,7 +194,9 @@ function renderPost(thread, depth = 0, familyProject = null) {
     if (!threadId()) feedScroll = scrollY;
     location.hash = thread.id;
   };
-  return post;
+  const row = element("div", "row");
+  row.append(post, ...(canArchive(thread) ? [archiveButton(thread)] : []));
+  return row;
 }
 
 function upArrow() {
@@ -245,7 +247,7 @@ function renderFamily() {
 function renderFeed() {
   const projects = [...new Set(threads.map((thread) => thread.project).filter(Boolean))].sort();
   if (!projects.includes(project)) project = null;
-  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox(), unsentNotes(), threadId()]);
+  const state = JSON.stringify([threads.map((thread) => [thread, age(thread.updated_at)]), project, outbox(), unsentNotes(), threadId(), [...archiving]]);
   if (state === lastRenderedFeed) return;
   lastRenderedFeed = state;
   const focused = byId("feed").contains(document.activeElement) && document.activeElement.dataset.id;
@@ -476,6 +478,7 @@ function renderConversation() {
   const { thread, order, entries: known, queued, requests } = conversation;
   byId("title").textContent = thread.title;
   byId("stop").hidden = thread.status !== "running" && thread.status !== "waiting_for_input";
+  renderArchive();
   if (thread.overview) {
     byId("overview").textContent = describeOverview(thread.overview);
     byId("more").classList.toggle("attention", thread.overview.needs_attention);
@@ -855,6 +858,7 @@ function show() {
   byId("title").textContent = (id && threads.find((thread) => thread.id === id)?.title) || (isPaired && isWide.matches ? "" : "Threads");
   notice("");
   conversation = null;
+  renderArchive();
   renderRequests([]);
   byId("sub-threads-list").open = false;
   renderFamily();
@@ -944,6 +948,8 @@ byId("discard").onclick = () => {
   if (!isLong || confirm("Discard this recording?")) discardRecording();
 };
 
+byId("archive-one").onclick = () => archiveThread(threadId(), false);
+byId("archive-all").onclick = () => archiveThread(threadId(), true);
 byId("more").onclick = toggleDetails;
 byId("close-details").onclick = toggleDetails;
 byId("details").onclose = () => clearTimeout(controlsTimer);

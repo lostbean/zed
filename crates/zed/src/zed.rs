@@ -6624,6 +6624,7 @@ mod tests {
                 false,
                 cx,
             );
+            sidebar::init(cx);
 
             repl::init(app_state.fs.clone(), cx);
             repl::notebook::init(cx);

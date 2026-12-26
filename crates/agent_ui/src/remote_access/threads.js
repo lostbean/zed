@@ -1,9 +1,11 @@
 "use strict";
 
-// Starting threads, and taking back messages that the agent hasn't received yet.
+// Starting and archiving threads, and taking back messages that the agent hasn't received yet.
 
 // The agent has to start before the thread can be used.
 const START_TIMEOUT = 45000;
+// Zed may have to open and close the project of the thread.
+const ARCHIVE_TIMEOUT = 45000;
 const LAST_AGENT_KEY = "zed-last-agent";
 const OTHER_FOLDER = "other";
 
@@ -12,6 +14,7 @@ let newThreadChoices = [];
 let chosenFolder = null;
 let foldersCount = 0;
 let isStarting = false;
+const archiving = new Set();
 // The message that the user wants to change, until it is known whether Zed gave it back.
 let takenBack = null;
 
@@ -179,6 +182,67 @@ async function startThread(event) {
   }
   isStarting = false;
   updateStart();
+}
+
+function withThreadsBelow(id) {
+  const ids = new Set([id]);
+  // A set also visits what is added to it meanwhile.
+  for (const parent of ids) for (const { id, creator } of threads) if (creator === parent) ids.add(id);
+  return ids;
+}
+
+async function archiveThread(id, withSubThreads) {
+  if (archiving.has(id)) return;
+  const ids = withSubThreads ? withThreadsBelow(id) : new Set([id]);
+  // An archived thread couldn't get them anymore.
+  const isUnsent = outbox().some(({ thread }) => ids.has(thread)) || unsentNotes().some(([thread]) => ids.has(thread));
+  if (isUnsent) {
+    alert("A message or recording here wasn’t sent yet. Send or delete it before you archive this.");
+    return;
+  }
+  archiving.add(id);
+  renderArchive();
+  renderFeed();
+  let problem = "";
+  try {
+    const reply = await request(`/threads/${id}/archive`, { with_sub_threads: withSubThreads }, ARCHIVE_TIMEOUT);
+    const archived = new Set(reply.archived);
+    threads = threads.filter((thread) => !archived.has(thread.id));
+    save(THREADS_KEY, { threads, savedAt: threadsSavedAt });
+    for (const thread of archived) localStorage.removeItem(CONVERSATION_KEY + thread);
+    // Replaced, so that going back doesn't lead to a thread that can't be read.
+    if (archived.has(threadId())) location.replace("#");
+  } catch (error) {
+    problem = error.status ? error.message : "Zed didn’t answer. Check whether this was archived once you’re connected.";
+    if (!error.status) setConnected(false);
+  }
+  archiving.delete(id);
+  renderArchive();
+  renderFeed();
+  if (problem) alert(problem);
+  refresh();
+}
+
+// Like Zed's own list, this doesn't offer to archive a thread that is busy.
+const canArchive = ({ status }) => status !== "running" && status !== "waiting_for_input";
+
+function renderArchive() {
+  const thread = conversation?.thread;
+  byId("archive").hidden = !thread || !canArchive(thread);
+  byId("archive-all").hidden = !thread?.sub_threads?.length;
+  const isBusy = archiving.has(threadId());
+  byId("archive-one").textContent = isBusy ? "Archiving…" : "Archive thread";
+  for (const button of byId("archive").querySelectorAll("button")) button.disabled = isBusy || !isConnected;
+}
+
+function archiveButton(thread) {
+  const button = liveButton("icon archive");
+  button.append(byId("archive-icon").content.cloneNode(true));
+  button.setAttribute("aria-label", `Archive ${thread.title}`);
+  button.title = "Archive thread";
+  button.disabled ||= archiving.has(thread.id);
+  button.onclick = () => archiveThread(thread.id, false);
+  return button;
 }
 
 function renderQueued({ id, text, is_only_text: isOnlyText }) {
