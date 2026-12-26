@@ -112,6 +112,7 @@ Loads instructions from an available [Skill](./skills.md) so the agent can follo
 Create agent threads that appear in the sidebar, and work with them afterwards. Unlike a subagent, a created thread can run any agent you have configured, including [External Agents](./external-agents.md).
 
 - `create_thread` starts a thread, optionally with a different agent, model, or Git worktree. Without a named agent, the new thread uses the same agent as the thread that creates it, or an account from the same [agent pool](./external-agents.md#agent-pools).
+  Given the folders of another project on your computer, it starts the thread there, and opens the project in the background if needed. Zed asks you first, unless [tool permissions](./tool-permissions.md) allow `create_thread`.
 - `list_agents_and_models` shows the agents, pools, and models a thread can use, and how much is left of the [usage limits](./external-agents.md#start-thread) that external agents report. It never includes the account's email address.
 - `list_threads` shows the threads the agent can reach, with their agent and status.
 - `read_thread` returns a thread's latest response, or the whole conversation if asked, and can wait for the thread to finish. If the thread is closed, Zed reopens it in the background.

@@ -10,10 +10,11 @@ mod projects;
 mod requests;
 mod uploads;
 
-pub(crate) use new_thread::ProjectTarget;
+pub(crate) use new_thread::{ProjectTarget, find_agent};
 #[cfg(test)]
 pub(crate) use notifications::test_device::TestDevice;
 pub(crate) use notifications::{Subscription, note_reading, thread_needs_attention};
+pub(crate) use projects::{check_folders, open_folders};
 pub(crate) use requests::Answer;
 pub(crate) use uploads::Attachment;
 use uploads::File;
