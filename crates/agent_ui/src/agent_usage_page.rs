@@ -514,10 +514,18 @@ fn render_picks(picks: &[PickRow]) -> AnyElement {
         header_cell("Why This Pool", ""),
         header_cell("Priorities Then", ""),
     ];
-    let scores = picks
+    // A narrow pane cuts off the cells, so hovering shows the whole row.
+    let details = picks
         .iter()
-        .map(|pick| pick.scores.clone())
-        .collect::<Vec<_>>();
+        .map(|pick| {
+            [
+                pick.thread.clone(),
+                format!("{}, picked {}", pick.account, pick.time).into(),
+                format!("{}: {}", pick.pool, pick.reason).into(),
+                format!("Priorities then: {}", pick.scores).into(),
+            ]
+        })
+        .collect::<Vec<[SharedString; 4]>>();
     let table = picks.iter().fold(
         Table::new(headers.len())
             .width_config(ColumnWidthConfig::explicit(
@@ -541,10 +549,20 @@ fn render_picks(picks: &[PickRow]) -> AnyElement {
         },
     );
     let table = table.map_row(move |(index, row), _, _| {
-        let Some(scores) = scores.get(index).cloned() else {
+        let Some(lines) = details.get(index).cloned() else {
             return row.into_any_element();
         };
-        row.tooltip(Tooltip::text(scores)).into_any_element()
+        row.tooltip(Tooltip::element(move |_, _| {
+            v_flex()
+                .gap_1()
+                .children(
+                    lines
+                        .iter()
+                        .map(|line| Label::new(line.clone()).size(LabelSize::Small)),
+                )
+                .into_any_element()
+        }))
+        .into_any_element()
     });
     div().child(table).into_any_element()
 }
@@ -577,9 +595,9 @@ mod tests {
             candidate("high", Some(20.), false),
         ];
         assert_eq!(
-            describe_candidates(&candidates, |id| id.0.clone().into()),
+            describe_candidates(&candidates, |id| id.0.clone()),
             "high 20.0 · low 6.7 · unknown not known · full at limit"
         );
-        assert_eq!(describe_candidates(&[], |id| id.0.clone().into()), "");
+        assert_eq!(describe_candidates(&[], |id| id.0.clone()), "");
     }
 }
