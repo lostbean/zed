@@ -134,7 +134,7 @@ You can also create keybindings for specific agents with {#action agent::NewExte
 
 When you open a new thread in a project that has no default yet, Zed asks which agent new threads there should use. Choose an agent or an [agent pool](#agent-pools), then click `Save`. You can also ignore the question and start typing.
 
-After that, every new thread in the project starts from your choice. Choosing another agent in the new-thread menu applies to that one thread only. To change the default, choose `Change Project Default…` in the new-thread menu.
+After that, every new thread in the project starts from your choice. Choosing another agent in the new-thread menu applies to that one thread only. To change the default, choose `Change Project Default…` in the new-thread menu. In the `+` menu of a project in the Threads Sidebar, it is below the list of agents.
 
 All Git worktrees of a repository share one default. Zed saves your choices in the [`project_agents`](../reference/all-settings.md#project-agents) setting. If the agent or pool is removed later, Zed asks again.
 

@@ -3819,6 +3819,30 @@ async fn test_new_thread_menu_chooses_the_agent_for_one_thread(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn test_new_thread_menu_can_change_the_project_default(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    cx.update(|_, cx| install_pool(cx));
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+
+    open_new_thread_menu(&sidebar, cx);
+    click("NEW_ENTRY_CHOOSER", cx);
+    click("MENU_ITEM-Change Project Default…", cx);
+    assert!(
+        cx.debug_bounds("NEW_THREAD_IN-0").is_none(),
+        "the menu closes"
+    );
+    panel.read_with(cx, |panel, _| {
+        assert!(panel.is_asked_to_change_project_default())
+    });
+    panel.update_in(cx, |panel, window, cx| {
+        assert!(panel.focus_handle(cx).contains_focused(window, cx));
+    });
+}
+
+#[gpui::test]
 async fn test_new_thread_menu_applies_its_choice_in_every_worktree(cx: &mut TestAppContext) {
     init_test_project_with_agent_panel("/unused", cx).await;
     let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));

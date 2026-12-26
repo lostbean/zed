@@ -2,9 +2,10 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{Entity, WeakEntity};
+use gpui::{DismissEvent, Entity, WeakEntity};
 use project::{AgentId, Project};
 use ui::{ContextMenu, ContextMenuEntry, ContextMenuSubmenu, DocumentationSide, prelude::*};
+use util::ResultExt as _;
 use workspace::Workspace;
 
 use crate::{
@@ -37,16 +38,23 @@ pub struct NewEntryChooser {
     panel: WeakEntity<AgentPanel>,
     aside_side: DocumentationSide,
     chosen: Rc<RefCell<Option<NewEntry>>>,
+    change_project_default: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 impl NewEntryChooser {
     /// Also reads usage that is old, as opening the panel's own menu does.
-    pub fn new(panel: &Entity<AgentPanel>, aside_side: DocumentationSide, cx: &mut App) -> Self {
+    pub fn new(
+        panel: &Entity<AgentPanel>,
+        aside_side: DocumentationSide,
+        change_project_default: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &mut App,
+    ) -> Self {
         AgentPanel::refresh_old_usage(panel, cx);
         Self {
             panel: panel.downgrade(),
             aside_side,
             chosen: Rc::default(),
+            change_project_default: Rc::new(change_project_default),
         }
     }
 
@@ -68,7 +76,7 @@ impl NewEntryChooser {
         (self.chosen().is_some() || panel.read(cx).next_entry(cx) != shown).then_some(shown)
     }
 
-    pub fn add_to_menu(&self, menu: ContextMenu, cx: &App) -> ContextMenu {
+    pub fn add_to_menu(&self, menu: ContextMenu, cx: &Context<ContextMenu>) -> ContextMenu {
         let Some((panel, shown)) = self.panel.upgrade().zip(self.shown(cx)) else {
             return menu;
         };
@@ -94,6 +102,7 @@ impl NewEntryChooser {
         };
         let trigger_label = label.clone();
         let chooser = self.clone();
+        let main_menu = cx.weak_entity();
         let menu = menu.item(
             ContextMenuSubmenu::new(label, {
                 let project = project.clone();
@@ -102,7 +111,27 @@ impl NewEntryChooser {
                     let menu = menu
                         .keep_open_on_confirm(true)
                         .rebuild_parent_on_confirm(true);
-                    chooser.add_entries(menu, &entries, &shown, &project, cx)
+                    let menu = chooser.add_entries(menu, &entries, &shown, &project, cx);
+                    if !agent_pools::can_have_default(&project, cx) {
+                        return menu;
+                    }
+                    let change_project_default = chooser.change_project_default.clone();
+                    let main_menu = main_menu.clone();
+                    menu.separator()
+                        .entry("Change Project Default…", None, move |window, cx| {
+                            // Choosing keeps this menu open, but here the user goes on in the
+                            // agent panel. Closing the menu moves the focus, so that goes first.
+                            let change_project_default = change_project_default.clone();
+                            let main_menu = main_menu.clone();
+                            window.defer(cx, move |window, cx| {
+                                main_menu
+                                    .update(cx, |_, cx| cx.emit(DismissEvent))
+                                    .log_err();
+                                window.defer(cx, move |window, cx| {
+                                    change_project_default(window, cx)
+                                });
+                            });
+                        })
                 }
             })
             .id("new-entry-chooser")

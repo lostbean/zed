@@ -2969,8 +2969,22 @@ impl Sidebar {
                 .iter()
                 .filter(|workspace| open_workspaces.contains(workspace))
                 .chain(&open_workspaces)
-                .find_map(|workspace| workspace.read(cx).panel::<AgentPanel>(cx))
-                .map(|panel| NewEntryChooser::new(&panel, aside_side, cx));
+                .find_map(|workspace| {
+                    let panel = workspace.read(cx).panel::<AgentPanel>(cx)?;
+                    Some((workspace.downgrade(), panel))
+                })
+                .map(|(workspace, panel)| {
+                    let this = this.clone();
+                    let change_project_default = move |window: &mut Window, cx: &mut App| {
+                        if let Some(workspace) = workspace.upgrade() {
+                            this.update(cx, |sidebar, cx| {
+                                sidebar.change_project_default(&workspace, window, cx);
+                            })
+                            .log_err();
+                        }
+                    };
+                    NewEntryChooser::new(&panel, aside_side, change_project_default, cx)
+                });
 
             let menu = ContextMenu::build_persistent(window, cx, move |mut menu, _window, cx| {
                 menu = menu.keep_open_on_confirm(false);
@@ -8008,6 +8022,33 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let source = AgentThreadSource::Sidebar;
+        let start = |panel: &mut AgentPanel, window: &mut Window, cx: &mut Context<AgentPanel>| {
+            match choice {
+                Some(choice) => panel.new_thread_from(choice, source, window, cx),
+                None => panel.activate_new_thread(true, source, window, cx),
+            }
+        };
+        self.open_new_thread(workspace, start, window, cx);
+    }
+
+    /// Asks in a new thread of the workspace what new threads of its project start from.
+    fn change_project_default(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_new_thread(workspace, AgentPanel::change_project_default, window, cx);
+    }
+
+    fn open_new_thread(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        start: impl FnOnce(&mut AgentPanel, &mut Window, &mut Context<AgentPanel>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if workspace_path_list(workspace, cx).paths().is_empty() {
             return;
         }
@@ -8023,11 +8064,7 @@ impl Sidebar {
         let draft_id = workspace.update(cx, |workspace, cx| {
             let panel = workspace.panel::<AgentPanel>(cx)?;
             let draft_id = panel.update(cx, |panel, cx| {
-                let source = AgentThreadSource::Sidebar;
-                match choice {
-                    Some(choice) => panel.new_thread_from(choice, source, window, cx),
-                    None => panel.activate_new_thread(true, source, window, cx),
-                }
+                start(panel, window, cx);
                 panel.active_thread_id(cx)
             });
             workspace.focus_panel::<AgentPanel>(window, cx);

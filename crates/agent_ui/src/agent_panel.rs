@@ -2003,7 +2003,7 @@ impl AgentPanel {
         cx.notify();
     }
 
-    fn change_project_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn change_project_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
         self.open_question = self.active_thread_id(cx).map(|thread_id| OpenQuestion {
             thread_id,
@@ -8396,6 +8396,12 @@ impl Dismissable for TrialEndUpsell {
 impl AgentPanel {
     pub fn test_new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::new(workspace, window, cx)
+    }
+
+    pub fn is_asked_to_change_project_default(&self) -> bool {
+        self.open_question
+            .as_ref()
+            .is_some_and(|question| question.is_change)
     }
 
     /// Drops a thread's `ConversationView` from `retained_threads` without
