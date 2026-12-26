@@ -1,4 +1,4 @@
-//! Opening projects for a remote page, which can't ask the user to do that on the computer.
+//! Opening projects for a remote page or an agent, without the user doing that on the computer.
 
 use crate::{
     AgentPanel,
@@ -65,6 +65,35 @@ pub(super) fn open(folders: PathList, cx: &mut App) -> Opening<OpenPanel> {
         .projects
         .insert(folders, opening.clone());
     opening
+}
+
+pub(crate) async fn check_folders(folders: &[PathBuf], cx: &mut AsyncApp) -> Result<()> {
+    ensure!(!folders.is_empty(), "Choose a folder.");
+    let fs = cx.update(|cx| <dyn Fs>::global(cx));
+    for folder in folders {
+        ensure!(
+            folder.is_absolute() && fs.is_dir(folder).await,
+            "Zed can't find this folder: {}",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+/// Finds the project with these folders, or opens it like [`open`].
+pub(crate) async fn open_folders(
+    folders: &[PathBuf],
+    cx: &mut AsyncApp,
+) -> Result<(Entity<AgentPanel>, AnyWindowHandle)> {
+    check_folders(folders, cx).await?;
+    let (panel, window) = cx
+        .update(|cx| open(PathList::new(folders), cx))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let panel = panel
+        .upgrade()
+        .context("The project was closed in Zed. Try again.")?;
+    Ok((panel, window))
 }
 
 async fn open_panel(
