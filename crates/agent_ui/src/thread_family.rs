@@ -776,7 +776,7 @@ fn mention_block(uri: &MentionUri, content: String) -> acp_v2::ContentBlock {
     ))
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     text.trim()
         .lines()
         .map(|line| format!("> {line}").trim_end().to_string())

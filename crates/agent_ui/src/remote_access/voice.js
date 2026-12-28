@@ -64,7 +64,7 @@ const change = (work) => changeStores(["notes", "sound"], work);
 
 const soundOf = (note) => IDBKeyRange.bound([note.id, 0], [note.id, Infinity]);
 // `sent` and what is only shown are left out: Zed knows how much has arrived.
-const stored = ({ id, thread, sampleRate, size, error }) => ({ id, thread, sampleRate, size, error });
+const stored = ({ id, thread, quotes, sampleRate, size, error }) => ({ id, thread, quotes, sampleRate, size, error });
 const saveNote = (note) => change((saved) => saved.put(stored(note)));
 
 function deleteNote(note) {
@@ -146,7 +146,8 @@ async function startRecording() {
     alert(problem);
     return;
   }
-  const session = { thread: threadId(), levels: [], pending: [], pendingBytes: 0, writing: Promise.resolve(), isOver: false };
+  const quotes = quotesIn(byId("message").value).length;
+  const session = { thread: threadId(), quotes, levels: [], pending: [], pendingBytes: 0, writing: Promise.resolve(), isOver: false };
   recorder = session;
   renderRecorder();
   // Safari only starts audio that is created while it handles the tap. Speech models use
@@ -158,7 +159,7 @@ async function startRecording() {
     await session.context.audioWorklet.addModule("/recorder.js");
     if (session.context.state !== "running") await session.context.resume();
     if (recorder !== session) throw new DOMException("", "AbortError");
-    const note = { id: crypto.randomUUID(), thread: session.thread, sampleRate: session.context.sampleRate, size: 0, error: null, sent: 0, isRecording: true };
+    const note = { id: crypto.randomUUID(), thread: session.thread, quotes: session.quotes, sampleRate: session.context.sampleRate, size: 0, error: null, sent: 0, isRecording: true };
     await claim(note);
     await saveNote(note);
     if (recorder !== session) {
@@ -330,7 +331,7 @@ async function sendNote(note) {
       } else if (!notes.includes(note)) {
         return;
       } else if (reply.text.trim()) {
-        addToDraft(note.thread, reply.text.trim());
+        addToDraft(note, reply.text.trim());
         await deleteNote(note);
       } else {
         throw new RequestError("No words were heard.", 422);
@@ -372,10 +373,19 @@ async function sendNotes() {
   }
 }
 
-function addToDraft(thread, text) {
+const quotesIn = (draft) => [...draft.matchAll(/^>.*(?:\n>.*)*/gm)];
+
+// The text may arrive long after it was spoken. It still goes below the quote that was the last
+// one then, not below those that the user added since.
+function addToDraft({ thread, quotes }, text) {
   const isOpen = threadId() === thread;
-  const before = isOpen ? byId("message").value : (drafts[thread] ?? "");
-  const after = `${before}${before && !/\s$/.test(before) ? " " : ""}${text} `;
+  const draft = isOpen ? byId("message").value : (drafts[thread] ?? "");
+  const next = quotesIn(draft)[quotes];
+  const rest = next ? draft.slice(next.index) : "";
+  const before = next ? draft.slice(0, next.index).trimEnd() : draft;
+  const isBelowQuote = next && quotesIn(before.split("\n").at(-1)).length;
+  const separator = isBelowQuote ? "\n\n" : before && !/\s$/.test(before) ? " " : "";
+  const after = `${before}${separator}${text}${next ? "\n\n" : " "}${rest}`;
   drafts[thread] = after;
   save(DRAFTS_KEY, drafts);
   if (isOpen) {

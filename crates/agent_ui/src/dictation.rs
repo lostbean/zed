@@ -142,6 +142,7 @@ impl ThreadView {
             self.show_dictation_error(error, cx);
             return;
         }
+        self.dictation_position = None;
         let device_id = AudioSettings::get_global(cx).input_audio_device.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let recording = Recording::start(device_id).await;
@@ -277,12 +278,14 @@ impl ThreadView {
         cx: &mut Context<Self>,
     ) {
         let transcript = transcript.trim();
+        let position = self.dictation_position.take();
         if transcript.is_empty() {
             return;
         }
         // The trailing space keeps consecutive dictations from running together.
-        self.message_editor.update(cx, |editor, cx| {
-            editor.insert_text(&format!("{transcript} "), window, cx);
+        self.message_editor.update(cx, |editor, cx| match position {
+            Some(position) => editor.insert_paragraph_at(position, transcript, cx),
+            None => editor.insert_text(&format!("{transcript} "), window, cx),
         });
     }
 

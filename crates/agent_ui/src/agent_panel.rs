@@ -20718,6 +20718,46 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "audio")]
+    #[gpui::test]
+    async fn test_dictated_comments_go_below_their_quotes(cx: &mut TestAppContext) {
+        use crate::dictation::Dictation;
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        crate::test_support::open_thread_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+        thread_view.update_in(&mut cx, |view, window, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("Two things:", window, cx));
+            view.quote_in_message("Use a queue\n\nor a stack\n", window, cx);
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Two things:\n\n> Use a queue\n>\n> or a stack\n\n"
+            );
+
+            // The transcript of the first comment arrives after the next quotes were added.
+            view.dictation = Dictation::Transcribing {
+                _task: Task::ready(()),
+            };
+            view.quote_in_message("Second", window, cx);
+            view.quote_in_message("Third", window, cx);
+            view.dictation = Dictation::Idle;
+            view.insert_transcript("A queue.", window, cx);
+            view.insert_transcript("Why?", window, cx);
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Two things:\n\n> Use a queue\n>\n> or a stack\n\nA queue.\n\n\
+                 > Second\n\n> Third\n\nWhy? "
+            );
+        });
+    }
+
     async fn open_draft(
         cx: &mut TestAppContext,
     ) -> (

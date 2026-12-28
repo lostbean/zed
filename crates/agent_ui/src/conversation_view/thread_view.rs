@@ -787,6 +787,9 @@ pub struct ThreadView {
     is_switching_account: bool,
     #[cfg(feature = "audio")]
     pub(crate) dictation: crate::dictation::Dictation,
+    /// Where the text of the current dictation goes, if the cursor has moved to a new quote.
+    #[cfg(feature = "audio")]
+    pub(crate) dictation_position: Option<editor::Anchor>,
     pub new_server_version_available: Option<SharedString>,
     pub history_unavailable: bool,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
@@ -1405,6 +1408,8 @@ impl ThreadView {
             is_switching_account: false,
             #[cfg(feature = "audio")]
             dictation: Default::default(),
+            #[cfg(feature = "audio")]
+            dictation_position: None,
             new_server_version_available: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
@@ -9806,6 +9811,26 @@ impl ThreadView {
             .into_any_element()
     }
 
+    /// Adds the text to the message box, for the user to write or dictate a comment below it.
+    pub(crate) fn quote_in_message(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // What the user is still dictating is about the quote before.
+        #[cfg(feature = "audio")]
+        if !matches!(self.dictation, crate::dictation::Dictation::Idle)
+            && self.dictation_position.is_none()
+        {
+            self.dictation_position = Some(self.message_editor.read(cx).cursor_anchor(cx));
+        }
+        self.message_editor.update(cx, |editor, cx| {
+            editor.append_quote(text, window, cx);
+            editor.focus_handle(cx).focus(window, cx);
+        });
+    }
+
     fn render_message_context_menu(
         &self,
         entry_ix: usize,
@@ -9836,6 +9861,8 @@ impl ThreadView {
                         .and_then(|markdown| markdown.context_menu_selected_markdown().cloned());
 
                     let quote = selected_markdown.clone().or_else(|| selected_text.clone());
+                    // The threads of subagents have no message box.
+                    let quote_in_message = quote.clone().filter(|_| !this.is_subagent());
 
                     let copy_this_agent_response =
                         ContextMenuEntry::new("Copy This Agent Response").handler({
@@ -9911,6 +9938,13 @@ impl ThreadView {
                                     ));
                                 },
                             )
+                        })
+                        .when_some(quote_in_message, |menu, quote| {
+                            menu.entry("Quote in Message", None, move |window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.quote_in_message(&quote, window, cx)
+                                });
+                            })
                         })
                         .when_some(quote, |menu, quote| {
                             menu.entry("Ask in Side Chat", None, move |window, cx| {

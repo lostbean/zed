@@ -307,6 +307,8 @@ Your computer has to be awake with Zed running. When you open a thread or start 
 
 To archive a thread, open its details and choose **Archive thread**, or **Archive with sub-threads** to include the threads created from it. With a mouse, you can also point at a thread in the list and click its archive button. This works like [archiving in Zed](./parallel-agents.md): a running thread has to stop first, and a Git worktree that Zed created is saved and removed once no other thread uses it. Restore archived threads in Zed.
 
+To comment on part of a thread, select the text and choose **Quote**. It is added to the message box as a quote, and you can write or record your comment below it. You can add several quotes, each with its own comment, before you send the message.
+
 The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.
 
 You can also attach photos and files, up to 32 MB each. On a computer, paste them or drop them onto the page. Photos are scaled down before they are sent. Agents that don't accept images get a link to the file, which Zed saves in your computer's temporary folder.
