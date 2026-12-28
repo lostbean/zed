@@ -2,7 +2,8 @@
 
 use crate::{
     Agent, AgentPanel, AgentThreadSource,
-    agent_panel::CreateThreadOptions,
+    agent_panel::{self, CreateThreadOptions},
+    agent_pools::{AgentChoice, Blocked, PickReason},
     remote_access::projects,
     thread_family::{self, ThreadFamilies},
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
@@ -20,11 +21,11 @@ const MAX_CLOSED_PROJECTS: usize = 50;
 const MAX_AGENT_WAIT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The last thread that a page started for each project and agent. It is used again as long as
+/// The last thread that a page started for each project and choice. It is used again as long as
 /// it is empty, because the page asks again when it got no answer, or the user when they
 /// changed their mind before.
 #[derive(Default)]
-struct StartedThreads(HashMap<(EntityId, Agent), ThreadId>);
+struct StartedThreads(HashMap<(EntityId, AgentChoice), ThreadId>);
 
 impl Global for StartedThreads {}
 
@@ -41,15 +42,16 @@ pub(super) struct ProjectChoice {
     target: ProjectTarget,
     name: String,
     folders: Vec<PathBuf>,
-    agents: Vec<AgentChoice>,
-    /// The agent that the user chose last in Zed.
+    agents: Vec<ListedChoice>,
+    /// The agent or pool that the user chose last in Zed.
     selected_agent: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct AgentChoice {
+struct ListedChoice {
     id: String,
     name: String,
+    is_pool: bool,
 }
 
 /// The projects that are open in Zed, then the other ones that the user had open, latest first.
@@ -65,8 +67,8 @@ pub(super) async fn choices(cx: &mut AsyncApp) -> Result<Vec<ProjectChoice>> {
                     target: ProjectTarget::Open(panel_id),
                     name,
                     folders: folders(panel, cx),
-                    agents: agent_choices(panel, cx),
-                    selected_agent: panel.selected_agent(cx).id().to_string(),
+                    agents: listed_choices(panel, cx),
+                    selected_agent: panel.selected_choice(cx).name(),
                 }
             })
             .collect::<Vec<_>>();
@@ -77,17 +79,18 @@ pub(super) async fn choices(cx: &mut AsyncApp) -> Result<Vec<ProjectChoice>> {
         let (agents, selected_agent) = match ThreadFamilies::panels(cx).next() {
             Some((panel, _)) => {
                 let panel = panel.read(cx);
-                let selected_agent = panel.selected_agent(cx).id().to_string();
-                (agent_choices(panel, cx), selected_agent)
+                let selected_agent = panel.selected_choice(cx).name();
+                (listed_choices(panel, cx), selected_agent)
             }
             None => {
                 let agent = Agent::NativeAgent;
                 let id = agent.id().to_string();
                 let name = agent.label().to_string();
                 (
-                    vec![AgentChoice {
+                    vec![ListedChoice {
                         id: id.clone(),
                         name,
+                        is_pool: false,
                     }],
                     id,
                 )
@@ -135,36 +138,23 @@ fn folders(panel: &AgentPanel, cx: &App) -> Vec<PathBuf> {
         .collect()
 }
 
-fn agent_choices(panel: &AgentPanel, cx: &App) -> Vec<AgentChoice> {
-    agents(panel, cx)
+fn listed_choices(panel: &AgentPanel, cx: &App) -> Vec<ListedChoice> {
+    all_choices(panel, cx)
         .into_iter()
-        .map(|(agent, name)| AgentChoice {
-            id: agent.id().to_string(),
-            name,
+        .map(|choice| ListedChoice {
+            id: choice.name(),
+            name: choice.label(panel.project(), cx).to_string(),
+            is_pool: matches!(choice, AgentChoice::Pool(_)),
         })
         .collect()
 }
 
-fn agents(panel: &AgentPanel, cx: &App) -> Vec<(Agent, String)> {
-    let store = panel.project().read(cx).agent_server_store().read(cx);
-    let mut agents = store
-        .external_agents()
-        .map(|id| {
-            let agent = Agent::from(id.clone());
-            let name = store
-                .agent_display_name(id)
-                .unwrap_or_else(|| agent.label());
-            (agent, name.to_string())
-        })
-        .collect::<Vec<_>>();
-    agents.sort_by(|(_, first), (_, second)| first.cmp(second));
-    agents.insert(
-        0,
-        (Agent::NativeAgent, Agent::NativeAgent.label().to_string()),
-    );
+fn all_choices(panel: &AgentPanel, cx: &App) -> Vec<AgentChoice> {
+    #[cfg_attr(not(test), expect(unused_mut))]
+    let mut choices = AgentChoice::all(panel.project(), cx);
     #[cfg(test)]
-    agents.push((Agent::Stub, Agent::Stub.label().to_string()));
-    agents
+    choices.push(AgentChoice::Agent(Agent::Stub));
+    choices
 }
 
 async fn find_project(
@@ -185,22 +175,22 @@ async fn find_project(
     projects::open_folders(&folders, cx).await
 }
 
-pub(crate) async fn find_agent(
+/// Waits for the agent or pool, because a project that was just opened doesn't know them all.
+pub(crate) async fn find_choice(
     panel: &Entity<AgentPanel>,
-    id: &str,
+    name: &str,
     cx: &mut AsyncApp,
-) -> Result<Agent> {
+) -> Result<AgentChoice> {
     let executor = cx.background_executor().clone();
     let deadline = executor.now() + MAX_AGENT_WAIT;
     loop {
-        let agent = panel.read_with(cx, |panel, cx| {
-            agents(panel, cx)
+        let choice = panel.read_with(cx, |panel, cx| {
+            all_choices(panel, cx)
                 .into_iter()
-                .map(|(agent, _)| agent)
-                .find(|agent| agent.id().0.as_ref() == id)
+                .find(|choice| choice.name() == name)
         });
-        if let Some(agent) = agent {
-            return Ok(agent);
+        if let Some(choice) = choice {
+            return Ok(choice);
         }
         ensure!(
             executor.now() < deadline,
@@ -216,9 +206,24 @@ pub(super) async fn start(
     cx: &mut AsyncApp,
 ) -> Result<ThreadId> {
     let (panel, window) = find_project(project, cx).await?;
-    let agent = find_agent(&panel, agent, cx).await?;
-    let (thread_id, view) = cx.update(|cx| {
-        let key = (panel.entity_id(), agent.clone());
+    let choice = find_choice(&panel, agent, cx).await?;
+    // The place of a pick is kept until the thread exists, so that others see it.
+    let (agent, pick) = match choice.clone() {
+        AgentChoice::Agent(agent) => (agent, None),
+        AgentChoice::Pool(pool) => {
+            let chosen = agent_panel::pick_from_pool(
+                &panel.downgrade(),
+                pool,
+                PickReason::Selected,
+                Blocked::describe,
+                cx,
+            )
+            .await?;
+            (chosen.agent, chosen.pick)
+        }
+    };
+    let (thread_id, mut view) = cx.update(|cx| {
+        let key = (panel.entity_id(), choice);
         if let Some(thread_id) = cx.default_global::<StartedThreads>().0.get(&key).copied()
             && let Some(view) = thread_family::open_view(thread_id, cx)
             && view.read(cx).managed_error(cx).is_none()
@@ -231,7 +236,7 @@ pub(super) async fn start(
         }
         let thread_id = window.update(cx, |_, window, cx| {
             panel.update(cx, |panel, cx| {
-                panel.create_thread_with_options(
+                let thread_id = panel.create_thread_with_options(
                     CreateThreadOptions {
                         agent: Some(agent),
                         ..Default::default()
@@ -239,7 +244,11 @@ pub(super) async fn start(
                     AgentThreadSource::AgentPanel,
                     window,
                     cx,
-                )
+                );
+                if let Some((pick, _place)) = pick {
+                    panel.save_pool_pick(thread_id, Some(pick), cx);
+                }
+                thread_id
             })
         })?;
         cx.default_global::<StartedThreads>()
@@ -249,7 +258,17 @@ pub(super) async fn start(
             thread_family::open_view(thread_id, cx).context("Zed couldn't start the thread.")?;
         anyhow::Ok((thread_id, view))
     })?;
-    thread_family::wait_for_connection(thread_id, view.clone(), cx).await?;
+    loop {
+        let connected = thread_family::wait_for_connection(thread_id, view.clone(), cx).await;
+        // When an account doesn't start, its pool moves the thread to the next one in a new view.
+        match cx.update(|cx| thread_family::open_view(thread_id, cx)) {
+            Some(current) if current != view => view = current,
+            _ => {
+                connected?;
+                break;
+            }
+        }
+    }
     // A thread is otherwise only recorded once it has something in it, and then the page
     // couldn't open it.
     cx.update(|cx| {

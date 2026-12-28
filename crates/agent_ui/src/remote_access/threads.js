@@ -24,13 +24,21 @@ function starterProblem(text) {
 }
 
 function fillChoices(select, choices, chosen) {
-  select.replaceChildren(
-    ...choices.map(({ id, name }) => {
+  const options = (listed) =>
+    listed.map(({ id, name }) => {
       const option = element("option", "", name);
       option.value = id;
       return option;
-    }),
-  );
+    });
+  const group = (label, listed) => {
+    const node = element("optgroup");
+    node.label = label;
+    node.append(...options(listed));
+    return node;
+  };
+  const pools = choices.filter((choice) => choice.is_pool);
+  const others = choices.filter((choice) => !choice.is_pool);
+  select.replaceChildren(...(pools.length ? [group("Pools", pools), group("Agents", others)] : options(choices)));
   if (choices.some(({ id }) => id === chosen)) select.value = chosen;
 }
 

@@ -295,7 +295,7 @@ Open the `https://` address it prints on the other device, then run {#action age
 
 Thinking and the details of tool calls, such as edits and command output, load when you open them. Your computer draws Mermaid diagrams for the page. Images that an agent links to are shown when they are in the project.
 
-The plus button starts a thread with the agent you choose, in a project that is open in Zed, a recent one, or any other folder on your computer. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
+The plus button starts a thread with the agent or [agent pool](#agent-pools) you choose, in a project that is open in Zed, a recent one, or any other folder on your computer. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
 
 Threads that an agent created, and side chats, are listed below the thread they came from. While you read a thread, the bar at the top opens its sub-threads, or the thread it came from.
 

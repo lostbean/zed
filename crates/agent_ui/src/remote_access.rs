@@ -10,7 +10,7 @@ mod projects;
 mod requests;
 mod uploads;
 
-pub(crate) use new_thread::{ProjectTarget, find_agent};
+pub(crate) use new_thread::{ProjectTarget, find_choice};
 #[cfg(test)]
 pub(crate) use notifications::test_device::TestDevice;
 pub(crate) use notifications::{Subscription, note_reading, thread_needs_attention};
