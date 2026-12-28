@@ -14480,8 +14480,9 @@ pub(crate) mod tests {
             ("message-content-1-0-2", "second", "*second*"),
         ] {
             for (menu_item, expected) in [
-                ("MENU_ITEM-Copy", plain),
-                ("MENU_ITEM-Copy as Markdown", markdown),
+                ("MENU_ITEM-Copy", Some(plain)),
+                ("MENU_ITEM-Copy as Markdown", Some(markdown)),
+                ("MENU_ITEM-Quote in Message", None),
             ] {
                 let bounds = cx.debug_bounds(selector).expect("content leaf");
                 let position = bounds.origin + point(px(12.), bounds.size.height / 2.);
@@ -14511,9 +14512,16 @@ pub(crate) mod tests {
                 cx.simulate_click(copy.center(), gpui::Modifiers::default());
                 let copied =
                     cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
-                assert_eq!(copied.as_deref(), Some(expected));
+                if let Some(expected) = expected {
+                    assert_eq!(copied.as_deref(), Some(expected));
+                }
             }
         }
+        thread_view.update_in(cx, |view, window, cx| {
+            let editor = view.message_editor.read(cx);
+            assert!(editor.focus_handle(cx).is_focused(window));
+            assert_eq!(editor.text(cx), "> **first**\n\n> *second*\n\n");
+        });
     }
 
     #[gpui::test]

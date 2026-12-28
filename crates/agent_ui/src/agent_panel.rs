@@ -39,7 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::account_usage::{self, AccountKey, AccountUsageStore};
 use crate::agent_connection_store::AgentConnectionStore;
-use crate::agent_pools::{self, AgentChoice, ChosenAgent, PickReason, Place, PoolPick};
+use crate::agent_pools::{self, AgentChoice, Blocked, ChosenAgent, PickReason, Place, PoolPick};
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::new_entry_menu::{
     NewEntry, choice_entry_with_icon, display_name, external_agents_header,
@@ -1838,7 +1838,7 @@ impl AgentPanel {
     }
 
     /// What the next new thread starts from.
-    fn selected_choice(&self, cx: &App) -> AgentChoice {
+    pub(crate) fn selected_choice(&self, cx: &App) -> AgentChoice {
         let agent = self.selected_agent(cx);
         match &self.selected_pool {
             Some(pool)
@@ -2588,7 +2588,7 @@ impl AgentPanel {
         });
     }
 
-    fn save_pool_pick(&self, thread_id: ThreadId, pick: Option<PoolPick>, cx: &mut App) {
+    pub(crate) fn save_pool_pick(&self, thread_id: ThreadId, pick: Option<PoolPick>, cx: &mut App) {
         ThreadMetadataStore::global(cx).update(cx, |store, cx| {
             store.set_pool_pick(thread_id, pick, cx);
         });
@@ -6059,6 +6059,54 @@ fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedMod
     })
 }
 
+/// Picks an account once its usage is up to date, and fails if none can be used.
+pub(crate) async fn pick_from_pool(
+    panel: &WeakEntity<AgentPanel>,
+    pool: SharedString,
+    reason: PickReason,
+    describe: fn(&Blocked, &str, &Entity<Project>, &App) -> String,
+    cx: &mut gpui::AsyncApp,
+) -> Result<ChosenAgent> {
+    let refreshed = panel.update(cx, |panel, cx| {
+        let accounts = panel.refresh_pool(&pool, cx);
+        let usage_store = AccountUsageStore::try_global(cx)?;
+        Some(AccountUsageStore::wait_for_refresh(
+            &usage_store,
+            accounts,
+            cx,
+        ))
+    })?;
+    if let Some(refreshed) = refreshed {
+        let executor = cx.background_executor().clone();
+        if refreshed
+            .with_timeout(MAX_REFRESH_WAIT, &executor)
+            .await
+            .is_err()
+        {
+            log::info!("Picking from {pool} without waiting longer for its usage");
+        }
+    }
+    // Reserving the place in the same step lets calls that run in parallel see each other.
+    panel.update(cx, |panel, cx| {
+        let project = &panel.project;
+        let pick = agent_pools::pick_account(&pool, project, cx).with_context(|| {
+            format!("None of the agents in {pool} are available in this project")
+        })?;
+        let name = agent_pools::account_name(&pick.account, project, cx);
+        let blocked = pick.blocked.clone();
+        let pick = pick.into_record(pool, reason);
+        if let Some(blocked) = blocked {
+            anyhow::bail!(describe(&blocked, &pick.pool, project, cx));
+        }
+        let account = AccountKey::new(pick.account.clone(), project, cx);
+        Ok(ChosenAgent {
+            agent: pick.account.clone().into(),
+            name,
+            pick: Some((pick, Place::reserve(account, cx))),
+        })
+    })?
+}
+
 /// Bridges agent-side `SiblingThreadHost` calls to `AgentPanel`. Constructed
 /// and installed on a `NativeAgent` by the agent panel when a native-agent
 /// thread is created.
@@ -6117,54 +6165,10 @@ impl AgentPanelSiblingHost {
                 agent,
                 pick: None,
             }),
-            AgentChoice::Pool(pool) => self.pick_from_pool(pool, reason, cx).await,
-        }
-    }
-
-    async fn pick_from_pool(
-        &self,
-        pool: SharedString,
-        reason: PickReason,
-        cx: &mut gpui::AsyncApp,
-    ) -> Result<ChosenAgent> {
-        let refreshed = self.panel.update(cx, |panel, cx| {
-            let accounts = panel.refresh_pool(&pool, cx);
-            let usage_store = AccountUsageStore::try_global(cx)?;
-            Some(AccountUsageStore::wait_for_refresh(
-                &usage_store,
-                accounts,
-                cx,
-            ))
-        })?;
-        if let Some(refreshed) = refreshed {
-            let executor = cx.background_executor().clone();
-            if refreshed
-                .with_timeout(MAX_REFRESH_WAIT, &executor)
-                .await
-                .is_err()
-            {
-                log::info!("Picking from {pool} without waiting longer for its usage");
+            AgentChoice::Pool(pool) => {
+                pick_from_pool(&self.panel, pool, reason, Blocked::describe_for_agents, cx).await
             }
         }
-        // Reserving the place in the same step lets calls that run in parallel see each other.
-        self.panel.update(cx, |panel, cx| {
-            let project = &panel.project;
-            let pick = agent_pools::pick_account(&pool, project, cx).with_context(|| {
-                format!("None of the agents in {pool} are available in this project")
-            })?;
-            let name = agent_pools::account_name(&pick.account, project, cx);
-            let blocked = pick.blocked.clone();
-            let pick = pick.into_record(pool, reason);
-            if let Some(blocked) = blocked {
-                anyhow::bail!(blocked.describe_for_agents(&pick.pool, project, cx));
-            }
-            let account = AccountKey::new(pick.account.clone(), project, cx);
-            Ok(ChosenAgent {
-                agent: pick.account.clone().into(),
-                name,
-                pick: Some((pick, Place::reserve(account, cx))),
-            })
-        })?
     }
 
     /// Opens the other project that a new thread should start in.
@@ -6182,7 +6186,7 @@ impl AgentPanelSiblingHost {
             "Threads in other projects can only be created from a local project"
         );
         let (panel, window) = remote_access::open_folders(&request.project_folders, cx).await?;
-        remote_access::find_agent(&panel, chosen.agent.id().as_ref(), cx).await?;
+        remote_access::find_choice(&panel, chosen.agent.id().as_ref(), cx).await?;
         if request.use_new_worktree {
             // The repositories of a project that was just opened are only known after this.
             panel
@@ -9950,6 +9954,74 @@ mod tests {
         cx.run_until_parked();
         let chosen = choice.await.expect("choice");
         assert_eq!(chosen.agent, custom(SECOND));
+    }
+
+    #[gpui::test]
+    async fn test_pool_threads_can_be_started_remotely(cx: &mut TestAppContext) {
+        use crate::remote_access::{self, Action};
+
+        async fn call(action: Action, cx: &mut VisualTestContext) -> Result<serde_json::Value> {
+            cx.spawn(async move |mut cx| remote_access::handle(action, &mut cx).await)
+                .await
+        }
+
+        let (panel, accounts, mut cx) = setup_accounts(cx).await;
+        let cx = &mut cx;
+        start_pool_thread(&panel, cx);
+        let choices = call(Action::ListNewThreadChoices, cx)
+            .await
+            .expect("choices");
+        let project = &choices["projects"][0];
+        assert_eq!(project["selected_agent"], json!("Claude Pool"));
+        let agents = project["agents"].as_array().expect("agents");
+        let pools = agents
+            .iter()
+            .filter(|agent| agent["is_pool"] == json!(true));
+        assert_eq!(
+            pools.collect::<Vec<_>>(),
+            [&json!({ "id": "Claude Pool", "name": "Claude Pool", "is_pool": true })]
+        );
+
+        let start = || Action::StartThread {
+            project: serde_json::from_value(project["target"].clone()).expect("target"),
+            agent: "Claude Pool".into(),
+        };
+        let pick_of = |started: &serde_json::Value, cx: &mut VisualTestContext| {
+            let id = started["thread"].as_str().expect("thread").to_string();
+            cx.update(|_, cx| {
+                let store = ThreadMetadataStore::global(cx).read(cx);
+                let thread_id = store
+                    .entries()
+                    .map(|metadata| metadata.thread_id)
+                    .find(|thread_id| thread_id.to_key_string() == id)
+                    .expect("saved");
+                let pick = store.pool_pick(thread_id).cloned().expect("pick");
+                let view = thread_family::open_view(thread_id, cx).expect("open");
+                assert_eq!(view.read(cx).agent_key().id(), pick.account);
+                (thread_id, pick)
+            })
+        };
+        report_week(&panel, FIRST, 80., cx);
+        report_week(&panel, SECOND, 30., cx);
+        let first = call(start(), cx).await.expect("start");
+        let (thread_id, pick) = pick_of(&first, cx);
+        assert_eq!(pick.account.0.as_ref(), SECOND);
+        assert_eq!(pick.reason, PickReason::Selected);
+        assert_eq!(places(&panel, cx), [0, 0]);
+        let again = call(start(), cx).await.expect("start");
+        assert_eq!(first, again, "an empty thread is used again");
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.remove_thread(thread_id, window, cx)
+        });
+        *accounts[1].start.lock() = Start::Fails;
+        let moved = call(start(), cx).await.expect("start on the next account");
+        assert_eq!(pick_of(&moved, cx).1.account.0.as_ref(), FIRST);
+
+        report_week(&panel, FIRST, 100., cx);
+        report_week(&panel, SECOND, 100., cx);
+        let error = call(start(), cx).await.expect_err("no account is left");
+        assert!(error.to_string().contains("Claude Pool"), "{error}");
     }
 
     #[gpui::test]
@@ -20642,6 +20714,46 @@ mod tests {
             assert_eq!(
                 view.message_editor.read(cx).text(cx),
                 "Fix the bug. Then add a test. "
+            );
+        });
+    }
+
+    #[cfg(feature = "audio")]
+    #[gpui::test]
+    async fn test_dictated_comments_go_below_their_quotes(cx: &mut TestAppContext) {
+        use crate::dictation::Dictation;
+
+        let (panel, mut cx) = setup_panel(cx).await;
+        crate::test_support::open_thread_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let thread_view = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+        thread_view.update_in(&mut cx, |view, window, cx| {
+            view.message_editor
+                .update(cx, |editor, cx| editor.set_text("Two things:", window, cx));
+            view.quote_in_message("Use a queue\n\nor a stack\n", window, cx);
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Two things:\n\n> Use a queue\n>\n> or a stack\n\n"
+            );
+
+            // The transcript of the first comment arrives after the next quotes were added.
+            view.dictation = Dictation::Transcribing {
+                _task: Task::ready(()),
+            };
+            view.quote_in_message("Second", window, cx);
+            view.quote_in_message("Third", window, cx);
+            view.dictation = Dictation::Idle;
+            view.insert_transcript("A queue.", window, cx);
+            view.insert_transcript("Why?", window, cx);
+            assert_eq!(
+                view.message_editor.read(cx).text(cx),
+                "Two things:\n\n> Use a queue\n>\n> or a stack\n\nA queue.\n\n\
+                 > Second\n\n> Third\n\nWhy? "
             );
         });
     }

@@ -421,6 +421,11 @@ const shownEntries = new Map();
 function entryNode(index, { hash, entry }) {
   const shown = shownEntries.get(index);
   if (shown?.hash === hash) return shown.node;
+  // Replacing it would take away what the user is selecting.
+  if (shown && selectedText() && getSelection().containsNode(shown.node, true)) {
+    isEntryHeld = true;
+    return shown.node;
+  }
   const node = renderEntry(index, entry);
   if (shown) {
     const before = [...shown.node.querySelectorAll("details")];
@@ -433,6 +438,41 @@ function entryNode(index, { hash, entry }) {
   }
   shownEntries.set(index, { hash, node, isRunning: entry.status === "running" });
   return node;
+}
+
+// Whether an entry stays as it is until the user has finished with the text they selected.
+let isEntryHeld = false;
+// What the user is about to quote. Kept because tapping the button can end the selection first.
+let quoting = "";
+
+function selectedText() {
+  const selection = getSelection();
+  const isInside = (node) => node && byId("conversation").contains(node);
+  return isInside(selection.anchorNode) && isInside(selection.focusNode) ? selection.toString().trim() : "";
+}
+
+function renderQuote() {
+  const isSelecting = Boolean(selectedText());
+  byId("quote").hidden = !isSelecting && !quoting;
+  if (isSelecting || !isEntryHeld) return;
+  isEntryHeld = false;
+  lastRendered = "";
+  if (threadId()) renderConversation();
+}
+
+// The comment goes below the quote, written or recorded.
+function addQuote(text) {
+  const quote = text
+    .split("\n")
+    .map((line) => `> ${line}`.trimEnd())
+    .join("\n");
+  const box = byId("message");
+  const before = box.value.trimEnd();
+  box.value = `${before ? `${before}\n\n` : ""}${quote}\n\n`;
+  box.oninput();
+  if (!recorder) box.focus();
+  box.setSelectionRange(box.value.length, box.value.length);
+  box.scrollTop = box.scrollHeight;
 }
 
 // Leaves nodes that are already in place alone: moving one would reset how far it is scrolled.
@@ -915,6 +955,19 @@ byId("reply").querySelector("form").onsubmit = (event) => {
   takeAttachments(id);
   scrollTo(0, document.documentElement.scrollHeight);
   flush();
+};
+
+document.addEventListener("selectionchange", renderQuote);
+document.addEventListener("pointerdown", (event) => {
+  quoting = event.target === byId("quote") ? selectedText() : "";
+  renderQuote();
+});
+byId("quote").onclick = () => {
+  const text = quoting || selectedText();
+  quoting = "";
+  getSelection().removeAllRanges();
+  renderQuote();
+  if (text) addQuote(text);
 };
 
 byId("stop").onclick = async () => {

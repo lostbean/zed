@@ -75,9 +75,15 @@ Right-click on any agent response in the thread view to access a context menu wi
 
 - **Copy**: Copies the currently selected text as plain text (available when text is selected).
 - **Copy as Markdown**: Copies the currently selected text as Markdown (available when text is selected).
+- **Quote in Message**: Adds the selected text to the message box (see [Quoting](#quoting)).
+- **Ask in Side Chat**: Starts a [side chat](#side-chats) about the selected text.
 - **Copy This Agent Response**: Copies the full text of the agent response you right-clicked on.
 - **Scroll to Top / Scroll to Bottom**: Scrolls to the beginning or end of the thread, depending on your current position.
 - **Open Thread as Markdown**: Opens the entire thread as a Markdown file in a new tab.
+
+### Quoting {#quoting}
+
+To comment on part of a response, select the text, right-click it, and choose **Quote in Message**. The text is added to the end of the message box as a quote, with the cursor below it. Write your comment there, or [dictate](#dictation) it. You can add several quotes, each with its own comment, before you send the message.
 
 ### Dictation {#dictation}
 

@@ -7,6 +7,7 @@ use crate::{
         PromptLocalCommand, SlashCommandCompletion,
     },
     mention_set::{Mention, MentionImage, MentionSet, insert_crease_for_mention},
+    thread_family,
 };
 use acp_thread::{AgentDescriptionFormat, MentionUri};
 use agent::ThreadStore;
@@ -2053,6 +2054,49 @@ impl MessageEditor {
         self.editor.update(cx, |editor, cx| {
             editor.insert(text, window, cx);
         });
+    }
+
+    /// Where the cursor is now. Text that is added there later goes after this position.
+    #[cfg(feature = "audio")]
+    pub(crate) fn cursor_anchor(&self, cx: &App) -> editor::Anchor {
+        let editor = self.editor.read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        snapshot.anchor_before(editor.selections.newest_anchor().head())
+    }
+
+    /// Inserts a paragraph without moving the cursor, unless it is at the same position.
+    #[cfg(feature = "audio")]
+    pub(crate) fn insert_paragraph_at(
+        &mut self,
+        position: editor::Anchor,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let is_followed_by_text = snapshot
+                .chars_at(position)
+                .next()
+                .is_some_and(|next| next != '\n');
+            let separator = if is_followed_by_text { "\n\n" } else { "" };
+            editor.edit([(position..position, format!("{text}{separator}"))], cx);
+        });
+    }
+
+    /// Adds the text as a quote to the end of the message, with the cursor below it for a comment.
+    pub(crate) fn append_quote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let message = self.text(cx);
+        let separator = match message.trim_end_matches('\n') {
+            "" => "",
+            rest => match message.len() - rest.len() {
+                0 => "\n\n",
+                1 => "\n",
+                _ => "",
+            },
+        };
+        self.set_cursor_offset(message.len(), window, cx);
+        let quote = thread_family::quoted(text);
+        self.insert_text(&format!("{separator}{quote}\n\n"), window, cx);
     }
 
     pub fn set_placeholder_text(

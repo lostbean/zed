@@ -295,7 +295,7 @@ Open the `https://` address it prints on the other device, then run {#action age
 
 Thinking and the details of tool calls, such as edits and command output, load when you open them. Your computer draws Mermaid diagrams for the page. Images that an agent links to are shown when they are in the project.
 
-The plus button starts a thread with the agent you choose, in a project that is open in Zed, a recent one, or any other folder on your computer. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
+The plus button starts a thread with the agent or [agent pool](#agent-pools) you choose, in a project that is open in Zed, a recent one, or any other folder on your computer. While an agent works, your next messages wait below the conversation, where you can edit or delete them until the agent receives them.
 
 Threads that an agent created, and side chats, are listed below the thread they came from. While you read a thread, the bar at the top opens its sub-threads, or the thread it came from.
 
@@ -306,6 +306,8 @@ In a wide window, the threads stay beside the conversation, and the details too 
 Your computer has to be awake with Zed running. When you open a thread or start one in a project that is closed, Zed opens the project beside the others, without changing what your computer shows. A folder that you never opened before starts in [Restricted Mode](../worktree-trust.md) until you trust it on your computer. Projects on [remote servers](../remote-development.md) have to be opened on your computer first.
 
 To archive a thread, open its details and choose **Archive thread**, or **Archive with sub-threads** to include the threads created from it. With a mouse, you can also point at a thread in the list and click its archive button. This works like [archiving in Zed](./parallel-agents.md): a running thread has to stop first, and a Git worktree that Zed created is saved and removed once no other thread uses it. Restore archived threads in Zed.
+
+To comment on part of a thread, select the text and choose **Quote**. It is added to the message box as a quote, and you can write or record your comment below it. You can add several quotes, each with its own comment, before you send the message.
 
 The microphone button records a message, and moving bars show that it hears you. The recording is saved on the device while you speak, and your computer turns it into text with the provider you use for [dictation](./agent-panel.md). The text lands in the message box, so you can check it before sending.
 

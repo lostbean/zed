@@ -169,7 +169,7 @@
       .entry pre.output { max-height: 20rem; overflow: auto; font-size: 0.875rem; }
       .code { margin: 0.75rem 0; border-radius: 0.5rem; background: var(--raised); overflow: hidden; }
       .entry.user .code { background: var(--background); }
-      .code-bar { display: flex; align-items: center; justify-content: space-between; padding-left: 0.75rem; color: var(--muted); font-size: 0.8125rem; }
+      .code-bar { user-select: none; -webkit-user-select: none; display: flex; align-items: center; justify-content: space-between; padding-left: 0.75rem; color: var(--muted); font-size: 0.8125rem; }
       .code-bar button { min-width: 2.75rem; min-height: 2.25rem; padding: 0 0.75rem; font-weight: 600; }
       .entry .code pre { margin: 0; padding-top: 0; background: none; }
       .picture { display: block; max-width: 100%; margin: 0.75rem 0; border-radius: 0.5rem; overflow: hidden; color: var(--muted); font-size: 0.875rem; text-align: left; }
@@ -284,6 +284,7 @@
       .empty { margin: 3rem 1rem; text-align: center; color: var(--muted); text-wrap: balance; }
 
       #reply { position: sticky; bottom: 0; margin-top: auto; background: var(--background); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+      #quote { position: absolute; inset: auto 0 calc(100% + 0.5rem); width: fit-content; box-shadow: 0 0 0 0.25rem var(--background); user-select: none; -webkit-user-select: none; }
       #reply form, #recorder { display: flex; align-items: flex-end; gap: 0.5rem; padding: 0.5rem 1rem; }
       #compose textarea { flex: 1 0 100%; background: none; border-radius: 1rem; padding: 0.625rem 0.875rem 0; }
       #compose textarea:focus-visible { outline: none; }
@@ -410,6 +411,7 @@
     <section id="requests" aria-label="Needs your answer" hidden></section>
 
     <div id="reply" hidden>
+      <button id="quote" type="button" class="primary" hidden>Quote</button>
       <div id="notes" role="status" hidden></div>
       <div id="recorder" hidden>
         <button id="discard" class="icon" aria-label="Discard recording">

@@ -94,7 +94,7 @@ fn project_of_entry(entry: &ProjectAgentContent) -> Option<(PathList, String)> {
 }
 
 /// What a new thread was started from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AgentChoice {
     Agent(Agent),
     Pool(SharedString),
@@ -148,7 +148,8 @@ impl AgentChoice {
         }
     }
 
-    fn setting(&self) -> String {
+    /// What [`Self::named`] finds this choice by.
+    pub(crate) fn name(&self) -> String {
         match self {
             Self::Agent(agent) => agent.id().0.to_string(),
             Self::Pool(pool) => pool.to_string(),
@@ -198,7 +199,7 @@ pub(crate) fn save_project_default(
     cx: &App,
 ) -> oneshot::Receiver<Result<()>> {
     let identity = project_identity(project, cx);
-    let agent = choice.setting();
+    let agent = choice.name();
     update_settings_file_with_completion(fs, cx, move |content, _| {
         let entries = content.project_agents.get_or_insert_default();
         if let Some(entry) = entries
