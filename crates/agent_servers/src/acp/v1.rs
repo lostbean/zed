@@ -6143,6 +6143,7 @@ mod tests {
                         default_mode: None,
                         default_config_options: HashMap::default(),
                         favorite_config_option_values: HashMap::default(),
+                        protocol: None,
                     }
                     .into(),
                 )])),
@@ -6964,6 +6965,7 @@ mod tests {
                             AgentConfigOptionValue::from("config-value"),
                         )]),
                         favorite_config_option_values: HashMap::default(),
+                        protocol: None,
                     }
                     .into(),
                 )])),

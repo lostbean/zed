@@ -204,6 +204,12 @@ impl AgentServer for CustomAgentServer {
         let agent_id = self.agent_id();
         let default_mode = self.default_mode(cx);
         let is_registry_agent = is_registry_agent(agent_id.clone(), cx);
+        let protocol = cx.read_global(|settings: &SettingsStore, _| {
+            settings
+                .get::<AllAgentServersSettings>(None)
+                .get(self.agent_id().as_ref())
+                .and_then(|settings| settings.protocol())
+        });
         let default_config_options = cx.read_global(|settings: &SettingsStore, _| {
             settings
                 .get::<AllAgentServersSettings>(None)
@@ -278,6 +284,7 @@ impl AgentServer for CustomAgentServer {
                 store.clone(),
                 default_mode,
                 default_config_options,
+                protocol,
                 cx,
             )
             .await?;
@@ -332,6 +339,7 @@ pub fn default_registry_agent_settings() -> settings::CustomAgentServerSettings 
         env: Default::default(),
         default_config_options: Default::default(),
         favorite_config_option_values: Default::default(),
+        protocol: None,
     }
 }
 
@@ -427,6 +435,7 @@ mod tests {
                     default_mode: None,
                     default_config_options: HashMap::default(),
                     favorite_config_option_values: HashMap::default(),
+                    protocol: None,
                 },
             )],
         );

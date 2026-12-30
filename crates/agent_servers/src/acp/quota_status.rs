@@ -294,6 +294,7 @@ done
                             WeakEntity::new_invalid(),
                             None,
                             HashMap::default(),
+                            None,
                             &mut cx,
                         )
                         .await
@@ -438,6 +439,7 @@ done
                             WeakEntity::new_invalid(),
                             None,
                             HashMap::default(),
+                            None,
                             &mut cx,
                         )
                         .await

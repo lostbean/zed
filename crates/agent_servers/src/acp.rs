@@ -44,6 +44,7 @@ use project::agent_server_store::{
 };
 use project::context_server_store::ContextServerConfiguration;
 use project::{AgentId, Project};
+use settings::AgentProtocol;
 use std::{cell::RefCell, path::PathBuf, process::ExitStatus, rc::Rc, sync::Arc};
 use task::SpawnInTerminal;
 use thiserror::Error;
@@ -142,9 +143,15 @@ pub async fn connect(
     agent_server_store: WeakEntity<AgentServerStore>,
     default_mode: Option<acp_v2::SessionConfigValueId>,
     default_config_options: HashMap<String, settings::AgentConfigOptionValue>,
+    protocol: Option<AgentProtocol>,
     cx: &mut AsyncApp,
 ) -> Result<Rc<dyn acp_thread::AgentConnection>> {
-    let negotiation_error = if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
+    let offers_v2 = match protocol {
+        Some(AgentProtocol::Auto | AgentProtocol::V2) => true,
+        Some(AgentProtocol::V1) => false,
+        None => cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()),
+    };
+    let negotiation_error = if offers_v2 {
         match AcpV2Connection::stdio(
             agent_id.clone(),
             project.clone(),
@@ -155,6 +162,11 @@ pub async fn connect(
         .await
         {
             Ok(connection) => return Ok(Rc::new(connection)),
+            Err(error) if protocol == Some(AgentProtocol::V2) => {
+                return Err(error.context(
+                    "Couldn't connect using ACP v2, which this agent's `protocol` setting requires",
+                ));
+            }
             Err(error)
                 if error.is::<UnsupportedVersion>() || error.is::<InvalidInitializeResponse>() =>
             {
@@ -1379,7 +1391,7 @@ mod selection_tests {
         let mislabeled_v1 = r#""result":{"protocolVersion":2,"agentInfo":{"name":"antigravity-acp","version":"1.5.2"},"agentCapabilities":{"loadSession":true},"authMethods":[]}"#;
         let malformed_v2 = r#""result":{"protocolVersion":2,"info":{"name":"missing-version"}}"#;
         let malformed_version = r#""result":{"protocolVersion":"malformed"}"#;
-        for (beta, response, v1_response, exit_after_response, expected, requests) in [
+        let cases = [
             (false, v2, v1, false, Some(false), "1"),
             (true, v2, v1, false, Some(true), "2"),
             (true, v1, v1, false, Some(false), "2 1"),
@@ -1463,9 +1475,22 @@ mod selection_tests {
             (true, malformed_version, v1, false, Some(false), "2 1"),
             (true, r#""result":null"#, v1, false, Some(false), "2 1"),
             (true, "", v1, true, None, "2"),
-        ] {
+        ];
+        // The setting of the agent gives the same results as the beta flag, and overrides it.
+        for (
+            uses_setting,
+            (beta, response, v1_response, exit_after_response, expected, requests),
+        ) in cases
+            .into_iter()
+            .flat_map(|case| [(false, case), (true, case)])
+        {
             cx.update(|cx| {
-                set_acp_beta(beta, cx);
+                set_acp_beta(if uses_setting { !beta } else { beta }, cx);
+            });
+            let protocol = uses_setting.then_some(if beta {
+                AgentProtocol::Auto
+            } else {
+                AgentProtocol::V1
             });
             let trace = directory.path().join("connections");
             std::fs::write(&trace, "").expect("clear trace");
@@ -1521,6 +1546,7 @@ done
                         WeakEntity::new_invalid(),
                         None,
                         HashMap::default(),
+                        protocol,
                         &mut cx,
                     )
                     .await
@@ -1601,6 +1627,48 @@ done
                 assert_ne!(first, second, "fallback must launch a fresh process");
             }
         }
+    }
+
+    #[gpui::test]
+    async fn required_v2_does_not_fall_back_to_v1(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let mut store = settings::SettingsStore::test(cx);
+            store.register_setting::<feature_flags::FeatureFlagsSettings>();
+            cx.set_global(store);
+            release_channel::init("0.0.0".parse().expect("version"), cx);
+        });
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("working directory");
+        let project = Project::example([directory.path()], &mut cx.to_async()).await;
+        let command = AgentServerCommand {
+            path: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+IFS= read -r request
+id=${request#*\"id\":}; id=${id%%,*}
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id"
+cat > /dev/null
+"#
+                .into(),
+            ],
+            env: None,
+        };
+        let error = connect(
+            AgentId::new("v1-only"),
+            project,
+            ResolvedAgentServerCommand::without_installation_lease(command),
+            WeakEntity::new_invalid(),
+            None,
+            HashMap::default(),
+            Some(AgentProtocol::V2),
+            &mut cx.to_async(),
+        )
+        .await
+        .err()
+        .expect("an agent without v2 is refused");
+        assert!(error.is::<UnsupportedVersion>());
+        assert!(format!("{error:#}").contains("`protocol` setting"));
     }
 
     #[test]
@@ -1700,6 +1768,7 @@ done
                         WeakEntity::new_invalid(),
                         None,
                         HashMap::default(),
+                        None,
                         &mut cx,
                     )
                     .await
