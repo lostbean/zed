@@ -140,6 +140,11 @@ fn current_event(thread_id: ThreadId, cx: &App) -> Option<Event> {
         ManagedThreadStatus::WaitingForInput => Some(Event::Asks),
         ManagedThreadStatus::Failed => Some(Event::Failed),
         ManagedThreadStatus::Idle => Some(Event::Finished),
+        ManagedThreadStatus::RunningInBackground
+            if !view.background_activity(cx).has_subagents() =>
+        {
+            Some(Event::Finished)
+        }
         _ => None,
     }
 }

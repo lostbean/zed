@@ -8,7 +8,9 @@ use crate::{
     TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
     decide_permission_from_settings,
 };
-use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
+use acp_thread::{
+    AgentModelId, BackgroundActivity, ClientUserMessageId, MentionUri, ProcessOutput,
+};
 use action_log::ActionLog;
 use agent_settings::UserAgentsMd;
 
@@ -939,6 +941,8 @@ pub enum ManagedThreadStatus {
     Running,
     /// Blocked on a permission request or question that only the user can answer.
     WaitingForInput,
+    /// The agent finished responding, but work that it started goes on.
+    RunningInBackground,
     Idle,
     Failed,
     /// No longer loaded, so it can't be read or messaged.
@@ -959,6 +963,8 @@ pub struct ManagedThread {
     pub title: SharedString,
     pub agent_id: String,
     pub status: ManagedThreadStatus,
+    #[serde(default, skip_serializing_if = "BackgroundActivity::is_empty")]
+    pub background: BackgroundActivity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator_thread_id: Option<String>,
     pub is_current: bool,
@@ -966,6 +972,16 @@ pub struct ManagedThread {
     /// user's approval.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_reference: bool,
+}
+
+impl ManagedThread {
+    /// Whether more is to come without anyone doing anything. Agents continue once their
+    /// subagents finish, while a process such as a dev server may never end.
+    pub fn is_busy(&self) -> bool {
+        self.status.is_busy()
+            || self.status == ManagedThreadStatus::RunningInBackground
+                && self.background.has_subagents()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

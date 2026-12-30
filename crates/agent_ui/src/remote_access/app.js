@@ -22,6 +22,11 @@ const SEND_TIMEOUT = 45000;
 const MAX_RETRY_DELAY = 30000;
 const TOOL_LABELS = { running: "Running", waiting: "Needs you", failed: "Failed", stopped: "Stopped" };
 
+function statusLabel({ status, background_tasks: tasks }) {
+  if (status !== "running_in_background") return STATUS_LABELS[status];
+  return tasks === 1 ? "1 task in background" : `${tasks} tasks in background`;
+}
+
 const byId = (id) => document.getElementById(id);
 
 function read(key, fallback) {
@@ -180,7 +185,7 @@ function renderPost(thread, depth = 0, familyProject = null) {
     if (thread.preview) post.append(element("p", "preview", thread.preview.replace(/[`*#]/g, "")));
   }
   const states = depth ? meta : post;
-  const status = thread.can_open ? STATUS_LABELS[thread.status] : "Open its project in Zed on your computer to read this";
+  const status = thread.can_open ? statusLabel(thread) : "Open its project in Zed on your computer to read this";
   if (status) states.append(element("p", `status ${thread.can_open ? thread.status : ""}`, status));
   const unsent = outbox().filter((message) => message.thread === thread.id);
   if (unsent.length) {
@@ -222,7 +227,7 @@ function renderFamily() {
   lastRenderedFamily = state;
   byId("family").hidden = !creator && !created.length;
   byId("created-from").replaceChildren(
-    ...(creator ? [relatedButton(creator, `${isSideChat ? "Side chat about" : "Created by"} ${creator.title}`, STATUS_LABELS[creator.status], upArrow())] : []),
+    ...(creator ? [relatedButton(creator, `${isSideChat ? "Side chat about" : "Created by"} ${creator.title}`, statusLabel(creator), upArrow())] : []),
   );
   byId("sub-threads-list").hidden = !created.length;
   const count = (...statuses) => created.filter(({ status }) => statuses.includes(status)).length;
@@ -237,7 +242,7 @@ function renderFamily() {
   const focused = [...byId("sub-threads").children].indexOf(document.activeElement);
   byId("sub-threads").replaceChildren(
     ...created.map((thread) => {
-      const label = STATUS_LABELS[thread.status] ?? (thread.status === "idle" ? "Done" : "");
+      const label = statusLabel(thread) ?? (thread.status === "idle" ? "Done" : "");
       return relatedButton(thread, thread.is_side_chat ? `Side chat: ${thread.title}` : thread.title, label);
     }),
   );
@@ -531,7 +536,7 @@ function renderConversation() {
   renderFamily();
 
   const unsent = outbox().filter((message) => message.thread === thread.id);
-  const state = JSON.stringify([order.map((index) => known[index].hash), thread.status, queued, unsent, unsent.length && progress, failures > 0]);
+  const state = JSON.stringify([order.map((index) => known[index].hash), thread.status, thread.background_tasks, queued, unsent, unsent.length && progress, failures > 0]);
   if (state === lastRendered) return;
   const isFirst = !lastRendered;
   const page = document.documentElement;
@@ -543,6 +548,7 @@ function renderConversation() {
   if (thread.has_earlier_entries) nodes.unshift(element("p", "empty", "Earlier messages are in Zed."));
   if (!nodes.length && !unsent.length) nodes.push(element("p", "empty", thread.status === "idle" ? "No messages yet." : "Opening…"));
   else if (thread.status === "running") nodes.push(element("p", "status running", "Working"));
+  else if (thread.status === "running_in_background") nodes.push(element("p", "status", statusLabel(thread)));
   nodes.push(...queued.map(renderQueued));
   nodes.push(...unsent.map(renderUnsent));
   replaceNodes(byId("conversation"), nodes);

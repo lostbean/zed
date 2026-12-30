@@ -911,6 +911,18 @@ impl From<bool> for AgentConfigOptionValue {
     }
 }
 
+/// Which version of the Agent Client Protocol to use with an agent.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProtocol {
+    /// Use v2, or v1 if the agent doesn't support v2.
+    Auto,
+    /// Always use v1.
+    V1,
+    /// Always use v2. The agent fails to start if it doesn't support it.
+    V2,
+}
+
 #[with_fallible_options]
 #[derive(Deserialize, Serialize, Clone, JsonSchema, MergeFrom, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -943,6 +955,10 @@ pub enum CustomAgentServerSettings {
         /// Default: {}
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Which version of the Agent Client Protocol to use with this agent.
+        ///
+        /// Default: null, which uses v1 unless v2 is turned on for you
+        protocol: Option<AgentProtocol>,
     },
     // Used for the ACP extension migration
     #[serde(alias = "extension")]
@@ -972,6 +988,10 @@ pub enum CustomAgentServerSettings {
         /// Default: {}
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Which version of the Agent Client Protocol to use with this agent.
+        ///
+        /// Default: null, which uses v1 unless v2 is turned on for you
+        protocol: Option<AgentProtocol>,
     },
 }
 

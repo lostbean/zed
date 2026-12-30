@@ -232,7 +232,7 @@ impl AgentTool for ReadThreadTool {
                         update.title(format!("{verb} thread: {}", report.thread.title))
                     });
                 }
-                if !input.wait || !report.thread.status.is_busy() || executor.now() >= deadline {
+                if !input.wait || !report.thread.is_busy() || executor.now() >= deadline {
                     if input.include_conversation {
                         report = read(true, cx).map_err(ManageThreadsToolOutput::error)?;
                     }
@@ -370,6 +370,7 @@ mod tests {
     use super::*;
     use crate::{ManagedThreadStatus, SubagentHandle, TerminalHandle};
     use acp_thread::AgentModelId;
+    use acp_thread::BackgroundActivity;
     use anyhow::Result;
     use gpui::{AsyncApp, TestAppContext};
     use settings::{Settings as _, SettingsStore};
@@ -380,6 +381,7 @@ mod tests {
 
     struct FakeEnvironment {
         status: Cell<ManagedThreadStatus>,
+        background: Cell<BackgroundActivity>,
         is_reference: bool,
         sent: RefCell<Vec<String>>,
     }
@@ -388,6 +390,7 @@ mod tests {
         fn new(status: ManagedThreadStatus) -> Rc<Self> {
             Rc::new(Self {
                 status: Cell::new(status),
+                background: Cell::default(),
                 is_reference: false,
                 sent: RefCell::default(),
             })
@@ -422,6 +425,7 @@ mod tests {
                 title: "Child".into(),
                 agent_id: "external".into(),
                 status: self.status.get(),
+                background: self.background.get(),
                 creator_thread_id: None,
                 is_current: false,
                 is_reference: self.is_reference,
@@ -495,6 +499,26 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn waits_for_background_subagents_but_not_for_processes(cx: &mut TestAppContext) {
+        let environment = FakeEnvironment::new(ManagedThreadStatus::RunningInBackground);
+        environment.background.set(BackgroundActivity {
+            tasks: 2,
+            subagents: 1,
+        });
+        let task = read(&environment, None, cx);
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        assert!(!task.is_ready(), "subagents should be waited for");
+
+        environment.background.set(BackgroundActivity {
+            tasks: 1,
+            subagents: 0,
+        });
+        cx.executor().advance_clock(POLL_INTERVAL);
+        assert_eq!(task.await, Ok(ManagedThreadStatus::RunningInBackground));
+    }
+
+    #[gpui::test]
     async fn reports_the_current_status_when_the_wait_times_out(cx: &mut TestAppContext) {
         let environment = FakeEnvironment::new(ManagedThreadStatus::Running);
         let task = read(&environment, Some(1), cx);
@@ -513,6 +537,7 @@ mod tests {
         });
         let environment = Rc::new(FakeEnvironment {
             status: Cell::new(ManagedThreadStatus::Idle),
+            background: Cell::default(),
             is_reference: true,
             sent: RefCell::default(),
         });

@@ -6128,14 +6128,11 @@ impl ThreadView {
             1 => "1 Sub-Thread".to_string(),
             count => format!("{count} Sub-Threads"),
         };
-        let count = |matches: fn(ManagedThreadStatus) -> bool| {
-            threads
-                .iter()
-                .filter(|(_, thread)| matches(thread.status))
-                .count()
+        let count = |matches: fn(&ManagedThread) -> bool| {
+            threads.iter().filter(|(_, thread)| matches(thread)).count()
         };
-        let running = count(ManagedThreadStatus::is_busy);
-        let waiting = count(|status| status == ManagedThreadStatus::WaitingForInput);
+        let running = count(ManagedThread::is_busy);
+        let waiting = count(|thread| thread.status == ManagedThreadStatus::WaitingForInput);
         let expanded = self.sub_threads_expanded;
         let agent_server_store = self
             .project
@@ -6216,6 +6213,9 @@ impl ThreadView {
             ManagedThreadStatus::Running => (IconName::LoadCircle, Color::Accent, "Running"),
             ManagedThreadStatus::WaitingForInput => {
                 (IconName::Warning, Color::Warning, "Waiting for you")
+            }
+            ManagedThreadStatus::RunningInBackground => {
+                (IconName::TodoProgress, Color::Muted, "In background")
             }
             ManagedThreadStatus::Idle => (IconName::Check, Color::Success, "Done"),
             ManagedThreadStatus::Failed => (IconName::XCircle, Color::Error, "Failed"),
@@ -6499,7 +6499,7 @@ impl ThreadView {
                 "The agent can't currently tell whether it is working. You can send manually; automatic sends wait for confirmed Idle.",
             ),
             ForegroundActivity::Idle => {
-                let background_count = thread.background_work().map_or(0, <[_]>::len);
+                let background_count = thread.background_activity(cx).tasks;
                 if background_count == 0 {
                     return None;
                 }

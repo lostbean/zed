@@ -233,6 +233,27 @@ Open [Agent Settings](./agent-settings.md), go to the **External Agents** page, 
 
 Registry-installed agents can also have per-agent settings under `agent_servers.<agent-id>`.
 
+### Protocol Version {#protocol-version}
+
+Zed talks to external agents over version 1 of the Agent Client Protocol. Version 2 is in beta. With it, agents can report all work that goes on after they respond, such as dev servers and background commands, and Zed shows how many of these tasks are running. To choose the version for an agent, set `protocol`:
+
+```json [settings]
+{
+  "agent_servers": {
+    "claude-acp": {
+      "type": "registry",
+      "protocol": "auto"
+    }
+  }
+}
+```
+
+- `"auto"` uses version 2, or version 1 if the agent doesn't support version 2.
+- `"v1"` always uses version 1.
+- `"v2"` always uses version 2. The agent fails to start if it doesn't support it.
+
+A change applies the next time Zed starts the agent.
+
 ## Extension-Provided Agents {#extension-agents}
 
 Extension-provided agents are deprecated. The [ACP Registry](#registry) is now the way to install agents, and previously installed extension agents are automatically migrated to their registry equivalents.

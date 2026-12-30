@@ -22,7 +22,9 @@ use rpc::{AnyProtoClient, TypedEnvelope, proto};
 use schemars::JsonSchema;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
-use settings::{AgentConfigOptionValue, RegisterSetting, SettingsStore, update_settings_file};
+use settings::{
+    AgentConfigOptionValue, AgentProtocol, RegisterSetting, SettingsStore, update_settings_file,
+};
 use url::Url;
 use util::{ResultExt as _, debug_panic};
 
@@ -258,6 +260,7 @@ impl AgentServerStore {
                     env: Default::default(),
                     default_config_options: HashMap::default(),
                     favorite_config_option_values: HashMap::default(),
+                    protocol: None,
                 }),
             );
         });
@@ -1385,6 +1388,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: {}
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Which version of the Agent Client Protocol to use with this agent.
+        ///
+        /// Default: null, which uses v1 unless v2 is turned on for you
+        protocol: Option<AgentProtocol>,
     },
     Registry {
         /// Additional environment variables to pass to the agent.
@@ -1409,6 +1416,10 @@ pub enum CustomAgentServerSettings {
         ///
         /// Default: {}
         favorite_config_option_values: HashMap<String, Vec<String>>,
+        /// Which version of the Agent Client Protocol to use with this agent.
+        ///
+        /// Default: null, which uses v1 unless v2 is turned on for you
+        protocol: Option<AgentProtocol>,
     },
 }
 
@@ -1424,6 +1435,13 @@ impl CustomAgentServerSettings {
         match self {
             CustomAgentServerSettings::Custom { default_mode, .. }
             | CustomAgentServerSettings::Registry { default_mode, .. } => default_mode.as_deref(),
+        }
+    }
+
+    pub fn protocol(&self) -> Option<AgentProtocol> {
+        match self {
+            CustomAgentServerSettings::Custom { protocol, .. }
+            | CustomAgentServerSettings::Registry { protocol, .. } => *protocol,
         }
     }
 
@@ -1470,6 +1488,7 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                protocol,
             } => CustomAgentServerSettings::Custom {
                 command: AgentServerCommand {
                     path: PathBuf::from(shellexpand::tilde(&path.to_string_lossy()).as_ref()),
@@ -1479,17 +1498,20 @@ impl From<settings::CustomAgentServerSettings> for CustomAgentServerSettings {
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                protocol,
             },
             settings::CustomAgentServerSettings::Registry {
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                protocol,
             } => CustomAgentServerSettings::Registry {
                 env,
                 default_mode,
                 default_config_options,
                 favorite_config_option_values,
+                protocol,
             },
         }
     }
@@ -1523,7 +1545,7 @@ mod tests {
         AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
     };
     use crate::worktree_store::{WorktreeIdCounter, WorktreeStore};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use settings::Settings as _;
@@ -1626,6 +1648,32 @@ mod tests {
         cx.update(|cx| AgentRegistryStore::init_test_global(cx, agents))
     }
 
+    #[gpui::test]
+    fn reads_the_protocol_of_each_agent(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.update(|cx| {
+            AllAgentServersSettings::register(cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{
+                            "agent_servers": {
+                                "auto": { "type": "registry", "protocol": "auto" },
+                                "custom": { "type": "custom", "command": "agent", "protocol": "v2" },
+                                "unset": { "type": "registry" }
+                            }
+                        }"#,
+                        cx,
+                    )
+                    .expect("user settings should load");
+            });
+            let settings = AllAgentServersSettings::get_global(cx);
+            assert_eq!(settings["auto"].protocol(), Some(AgentProtocol::Auto));
+            assert_eq!(settings["custom"].protocol(), Some(AgentProtocol::V2));
+            assert_eq!(settings["unset"].protocol(), None);
+        });
+    }
+
     fn set_registry_settings(cx: &mut TestAppContext, agent_names: &[&str]) {
         cx.update(|cx| {
             AllAgentServersSettings::override_global(
@@ -1640,6 +1688,7 @@ mod tests {
                                     default_mode: None,
                                     default_config_options: HashMap::default(),
                                     favorite_config_option_values: HashMap::default(),
+                                    protocol: None,
                                 }
                                 .into(),
                             )

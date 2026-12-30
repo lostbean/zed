@@ -1,4 +1,4 @@
-use acp_thread::{AcpThread, MentionUri};
+use acp_thread::{AcpThread, BackgroundActivity, MentionUri};
 use agent::{ManagedThread, ManagedThreadReport, ManagedThreadStatus};
 use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
@@ -125,10 +125,11 @@ impl ThreadFamilies {
             .filter(|member| {
                 member.account == *account
                     && member.view.upgrade().is_some_and(|view| {
+                        let view = view.read(cx);
                         matches!(
-                            view.read(cx).managed_status(cx),
+                            view.managed_status(cx),
                             ManagedThreadStatus::Running | ManagedThreadStatus::WaitingForInput
-                        )
+                        ) || view.background_activity(cx).has_subagents()
                     })
             })
             .count();
@@ -436,6 +437,7 @@ fn resolve(caller: ThreadId, thread_id: &str, cx: &App) -> Result<ThreadId> {
 fn describe(thread_id: ThreadId, caller: ThreadId, cx: &App) -> Result<ManagedThread> {
     let (agent, mut title) =
         agent_and_title(thread_id, cx).context("The thread is no longer tracked")?;
+    let mut background = BackgroundActivity::default();
     let status = match open_view(thread_id, cx) {
         Some(view) => {
             let view = view.read(cx);
@@ -444,6 +446,7 @@ fn describe(thread_id: ThreadId, caller: ThreadId, cx: &App) -> Result<ManagedTh
             if title == DEFAULT_THREAD_TITLE && view.as_connected().is_some() {
                 title = view.title(cx);
             }
+            background = view.background_activity(cx);
             view.managed_status(cx)
         }
         None => ManagedThreadStatus::Closed,
@@ -453,6 +456,7 @@ fn describe(thread_id: ThreadId, caller: ThreadId, cx: &App) -> Result<ManagedTh
         title,
         agent_id: agent.id().0.to_string(),
         status,
+        background,
         creator_thread_id: creator(thread_id, cx).map(|creator| creator.to_key_string()),
         is_current: thread_id == caller,
         is_reference: !is_family(caller, thread_id, cx),
