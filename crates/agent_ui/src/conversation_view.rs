@@ -1,9 +1,10 @@
 use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessage, AssistantMessageChunk,
-    AuthRequired, ElicitationEntryId, ElicitationStatus, ElicitationStore, ForegroundActivity,
-    LoadError, MaxOutputTokensError, MentionUri, PermissionOptionChoice, PermissionOptions,
-    PermissionPattern, PermissionRequest, PermissionRequestId, ProtocolErrorInfo, RetryStatus,
-    SelectedPermissionOutcome, ThreadStatus, ToolCall, ToolCallContent, ToolCallStatus,
+    AuthRequired, BackgroundActivity, ElicitationEntryId, ElicitationStatus, ElicitationStore,
+    ForegroundActivity, LoadError, MaxOutputTokensError, MentionUri, PermissionOptionChoice,
+    PermissionOptions, PermissionPattern, PermissionRequest, PermissionRequestId,
+    ProtocolErrorInfo, RetryStatus, SelectedPermissionOutcome, ThreadStatus, ToolCall,
+    ToolCallContent, ToolCallStatus,
 };
 use acp_thread::{AgentConnection, ExistingSession, Plan, PlanContent};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
@@ -761,6 +762,8 @@ impl Conversation {
 
 pub(crate) struct RootThreadUpdated;
 
+const HELD_NOTIFICATION_DELAY: Duration = Duration::from_secs(3);
+
 impl EventEmitter<RootThreadUpdated> for ConversationView {}
 
 fn permission_option_for_action(
@@ -902,6 +905,9 @@ pub struct ConversationView {
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
     notification_for_action: bool,
+    /// What to notify the user of once the agent's subagents finished too.
+    held_notification: Option<&'static str>,
+    release_notification_task: Option<Task<()>>,
     notification_subscriptions: Vec<Subscription>,
     auth_task: Option<Task<()>>,
     loading_status: Option<SharedString>,
@@ -1050,9 +1056,17 @@ impl ConversationView {
             ManagedThreadStatus::Running
         } else if thread.entries().is_empty() && !thread_view.history_unavailable {
             ManagedThreadStatus::Starting
+        } else if !thread.background_activity(cx).is_empty() {
+            ManagedThreadStatus::RunningInBackground
         } else {
             ManagedThreadStatus::Idle
         }
+    }
+
+    pub(crate) fn background_activity(&self, cx: &App) -> BackgroundActivity {
+        self.root_thread_view()
+            .map(|view| view.read(cx).thread.read(cx).background_activity(cx))
+            .unwrap_or_default()
     }
 
     /// How starting the session ended. `None` while that is still going on.
@@ -1398,6 +1412,8 @@ impl ConversationView {
             unstarted,
             notification_tag: None,
             notification_for_action: false,
+            held_notification: None,
+            release_notification_task: None,
             notification_subscriptions: Vec::new(),
             auth_task: None,
             loading_status: None,
@@ -2372,6 +2388,7 @@ impl ConversationView {
                     });
                 }
                 self.dismiss_notification_if_resumed(false, cx);
+                self.update_held_notification(window, cx);
             }
             AcpThreadEvent::SubmissionUpdated(submission_id) => {
                 if let Some(active) = self.thread_view(&session_id) {
@@ -2587,15 +2604,16 @@ impl ConversationView {
                 // next turn starts.
                 if !sent_queued_message {
                     let used_tools = thread.read(cx).used_tools_since_last_user_message();
-                    self.notify_with_sound(
-                        if used_tools {
-                            "Finished running tools"
-                        } else {
-                            "New message"
-                        },
-                        window,
-                        cx,
-                    );
+                    let caption = if used_tools {
+                        "Finished running tools"
+                    } else {
+                        "New message"
+                    };
+                    if thread.read(cx).background_activity(cx).has_subagents() {
+                        self.held_notification = Some(caption);
+                    } else {
+                        self.notify_with_sound(caption, window, cx);
+                    }
                 }
             }
             AcpThreadEvent::Refusal => {
@@ -3812,6 +3830,37 @@ impl ConversationView {
         #[cfg(feature = "audio")]
         self.play_notification_sound(window, cx);
         self.show_notification(caption, window, cx);
+    }
+
+    /// Agents usually respond once more when their subagents finish, and that response has its
+    /// own notification. So this only sends the held one if the agent stays idle.
+    fn update_held_notification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.held_notification.is_none() {
+            return;
+        }
+        let is_idle = self
+            .root_thread(cx)
+            .is_some_and(|thread| thread.read(cx).status() == ThreadStatus::Idle);
+        if !is_idle {
+            self.held_notification = None;
+            self.release_notification_task = None;
+        } else if self.background_activity(cx).has_subagents() {
+            self.release_notification_task = None;
+        } else if self.release_notification_task.is_none() {
+            self.release_notification_task = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(HELD_NOTIFICATION_DELAY)
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    this.release_notification_task = None;
+                    if let Some(caption) = this.held_notification.take() {
+                        this.notify_with_sound(caption, window, cx);
+                        crate::remote_access::thread_needs_attention(this.thread_id, cx);
+                    }
+                })
+                .log_err();
+            }));
+        }
     }
 
     fn notify_for_action(
@@ -6132,6 +6181,93 @@ pub(crate) mod tests {
                 .contains("Waiting for input"),
             "completion should replace the unresolved action notification"
         );
+    }
+
+    #[gpui::test]
+    async fn test_completion_notification_waits_for_background_subagents(cx: &mut TestAppContext) {
+        use agent::ManagedThreadStatus;
+
+        init_test(cx);
+
+        let connection = StubAgentConnection::new().with_receipt_submissions(true);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("prompt").content(vec!["Investigate".into()]),
+                    cx,
+                )
+                .expect("user message");
+        });
+        cx.deactivate_window();
+
+        let report = |state: acp_v2::StateUpdate, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .update_session_state(state, cx)
+                    .expect("reported state");
+            });
+            cx.run_until_parked();
+        };
+        let running = || acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new());
+        let idle = |background: Vec<acp_v2::BackgroundWork>| {
+            acp_v2::StateUpdate::Idle(
+                acp_v2::IdleStateUpdate::new()
+                    .stop_reason(acp_v2::StopReason::EndTurn)
+                    .background(background),
+            )
+        };
+        let server = || acp_v2::BackgroundWork::Terminal(acp_v2::BackgroundTerminal::new("server"));
+        let subagent =
+            || acp_v2::BackgroundWork::Subagent(acp_v2::BackgroundSubagent::new("subagent"));
+        let status = |cx: &mut VisualTestContext| {
+            conversation_view.read_with(cx, |view, cx| view.managed_status(cx))
+        };
+
+        report(running(), cx);
+        report(idle(vec![server(), subagent()]), cx);
+        cx.executor().advance_clock(HELD_NOTIFICATION_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(status(cx), ManagedThreadStatus::RunningInBackground);
+        assert!(
+            cx.delivered_system_notifications().is_empty(),
+            "the agent isn't done while its subagents work"
+        );
+
+        report(idle(vec![server()]), cx);
+        assert!(
+            cx.delivered_system_notifications().is_empty(),
+            "the agent gets a moment to continue"
+        );
+        report(running(), cx);
+        cx.executor().advance_clock(HELD_NOTIFICATION_DELAY * 2);
+        cx.run_until_parked();
+        assert!(
+            cx.delivered_system_notifications().is_empty(),
+            "the agent continued"
+        );
+
+        report(idle(vec![server(), subagent()]), cx);
+        report(idle(vec![server()]), cx);
+        cx.executor().advance_clock(HELD_NOTIFICATION_DELAY);
+        cx.run_until_parked();
+        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(status(cx), ManagedThreadStatus::RunningInBackground);
+
+        report(running(), cx);
+        assert!(cx.delivered_system_notifications().is_empty());
+        report(idle(vec![server()]), cx);
+        assert_eq!(
+            cx.delivered_system_notifications().len(),
+            1,
+            "a process may never end, so it doesn't delay the notification"
+        );
+
+        report(idle(Vec::new()), cx);
+        assert_eq!(status(cx), ManagedThreadStatus::Idle);
     }
 
     #[gpui::test]

@@ -4161,6 +4161,24 @@ pub enum TerminalProviderEvent {
     },
 }
 
+/// Work that goes on independently of an agent's response, such as a dev server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundActivity {
+    /// How many things are running, including subagents.
+    pub tasks: usize,
+    pub subagents: usize,
+}
+
+impl BackgroundActivity {
+    pub fn is_empty(&self) -> bool {
+        self.tasks == 0
+    }
+
+    pub fn has_subagents(&self) -> bool {
+        self.subagents > 0
+    }
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub enum ThreadStatus {
     Unconfirmed,
@@ -4672,6 +4690,31 @@ impl AcpThread {
         self.foreground_state()?.background()
     }
 
+    /// The work that goes on independently of the agent's response. Agents that don't list
+    /// their background work may still report what their subagents are doing.
+    pub fn background_activity(&self, cx: &App) -> BackgroundActivity {
+        if let Some(work) = self.background_work() {
+            return BackgroundActivity {
+                tasks: work.len(),
+                subagents: work
+                    .iter()
+                    .filter(|item| matches!(item, acp_v2::BackgroundWork::Subagent(_)))
+                    .count(),
+            };
+        }
+        if self.status() != ThreadStatus::Idle {
+            return BackgroundActivity::default();
+        }
+        let subagents = self
+            .subagents()
+            .filter(|subagent| subagent.read(cx).status() == ThreadStatus::Generating)
+            .count();
+        BackgroundActivity {
+            tasks: subagents,
+            subagents,
+        }
+    }
+
     pub fn mark_activity_unconfirmed(&mut self, cx: &mut Context<Self>) {
         if self.uses_reported_activity()
             && !self.received_session_state
@@ -5141,6 +5184,7 @@ impl AcpThread {
             "Session does not report foreground state"
         );
         let previous = self.foreground_activity();
+        let background_changed = self.background_work() != state.background();
         let was_in_progress = self.activity.in_progress();
         self.received_session_state = true;
         if self.subagent_association.is_some() && matches!(state, acp_v2::StateUpdate::Idle(_)) {
@@ -5211,7 +5255,7 @@ impl AcpThread {
                 }
             }
         }
-        if previous != self.foreground_activity() {
+        if previous != self.foreground_activity() || background_changed {
             cx.emit(AcpThreadEvent::StatusChanged);
         }
         if !was_in_progress

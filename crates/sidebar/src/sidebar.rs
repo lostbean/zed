@@ -461,6 +461,15 @@ impl ThreadEntry {
         ]
         .into_iter()
         .find(|status| shows(*status))
+        .or_else(|| {
+            // Unlike the statuses above, this must not hide an error of the thread itself.
+            (self.status == AgentThreadStatus::Completed).then(|| {
+                self.hidden_sub_threads()
+                    .iter()
+                    .map(|thread| thread.status)
+                    .find(|status| matches!(status, AgentThreadStatus::RunningInBackground { .. }))
+            })?
+        })
         .unwrap_or(self.status)
     }
 }
@@ -2056,7 +2065,7 @@ impl Sidebar {
                 let mut live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> =
                     HashMap::new();
                 for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
+                    if info.status.is_working() {
                         has_running_threads = true;
                     }
                     if info.status == AgentThreadStatus::WaitingForConfirmation {
@@ -2094,12 +2103,12 @@ impl Sidebar {
                                 .is_some_and(|active| active == entry.workspace())
                     });
 
-                    if thread.status == AgentThreadStatus::Completed
+                    if thread.status.is_finished()
                         && !is_active_thread
                         && session_id
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
-                            .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
+                            .is_some_and(|(status, _)| status.is_working())
                     {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
@@ -2116,7 +2125,7 @@ impl Sidebar {
                 });
             } else {
                 for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
+                    if info.status.is_working() {
                         has_running_threads = true;
                     }
                     if info.status == AgentThreadStatus::WaitingForConfirmation {
@@ -2138,8 +2147,8 @@ impl Sidebar {
                     if let Some(thread_id) = thread_id {
                         let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
-                        if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
+                        if info.status.is_finished()
+                            && old_status.is_some_and(AgentThreadStatus::is_working)
                         {
                             notified_threads.insert(thread_id);
                         }
@@ -9181,7 +9190,9 @@ fn is_running(status: AgentThreadStatus) -> bool {
         AgentThreadStatus::Running
         | AgentThreadStatus::WaitingForConfirmation
         | AgentThreadStatus::Unconfirmed => true,
-        AgentThreadStatus::Completed | AgentThreadStatus::Error => false,
+        AgentThreadStatus::Completed
+        | AgentThreadStatus::RunningInBackground { .. }
+        | AgentThreadStatus::Error => false,
     }
 }
 
@@ -9224,7 +9235,17 @@ fn all_thread_infos_for_workspace(
                 match thread.status() {
                     ThreadStatus::Unconfirmed => AgentThreadStatus::Unconfirmed,
                     ThreadStatus::Generating => AgentThreadStatus::Running,
-                    ThreadStatus::Idle => AgentThreadStatus::Completed,
+                    ThreadStatus::Idle => {
+                        let background = thread.background_activity(cx);
+                        if background.is_empty() {
+                            AgentThreadStatus::Completed
+                        } else {
+                            AgentThreadStatus::RunningInBackground {
+                                tasks: background.tasks,
+                                subagents: background.subagents,
+                            }
+                        }
+                    }
                 }
             };
 

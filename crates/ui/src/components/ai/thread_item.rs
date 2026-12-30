@@ -16,7 +16,46 @@ pub enum AgentThreadStatus {
     Unconfirmed,
     Running,
     WaitingForConfirmation,
+    /// The agent finished responding, but work that it started goes on.
+    RunningInBackground {
+        /// How many things are running, including subagents.
+        tasks: usize,
+        subagents: usize,
+    },
     Error,
+}
+
+impl AgentThreadStatus {
+    /// Whether the agent or its subagents are working. Processes that the agent left running
+    /// don't count, because they may never end.
+    pub fn is_working(self) -> bool {
+        match self {
+            Self::Running => true,
+            Self::RunningInBackground { subagents, .. } => subagents > 0,
+            Self::Completed | Self::Unconfirmed | Self::WaitingForConfirmation | Self::Error => {
+                false
+            }
+        }
+    }
+
+    /// Whether the agent is done, apart from processes that it left running.
+    pub fn is_finished(self) -> bool {
+        match self {
+            Self::Completed => true,
+            Self::RunningInBackground { subagents, .. } => subagents == 0,
+            Self::Running | Self::Unconfirmed | Self::WaitingForConfirmation | Self::Error => false,
+        }
+    }
+
+    fn background_label(self) -> Option<SharedString> {
+        match self {
+            Self::RunningInBackground { tasks: 1, .. } => Some("1 task in background".into()),
+            Self::RunningInBackground { tasks, .. } => {
+                Some(format!("{tasks} tasks in background").into())
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -374,9 +413,16 @@ impl RenderOnce for ThreadItem {
                     .size(IconSize::Small)
                     .color(Color::Accent),
             )
+        } else if matches!(self.status, AgentThreadStatus::RunningInBackground { .. }) {
+            Some(
+                Icon::new(IconName::TodoProgress)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
         } else {
             None
         };
+        let background_label = self.status.background_label();
 
         let icon = if self.status == AgentThreadStatus::Running {
             icon_container()
@@ -461,6 +507,7 @@ impl RenderOnce for ThreadItem {
             || has_worktree
             || has_diff_stats
             || has_timestamp
+            || background_label.is_some()
             || self.metadata_end_slot.is_some();
 
         v_flex()
@@ -658,6 +705,22 @@ impl RenderOnce for ThreadItem {
                                 Label::new(timestamp.clone())
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
+                            )
+                        })
+                        .when_some(background_label, |this, label| {
+                            this.when(
+                                has_project_name
+                                    || has_project_paths
+                                    || has_worktree
+                                    || has_diff_stats
+                                    || has_timestamp,
+                                |this| this.child(dot_separator()),
+                            )
+                            .child(
+                                Label::new(label)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
                             )
                         })
                         .when_some(self.metadata_end_slot, |this, slot| {

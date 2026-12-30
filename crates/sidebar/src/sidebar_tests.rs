@@ -1488,6 +1488,7 @@ fn visible_entries_as_strings(
                             let live = if thread.is_live { " *" } else { "" };
                             let status_str = match thread.status {
                                 AgentThreadStatus::Running => " (running)",
+                                AgentThreadStatus::RunningInBackground { .. } => " (background)",
                                 AgentThreadStatus::Error => " (error)",
                                 AgentThreadStatus::WaitingForConfirmation => " (waiting)",
                                 _ => "",
@@ -6633,6 +6634,92 @@ async fn test_subagent_permission_request_marks_parent_sidebar_thread_waiting(
     });
 
     assert_eq!(parent_status, AgentThreadStatus::WaitingForConfirmation);
+}
+
+#[gpui::test]
+async fn test_background_work_shows_in_sidebar(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+
+    open_thread_with_connection(
+        &panel,
+        StubAgentConnection::new().with_receipt_submissions(true),
+        cx,
+    );
+    let session_id = active_session_id(&panel, cx);
+    save_test_thread_metadata(&session_id, &project, cx).await;
+    let thread = cx.update(|_, cx| panel.read(cx).active_agent_thread(cx).unwrap());
+    // Only threads that aren't being looked at get a notification.
+    open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
+
+    let report = |state: acp_v2::StateUpdate, cx: &mut VisualTestContext| {
+        thread.update(cx, |thread, cx| {
+            thread
+                .update_session_state(state, cx)
+                .expect("reported state");
+        });
+        cx.run_until_parked();
+        sidebar.read_with(cx, |sidebar, _| {
+            sidebar
+                .contents
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ListEntry::Thread(thread)
+                        if thread.metadata.session_id.as_ref() == Some(&session_id) =>
+                    {
+                        Some((
+                            thread.status,
+                            sidebar
+                                .contents
+                                .is_thread_notified(&thread.metadata.thread_id),
+                        ))
+                    }
+                    _ => None,
+                })
+                .expect("the thread is in the sidebar")
+        })
+    };
+    let idle = |background: Vec<acp_v2::BackgroundWork>| {
+        acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().background(background))
+    };
+    let server = || acp_v2::BackgroundWork::Terminal(acp_v2::BackgroundTerminal::new("server"));
+    let subagent = || acp_v2::BackgroundWork::Subagent(acp_v2::BackgroundSubagent::new("subagent"));
+
+    assert_eq!(
+        report(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            cx
+        ),
+        (AgentThreadStatus::Running, false)
+    );
+    assert_eq!(
+        report(idle(vec![server(), subagent()]), cx),
+        (
+            AgentThreadStatus::RunningInBackground {
+                tasks: 2,
+                subagents: 1
+            },
+            false
+        )
+    );
+    assert_eq!(
+        report(idle(vec![server()]), cx),
+        (
+            AgentThreadStatus::RunningInBackground {
+                tasks: 1,
+                subagents: 0
+            },
+            true
+        ),
+        "the change is shown although the agent was idle before"
+    );
+    assert_eq!(
+        report(idle(Vec::new()), cx),
+        (AgentThreadStatus::Completed, true)
+    );
 }
 
 #[gpui::test]

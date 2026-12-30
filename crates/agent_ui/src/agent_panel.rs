@@ -5426,7 +5426,10 @@ impl AgentPanel {
                     return true;
                 };
                 let thread = thread_view.read(cx).thread.read(cx);
-                thread.connection().supports_load_session() && thread.is_idle_for_retention()
+                // Closing a thread would end the work that goes on in the background.
+                thread.connection().supports_load_session()
+                    && thread.is_idle_for_retention()
+                    && thread.background_activity(cx).is_empty()
             })
             .collect::<Vec<_>>();
 
@@ -15836,6 +15839,72 @@ mod tests {
                 !panel.retained_threads.contains_key(&thread_id),
                 "a retained thread should unload when its turn completes"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_retained_thread_stays_loaded_while_work_runs_in_background(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let connection = StubAgentConnection::new()
+            .with_supports_load_session(true)
+            .with_receipt_submissions(true)
+            .with_agent_id("loadable-stub".into())
+            .with_telemetry_id("loadable-stub".into());
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let thread_id = active_thread_id(&panel, &cx);
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel.active_agent_thread(cx).expect("active thread")
+        });
+        let report = |state: acp_v2::StateUpdate, cx: &mut VisualTestContext| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .update_session_state(state, cx)
+                    .expect("reported state");
+            });
+            cx.run_until_parked();
+        };
+        thread.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_user_message(
+                    acp_v2::UserMessage::new("prompt").content(vec!["Start a server".into()]),
+                    cx,
+                )
+                .expect("user message");
+        });
+        report(
+            acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+            &mut cx,
+        );
+        open_thread_with_custom_connection(&panel, connection, &mut cx);
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{ "agent": { "max_idle_retained_threads": 0 } }"#, cx)
+                    .expect("user settings should load");
+            });
+        });
+
+        report(
+            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().background(vec![
+                acp_v2::BackgroundWork::Terminal(acp_v2::BackgroundTerminal::new("server")),
+            ])),
+            &mut cx,
+        );
+        panel.read_with(&cx, |panel, _cx| {
+            assert!(
+                panel.retained_threads.contains_key(&thread_id),
+                "unloading the thread would end its background work"
+            );
+        });
+
+        report(
+            acp_v2::StateUpdate::Idle(acp_v2::IdleStateUpdate::new().background(Vec::new())),
+            &mut cx,
+        );
+        panel.read_with(&cx, |panel, _cx| {
+            assert!(!panel.retained_threads.contains_key(&thread_id));
         });
     }
 

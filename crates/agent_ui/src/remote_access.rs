@@ -1036,6 +1036,7 @@ struct ThreadSummary {
     agent: String,
     project: String,
     status: ManagedThreadStatus,
+    background_tasks: usize,
     updated_at: DateTime<Utc>,
     preview: Option<String>,
     /// False when only the user can open the thread's project.
@@ -1052,6 +1053,7 @@ struct RelatedThread {
     title: String,
     agent: String,
     status: ManagedThreadStatus,
+    background_tasks: usize,
     can_open: bool,
     is_side_chat: bool,
 }
@@ -1117,6 +1119,7 @@ fn summarize(metadata: &ThreadMetadata, cx: &App) -> ThreadSummary {
             Some(view) => view.managed_status(cx),
             None => ManagedThreadStatus::Closed,
         },
+        background_tasks: view.map_or(0, |view| view.background_activity(cx).tasks),
         updated_at: metadata.interacted_at.unwrap_or(metadata.updated_at),
         preview: view
             .and_then(|view| view.last_agent_response(cx))
@@ -1145,6 +1148,7 @@ fn relate(thread_id: ThreadId, thread: ManagedThread, cx: &App) -> RelatedThread
         status: summary
             .as_ref()
             .map_or(thread.status, |summary| summary.status),
+        background_tasks: thread.background.tasks,
         can_open: summary.is_some_and(|summary| summary.can_open),
         is_side_chat: ThreadFamilies::is_side_chat(thread_id, cx),
     }
