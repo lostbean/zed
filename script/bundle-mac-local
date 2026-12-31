@@ -13,6 +13,9 @@ Build Zed for this Mac, in target/local-bundle.
 
 Options:
   -i    Install the app into /Applications. This replaces an app with the same name.
+  -r <host>
+        Also build the remote server, and install it on this SSH host. The host must be a Mac with
+        the same architecture as this one, and SSH must not need a password.
   -h    Display this help and exit.
 
 If cargo or protoc is missing, both come from Nix, in the versions that this repository pins.
@@ -23,13 +26,24 @@ MACOS_SIGNING_KEY to the name of one that 'security find-identity -v -p codesign
 }
 
 install=false
-while getopts 'ih' flag; do
+remote_host=""
+while getopts 'ir:h' flag; do
     case "${flag}" in
         i) install=true;;
+        r) remote_host="$OPTARG";;
         h) help_info; exit 0;;
         *) help_info; exit 1;;
     esac
 done
+
+if [[ -n "$remote_host" ]]; then
+    # Checks first, so that a wrong host doesn't fail only after the long build.
+    remote_platform=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -- "$remote_host" 'uname -sm' | tail -n 1)
+    if [[ "$remote_platform" != "$(uname -sm)" ]]; then
+        echo "$remote_host is '$remote_platform', but this builds a server for '$(uname -sm)'" >&2
+        exit 1
+    fi
+fi
 
 if ! command -v cargo > /dev/null || ! command -v protoc > /dev/null; then
     if ! command -v nix > /dev/null; then
@@ -89,6 +103,10 @@ export PATH="$output/tools/bin:$PATH"
 echo "Compiling"
 cargo --config .cargo/bundle-config.toml rustc --release --package zed --bin zed --features gpui_platform/runtime_shaders --target "$target_triple" -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
 cargo --config .cargo/bundle-config.toml build --release --package cli --target "$target_triple"
+if [[ -n "$remote_host" ]]; then
+    # A separate invocation, so that features of the app's crates don't end up in the server.
+    cargo --config .cargo/bundle-config.toml build --release --package remote_server --features gpui_platform/runtime_shaders --target "$target_triple"
+fi
 
 echo "Creating application bundle"
 work_dir=$(mktemp -d)
@@ -129,4 +147,15 @@ if [[ "$install" = true ]]; then
     echo "Installed $installed_path. If it is running, restart it to use the new version."
 else
     echo "Created $app_path"
+fi
+
+if [[ -n "$remote_host" ]]; then
+    echo "Installing the remote server on $remote_host"
+    # Zed looks for this exact name on the dev channel. It can't build or download the server itself.
+    server_path=".zed_server/zed-remote-server-dev-build"
+    ssh -o BatchMode=yes -- "$remote_host" 'mkdir -p ~/.zed_server'
+    scp -q -o BatchMode=yes -- "$CARGO_TARGET_DIR/$target_triple/release/remote-server" "$remote_host:$server_path.new"
+    # Replaces the server only after the new one runs there.
+    ssh -o BatchMode=yes -- "$remote_host" "chmod 755 ~/$server_path.new && ~/$server_path.new version && mv -f ~/$server_path.new ~/$server_path"
+    echo "Installed the remote server on $remote_host. Reconnect to it in Zed to use the new version."
 fi
