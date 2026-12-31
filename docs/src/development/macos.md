@@ -41,6 +41,8 @@ The bundled app requires macOS 12.0 (Monterey) or later.
 
 To build and install the app for your own Mac only, run `script/bundle-mac-local -i`. It needs Xcode, but not `rustup` or the Metal Toolchain. If `cargo` or `protoc` is missing, it gets both from [Nix](https://nixos.org).
 
+An app built this way can't download or build a server for [remote development](../remote-development.md). To also build the server and install it on another Mac with the same architecture, add `-r <host>`, for example `script/bundle-mac-local -i -r user@host`. Do this each time you update the app, because Zed doesn't detect an outdated development server.
+
 ## Building Zed from Source
 
 Once you have the dependencies installed, you can build Zed using [Cargo](https://doc.rust-lang.org/cargo/).
